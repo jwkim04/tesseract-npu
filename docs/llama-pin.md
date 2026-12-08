@@ -22,7 +22,7 @@ Our changes to llama.cpp live in `third_party/patches/`, one numbered file per c
 `third_party/` is edited by hand. `third_party/apply-patches.sh` applies the patches in name order and is
 idempotent (`--status` reports `applied` or not, `--reverse` un-applies them). With the patch applied `git
 status` shows the submodule as modified. A new llama.cpp change is a new numbered patch file. The script's header
-says how to regenerate a patch after editing the hook inside the submodule.
+says how to regenerate a patch after editing the submodule.
 
 `0001-ggml-tesseract.patch` touches three files and adds two:
 
@@ -36,6 +36,19 @@ says how to regenerate a patch after editing the hook inside the submodule.
   `tsr_ref` and `tsr_transport`, includes `${TESSERACT_ROOT}/sw/ggml-tesseract/sources.cmake` (the source list)
   and builds the library with `ggml_add_backend_library`. `sources.cmake` links `tsr_lower` with a deferred
   `target_link_libraries`, so the patch does not change when the backend's file list does.
+
+`0002-gemma4-prune-inputs.patch` touches `src/models/gemma4.cpp`. Gemma 4 E2B and E4B share the KV of their last
+layers. At the first shared layer `llama_model_gemma4::graph` keeps only the rows that are outputs
+(`prune_shared`). Upstream leaves the pruned attention masks unnamed and computes the pruned positions with a
+GET_ROWS of `inp_pos`. The backend summarizes a mask by its name (`*kq_mask*`) and reads ROPE positions only from a
+graph input, so without the patch it refuses FLASH_ATTN_EXT and ROPE on the shared layers, and a decode token takes
+several launches. The patch names the pruned masks `attn_inp_kq_mask_pruned` and `attn_inp_kq_mask_swa_pruned`, and
+makes the pruned positions an I32 graph input named `inp_pos_pruned`. `llm_graph_input_gemma4_prune::set_input`
+writes it from `ubatch->pos` at the rows it keeps. It also names the input of the output rows `inp_out_ids_pruned`,
+so that the token counts see one entry per output row. The values, the order of the rows and the CPU results are the
+same as without the patch. The name `inp_pos_pruned` is not the position input that the token counter reads
+(`inp_pos` followed by nothing or `#0`), so the pass counting does not change. Gemma 4 rotates with NEOX, so the
+IMROPE position check does not apply. [SW](design/06-software-verification.md) SW-111 gives the decision.
 
 As a CMake subproject llama.cpp defaults `LLAMA_BUILD_COMMON`, `_TESTS`, `_TOOLS` and `_SERVER` to OFF
 (`CMakeLists.txt:129-135`). The Tesseract top-level CMakeLists turns them on. `llama-cli` is built from the

@@ -3318,8 +3318,9 @@ static void tsr_check_fanew_source(const ggml_cgraph * cg, const tsr_kv_write & 
 }
 
 // MUL_MAT_ID (SW-62): the weights resolved to W_OFF and EXP_STRIDE (placed, or converted at graph_compute like MUL_MAT's), then
-// the record from tsr-build; with a scale group (SW-64) the record carries the table and a CPY moves its result into the MUL's
-// tensor (the allocator may have put that tensor over the MUL_MAT_ID's inputs), unless both tensors are the same bytes.
+// the record from tsr-build; its weight scale operand src[3] (SW-110) is the record's table. With a scale group (SW-64, a chain
+// of synthetic graphs) the record carries the table and a CPY moves its result into the MUL's tensor (the allocator may have put
+// that tensor over the MUL_MAT_ID's inputs), unless both tensors are the same bytes.
 static void tsr_lower_mul_mat_id_node(tsr_device * d, tsr_segment & seg, tsr_gctx & g, ggml_cgraph * cgraph, int i,
                                       std::vector<char> & absorbed, std::vector<int32_t> & host_of) {
     ggml_tensor * node = cgraph->nodes[i];
@@ -3338,7 +3339,8 @@ static void tsr_lower_mul_mat_id_node(tsr_device * d, tsr_segment & seg, tsr_gct
     tsr_seg_add_rec(d, seg, r, node->name, tsr_written_buf(d, node), false);
     TSR_DBG(1, "MUL_MAT_ID  %-24s %-6s N=%lld K=%lld experts=%u used=%lld T=%lld W_OFF=0x%09" PRIx64 " stride=%u beats%s\n", node->name,
             ggml_type_name(node->src[0]->type), (long long) node->src[0]->ne[1], (long long) node->src[0]->ne[0], w.n_exp,
-            (long long) node->src[2]->ne[0], (long long) node->src[2]->ne[1], w.w_off, mw.exp_stride, sc != nullptr ? " + scale" : "");
+            (long long) node->src[2]->ne[0], (long long) node->src[2]->ne[1], w.w_off, mw.exp_stride,
+            r.args[tsr::opl::mmid::SCALE] != tsr::opl::HANDLE_NONE ? " + scale" : "");
     if (sc == nullptr) {
         return;
     }

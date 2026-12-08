@@ -175,7 +175,7 @@ if (TARGET ggml AND TARGET ggml-tesseract)
         "TSR_DEVICE=mock;TSR_MOCK_TMAX=8;TSR_MOCK_NUM_CH=3;TSR_MOCK_DMA_ALIGN=4096;TSR_MOCK_DMA_CHUNK_KIB=12;TSR_SIM_RACE=fatal")
     # MoE (SW-60 to SW-65): build_moe_ffn's graph with Gemma 4's router, the expert tensors placed per channel with the
     # expert stride, T = 1 .. 70, against the CPU. Three device configurations: every kind (the routing group is one
-    # MOE_ROUTE record, the scale group fused into MUL_MAT_ID), M6's kinds plus MUL_MAT_ID (the CPU selects the experts,
+    # MOE_ROUTE record, the per-expert scale (src[3]) in the MUL_MAT_ID record), M6's kinds plus MUL_MAT_ID (the CPU selects the experts,
     # the device runs the matrix products) and every kind but MOE_ROUTE.
     add_executable(test-tsr-moe tests/test-tsr-moe.cpp)
     target_link_libraries(test-tsr-moe PRIVATE ggml ggml-base)
@@ -286,7 +286,7 @@ if (TARGET ggml AND TARGET ggml-tesseract)
         # token count is not known to supports_op, and the weight probe uses 512, so a refusal at run time would make the CPU
         # read the experts back from the device), and the cases with skip=1 or more (id -1 slots, the moe_cache form: the
         # lowering reads every slot). The set has 1514 cases: 1 with n=65536, 402 with skip, and the 1111 of the ctest
-        # (863 run on the device and compared with the CPU, 248 refused: m not a multiple of 16, k not a multiple of the
+        # (864 run on the device and compared with the CPU, 247 refused: m not a multiple of 16, k not a multiple of the
         # block, iq2_xxs).
         add_test(NAME ggml_tesseract_backend_ops_mul_mat_id
                  COMMAND test-backend-ops test -o MUL_MAT_ID -b Tesseract0

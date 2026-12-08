@@ -179,8 +179,8 @@ SPDX-License-Identifier = "BSD-3-Clause AND Apache-2.0"
 #   sw/sim/tsr_ref.c               tsr_get_scale_min_k4 = ggml get_scale_min_k4 (ggml-quants.c)
 #   sw/sim/tests/ref_math_gelu16.c ggml_gelu_f32 (ggml-cpu/vec.h)
 #   sw/sim/tests/test_ref_vu.c     ggml_rope_cache_init angles (ggml-cpu/ops.cpp)
-# third_party/patches/0001-ggml-tesseract.patch: the author's changes to llama.cpp; its context
-# lines are MIT code of llama.cpp.
+# third_party/patches/*.patch: the author's changes to llama.cpp; their context lines are MIT code of
+# llama.cpp.
 # ---------------------------------------------------------------------------------------------
 
 [[annotations]]
@@ -189,6 +189,7 @@ path = [
   "sw/sim/tests/ref_math_gelu16.c",
   "sw/sim/tests/test_ref_vu.c",
   "third_party/patches/0001-ggml-tesseract.patch",
+  "third_party/patches/0002-gemma4-prune-inputs.patch",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = [

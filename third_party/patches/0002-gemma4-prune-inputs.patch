@@ -1,0 +1,55 @@
+diff --git a/src/models/gemma4.cpp b/src/models/gemma4.cpp
+index 2725c33a1..d12b2a835 100644
+--- a/src/models/gemma4.cpp
++++ b/src/models/gemma4.cpp
+@@ -169,6 +169,7 @@ public:
+     ggml_tensor * out_mask_swa   = nullptr;
+     ggml_tensor * inp_prune_ids  = nullptr;
+     ggml_tensor * inp_prune_keep = nullptr;
++    ggml_tensor * inp_prune_pos  = nullptr;
+     llm_graph_input_gemma4_prune(int64_t n_slices, int64_t n_slice_tokens, int64_t n_slice_outputs)
+             : n_slices(n_slices), n_slice_tokens(n_slice_tokens), n_slice_outputs(n_slice_outputs) {}
+ 
+@@ -253,16 +254,25 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
+             prune_input->inp_prune_ids  = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rows);
+             prune_input->inp_prune_keep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_outputs);
+ 
++            // name the pruned masks and output rows like the full ones and make the pruned positions a graph input of their
++            // own, so that a backend sees the same kinds of mask, positions and output ids in the pruned layers as in the unpruned ones
++            ggml_set_name(prune_input->out_mask, "attn_inp_kq_mask_pruned");
++            ggml_set_name(prune_input->out_mask_swa, "attn_inp_kq_mask_swa_pruned");
++            prune_input->inp_prune_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_rows);
++            ggml_set_name(prune_input->inp_prune_pos, "inp_pos_pruned");
++            ggml_set_name(prune_input->inp_prune_keep, "inp_out_ids_pruned");
++
+             ggml_set_input(prune_input->out_mask);
+             ggml_set_input(prune_input->out_mask_swa);
+             ggml_set_input(prune_input->inp_prune_ids);
+             ggml_set_input(prune_input->inp_prune_keep);
++            ggml_set_input(prune_input->inp_prune_pos);
+ 
+             inp_prune_ids  = prune_input->inp_prune_ids;
+             inp_prune_keep = prune_input->inp_prune_keep;
+ 
+             inpL = ggml_get_rows(ctx0, inpL, inp_prune_ids);
+-            inp_pos = ggml_reshape_1d(ctx0, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, inp_pos, 1, n_tokens), inp_prune_ids), n_rows);
++            inp_pos = prune_input->inp_prune_pos;
+ 
+             inp_attn_prune.self_attn_mask.raw = prune_input->out_mask;
+             inp_attn_prune.self_attn_mask_swa.raw = prune_input->out_mask_swa;
+@@ -658,6 +668,15 @@ void llm_graph_input_gemma4_prune::set_input(const llama_ubatch * ubatch) {
+     copy_mask(full_mask, out_mask);
+     copy_mask(full_mask_swa, out_mask_swa);
+ 
++    // the positions of the rows taken (one per row: Gemma 4 has one position stream)
++    if (!take.empty() && ubatch->pos && inp_prune_pos->buffer) {
++        std::vector<llama_pos> pos(take.size());
++        for (size_t j = 0; j < take.size(); ++j) {
++            pos[j] = ubatch->pos[take[j]];
++        }
++        ggml_backend_tensor_set(inp_prune_pos, pos.data(), 0, pos.size() * sizeof(llama_pos));
++    }
++
+     if (!keep.empty()) {
+         ggml_backend_tensor_set(
+             inp_prune_keep, keep.data(), 0,

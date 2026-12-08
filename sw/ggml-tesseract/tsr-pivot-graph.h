@@ -7,10 +7,10 @@
 //
 // Units. A unit is a run of consecutive nodes of the original order that must stay together:
 //   - the nodes that one record lowers, or between which the builder makes no hazard check: a MUL_MAT with its fused ADD /
-//     SCALE / softcap, an RMS_NORM with its MUL, the MoE router chain (SOFT_MAX to DIV), a MUL_MAT_ID with its scale chain,
-//     an SSM_CONV with its SILU. The conditions are the builder's (tsr_fuse_pair_shape, tsr_moe_route_match, ... in
-//     tsr-build.h), so both agree on what a group is. When the members of a group are not contiguous the whole span between the
-//     first and the last is one unit.
+//     SCALE / softcap, an RMS_NORM with its MUL, the MoE router chain (SOFT_MAX to DIV), a MUL_MAT_ID with its scale chain
+//     (synthetic graphs: llama.cpp passes the scale as the MUL_MAT_ID's own operand, no group), an SSM_CONV with its SILU.
+//     The conditions are the builder's (tsr_fuse_pair_shape, tsr_moe_route_match, ... in tsr-build.h), so both agree on what a group is.
+//     When the members of a group are not contiguous the whole span between the first and the last is one unit.
 //   - no-op nodes (VIEW, RESHAPE, PERMUTE, TRANSPOSE, NONE, nodes without the COMPUTE flag) join the unit of the next compute node
 //     in the original order; the last run joins the unit before it. A node with no rows is a compute node like any other: whether
 //     it has rows depends on the batch (build_rs clears the cell of a new sequence with an in-place FILL that has no rows when the

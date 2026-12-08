@@ -254,8 +254,10 @@ if (TARGET llama)
     set_tests_properties(ggml_tesseract_graph_qwen_tiny_ub1024 PROPERTIES TIMEOUT 300
                          ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal")
     # KV sharing across list cuts (SW-43, SW §9.3 FA_NEW): the tiny Gemma 4 whose last two layers attend to the K and V planes of the
-    # first two, a prefill ubatch of 365 tokens (the first three prompts joined, -ub 1024) whose MSUM and new-cell indices take 138
-    # preload lines per FLASH_ATTN, so the op lists are cut (4 launches), then the decodes (one launch each). The FLASH_ATTNs of the sharing layers name the SET_ROWS indices of the owner layers as their new cells.
+    # first two, a prefill ubatch of 365 tokens (the first three prompts joined, -ub 1024): the owner layers' FLASH_ATTNs take 138
+    # preload lines each, so the op lists are cut (2 launches). The sharing layers' FLASH_ATTNs, with the pruned output row only (patch
+    # 0002, SW-111), sit in the later list and name the SET_ROWS indices of the owner layers as their new cells (FA_NEW, read from the
+    # backend's copy of those indices). Then the decodes (one launch each).
     add_test(NAME ggml_tesseract_graph_gemma_tiny_shared_ub1024
              COMMAND ${_tiny_py} ${_tiny_m7} graph --klcheck $<TARGET_FILE:klcheck>
                      --model ${TSR_TINY_MODEL_DIR}/gemma4-tiny-shared-q8_0.gguf --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
@@ -277,6 +279,23 @@ if (TARGET llama)
         set_tests_properties(ggml_tesseract_graph_qwen05b PROPERTIES TIMEOUT 900 LABELS model
                              ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_THREADS=4")
     endif()
+endif()
+
+# ---- the weight scale of a MUL_MAT_ID (SW-110) ---------------------------------------------------------
+# llama.cpp's loader probes a weight with its scale operand (ggml_mul_mat_id_ext) and puts the scale into the weight's buffer: the tiny MoE
+# Gemma 4 (16 experts, ffn_down_exps.scale) must place every ffn_down_exps in a Tesseract weight buffer, with its scale raw beside it, and
+# the decode graph's MUL_MAT_ID records must carry the scale table (the debug line says "+ scale"). A refusal in the probe would put the
+# experts in host memory and leave no "weight ...ffn_down_exps" line.
+if (TARGET llama-completion AND TSR_FW_ELF)
+    add_test(NAME ggml_tesseract_moe_scale_placement
+             COMMAND sh -c "TSR_DEBUG=1 $1 -m $2 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 128 --temp 0 -n 3 -no-cnv -p hello < /dev/null > $3 2>&1 || true && \
+                            [ \"$(grep -c '^\\[tesseract\\] weight  *blk\\.[0-9]*\\.ffn_down_exps\\.weight' $3)\" = 4 ] && \
+                            [ \"$(grep -c '^\\[tesseract\\] raw  *blk\\.[0-9]*\\.ffn_down_exps\\.scale' $3)\" = 4 ] && \
+                            [ \"$(grep -c 'MUL_MAT_ID .*+ scale' $3)\" -ge 4 ]"
+                     sh $<TARGET_FILE:llama-completion> ${TSR_TINY_MODEL_DIR}/gemma4-tiny-moe-q8_0.gguf
+                     ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/moe_scale_placement.log)
+    set_tests_properties(ggml_tesseract_moe_scale_placement PROPERTIES TIMEOUT 120
+                         ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=4;LLAMA_ATTN_ROT_DISABLE=1")
 endif()
 
 # ---- the profile report (sw/tools/prof, docs/prof-dbg.md "The profile report") ----------------------
