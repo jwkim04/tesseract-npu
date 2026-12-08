@@ -16,7 +16,10 @@
 //   - that the whole verification graph is one launch (TSR_STATS-free: the backend's counters hook);
 //   - SW-115: that the steps after a verification take their pending tokens from the snapshot slots of the backend (the counters of
 //     the hook) and that every write of a cell the slots do not know about makes the next step replay: a state reload, a new sequence
-//     on a used cell, a second sequence, a sequence copy. In every case the rows are those of plain decoding, bit for bit.
+//     on a used cell, a second sequence, a sequence copy. In every case the rows are those of plain decoding, bit for bit. A ubatch
+//     of two sequences runs its conv and recurrence on the CPU, so its rows and those after it are checked by cosine, and bit for
+//     bit against the ubatch with the sequences in the other order and against a second context that loaded the states after it
+//     (joint_case).
 //   test-tsr-mtp <model.gguf> [K] [steps]
 #include <algorithm>
 #include <cmath>
@@ -402,17 +405,49 @@ static void copy_over_case(llama_model * dev_model, int nv, int K) {
     llama_free(sp);
 }
 
+// One verification step of K true drafts (all accepted) on a sequence, checked against plain decoding by cosine only: the rows.
+static std::vector<std::vector<float>> loose_step(llama_context * ctx, spec_seq & S, int K, int nv, const char * what, double * worst) {
+    const plain_ref & R = *S.ref;
+    std::vector<llama_token> batch;
+    for (int i = 0; i <= K; ++i) batch.push_back(R.seq[(size_t) (S.pos + i)]);
+    CHECK(decode_rows(ctx, batch, S.pos, S.id) == 0, "%s: verify decode (sequence %d)", what, S.id);
+    std::vector<std::vector<float>> rows;
+    for (int i = 0; i <= K; ++i) {
+        rows.push_back(row_of(ctx, i, nv));
+        const size_t ri = (size_t) (S.pos + i - (R.len - 1));
+        const bool have = ri < R.rows.size();
+        const bool eq = have && same_bits(rows.back(), R.rows[ri]);
+        const double cs = have ? cosine(rows.back(), R.rows[ri]) : 0.0;
+        S.n_rows++;
+        S.n_equal += eq ? 1 : 0;
+        *worst = std::min(*worst, cs);
+        CHECK(have && (eq || cs > 0.999), "%s: sequence %d, row %d at position %d: cosine %.8f against plain decoding", what, S.id, i, S.pos + i, cs);
+    }
+    S.pos += K + 1;
+    return rows;
+}
+
 // A ubatch of two sequences between two steps of sequence 0 (llama.cpp puts the sequences of one decode into one ubatch). The device
-// refuses the replay GATED_DELTA_NET of two sequences (SW-112), so its recurrence runs elsewhere and only the state CPYs into the
-// cache run on the device: no replay layer of the graph, yet the cell of sequence 0 is written. The step after it must replay.
+// takes the replay form of one sequence only (SW-112, SW-113): in a ubatch of two, the conv window, the SSM_CONV, the q and k norms and the
+// replay GATED_DELTA_NET run on the CPU, and only the state, history and pending CPYs into the cells and the element-wise ops run on the
+// device: no replay layer of the graph, yet the cell of sequence 0 is written. The step after it must replay.
+// The rows of that ubatch, and of every step after it, are not those of plain decoding bit for bit: ggml-cpu's SSM_CONV, as built here,
+// sums the taps with fused multiply-adds (the compiler contracts its loop), where the SSM_CONV kind rounds each product (SW §7.10), so a
+// conv output can differ in its last bit. The q8_0 activations of the next MUL_MAT absorb most such differences, not all of them. These
+// rows are checked against plain decoding by cosine. Two bit-exact checks: (1) the ubatch with the sequences in the other order, from the
+// same states, gives the same rows for each sequence (a per-sequence mix-up of the device writes would show); (2) a second context loads
+// the states of both sequences after the ubatch (a state load, so its first steps replay) and takes the same steps. Its rows must equal
+// this context's bit for bit, which a step that took stale slots would break.
 // p: the drafts of the joint ubatch that are accepted (-1: all). count: assert on the snapshot counters (off without slots).
-static void joint_case(llama_model * dev_model, int nv, int K, int p, bool count) {
+// salt0, salt1: the prompts of the two sequences.
+static void joint_case(llama_model * dev_model, int nv, int K, int p, bool count, int salt0 = 3, int salt1 = 4) {
     const int len1 = 9, len2 = 12;
-    const plain_ref R1 = make_ref(dev_model, nv, make_prompt(len1, nv, 3), 8 * (K + 1) + 4);
-    const plain_ref R2 = make_ref(dev_model, nv, make_prompt(len2, nv, 4), 8 * (K + 1) + 4);
+    const plain_ref R1 = make_ref(dev_model, nv, make_prompt(len1, nv, salt0), 8 * (K + 1) + 4);
+    const plain_ref R2 = make_ref(dev_model, nv, make_prompt(len2, nv, salt1), 8 * (K + 1) + 4);
     llama_context * sp = make_ctx(dev_model, true, (uint32_t) K, 2);
-    CHECK(sp != nullptr, "joint context");
-    if (sp == nullptr) return;
+    llama_context * cp = make_ctx(dev_model, true, (uint32_t) K, 2);
+    CHECK(sp != nullptr && cp != nullptr, "joint contexts");
+    if (sp == nullptr || cp == nullptr) return;
     CHECK(decode_rows(sp, std::vector<llama_token>(R1.seq.begin(), R1.seq.begin() + len1 - 1), 0, 0) == 0, "prefill of sequence 0");
     CHECK(decode_rows(sp, std::vector<llama_token>(R2.seq.begin(), R2.seq.begin() + len2 - 1), 0, 1) == 0, "prefill of sequence 1");
     spec_seq A, B;
@@ -425,13 +460,31 @@ static void joint_case(llama_model * dev_model, int nv, int K, int p, bool count
     spec_step(sp, B, K, nv, -1, "joint");
     spec_step(sp, A, K, nv, -1, "joint");
     spec_step(sp, A, K, nv, -1, "joint");                        // the slots and the record are those of cell 0
-    {
+    double worst = 1.0;
+    // a third context takes the states of both sequences before the ubatch and decodes the same ubatch with the sequences in the other
+    // order: the rows of a sequence do not depend on its place in the ubatch, bit for bit (a per-sequence mix-up of the device writes shows)
+    llama_context * cr = make_ctx(dev_model, true, (uint32_t) K, 2);
+    CHECK(cr != nullptr, "joint order context");
+    if (cr == nullptr) {
+        llama_free(sp);
+        llama_free(cp);
+        return;
+    }
+    for (const spec_seq * s : { &A, &B }) {
+        std::vector<uint8_t> blob(llama_state_seq_get_size(sp, s->id));
+        const size_t got = llama_state_seq_get_data(sp, blob.data(), blob.size(), s->id);
+        const size_t set = llama_state_seq_set_data(cr, blob.data(), blob.size(), s->id);
+        CHECK(got == blob.size() && got > 0 && set == got, "state copy of sequence %d into the order context (%zu, %zu of %zu bytes)", s->id,
+              got, set, blob.size());
+    }
+    // the joint decode: place[s] is the place of sequence s in the ubatch
+    const auto joint_decode = [&](llama_context * ctx, const int place[2]) {
         llama_batch b = llama_batch_init(2 * (K + 1), 0, 1);
         b.n_tokens = 2 * (K + 1);
-        spec_seq * S[2] = { &A, &B };
+        const spec_seq * S[2] = { &A, &B };
         for (int s = 0; s < 2; ++s) {
             for (int i = 0; i <= K; ++i) {
-                const int j = s * (K + 1) + i;
+                const int j = place[s] * (K + 1) + i;
                 llama_token d = S[s]->ref->seq[(size_t) (S[s]->pos + i)];
                 if (i >= 1 && p >= 0 && i - 1 >= p) d = (llama_token) ((d + 5 + i) % nv);
                 b.token[j] = d;
@@ -441,34 +494,73 @@ static void joint_case(llama_model * dev_model, int nv, int K, int p, bool count
                 b.logits[j] = 1;
             }
         }
-        CHECK(llama_decode(sp, b) == 0, "joint decode");
+        CHECK(llama_decode(ctx, b) == 0, "joint decode");
         llama_batch_free(b);
+    };
+    {
+        spec_seq * S[2] = { &A, &B };
+        const int fwd[2] = { 0, 1 }, rev[2] = { 1, 0 };
+        joint_decode(cr, rev);
+        std::vector<std::vector<float>> rrows;                     // the rows of the reversed ubatch, by sequence and row
+        for (int s = 0; s < 2; ++s) {
+            for (int i = 0; i <= K; ++i) rrows.push_back(row_of(cr, rev[s] * (K + 1) + i, nv));
+        }
+        joint_decode(sp, fwd);
+        int n_ord = 0;
+        for (int s = 0; s < 2; ++s) {
+            for (int i = 0; i <= K; ++i) n_ord += same_bits(rrows[(size_t) (s * (K + 1) + i)], row_of(sp, s * (K + 1) + i, nv)) ? 1 : 0;
+        }
+        CHECK(n_ord == 2 * (K + 1), "joint ubatch: %d of %d rows equal those of the ubatch with the sequences in the other order", n_ord, 2 * (K + 1));
+        llama_free(cr);
         const int acc = p < 0 ? K : p;
         for (int s = 0; s < 2; ++s) {
             for (int i = 0; i <= acc; ++i) {
                 const size_t ri = (size_t) (S[s]->pos + i - (S[s]->ref->len - 1));
-                // sequence 0 is bit-identical; the host's recurrence of the second sequence of the ubatch is within 1e-3 (cosine) of
-                // the device's, with and without slots (TSR_GDN_SNAP=0), so sequence 1 is not stepped on after the ubatch
+                const std::vector<float> r = row_of(sp, s * (K + 1) + i, nv);
                 const bool have = ri < S[s]->ref->rows.size();
-                const bool eq = have && same_bits(row_of(sp, s * (K + 1) + i, nv), S[s]->ref->rows[ri]);
+                const bool eq = have && same_bits(r, S[s]->ref->rows[ri]);
+                const double cs = have ? cosine(r, S[s]->ref->rows[ri]) : 0.0;
                 S[s]->n_rows++;
                 S[s]->n_equal += eq ? 1 : 0;
-                CHECK(eq || (s == 1 && have && cosine(row_of(sp, s * (K + 1) + i, nv), S[s]->ref->rows[ri]) > 0.999),
-                      "joint ubatch: sequence %d, row %d differs from plain decoding", S[s]->id, i);
+                worst = std::min(worst, cs);
+                CHECK(have && (eq || cs > 0.999), "joint ubatch: sequence %d, row %d: cosine %.8f against plain decoding", S[s]->id, i, cs);
             }
             llama_memory_seq_rm(llama_get_memory(sp), S[s]->id, S[s]->pos + acc + 1, -1);
             S[s]->pos += acc + 1;
         }
     }
-    snap_delta d;
-    spec_step(sp, A, K, nv, -1, "joint");                        // the pending tokens of the joint ubatch: the old slots are stale
-    uint64_t u = 0, m = 0;
-    d.get(&u, &m);
-    CHECK(!count || (u == 0 && m > 0), "the step after a joint ubatch replays (took %llu, replayed %llu)", (unsigned long long) u, (unsigned long long) m);
-    spec_step(sp, A, K, nv, -1, "joint");
-    printf("  joint ubatch, K %d, %d accepted: %d of %d rows bit-identical to plain decoding\n", K, p < 0 ? K : p, A.n_equal + B.n_equal,
-           A.n_rows + B.n_rows);
+    // the second context: the states of both sequences after the joint ubatch (cells, conv history, pending rows, KV)
+    for (const spec_seq * s : { &A, &B }) {
+        std::vector<uint8_t> blob(llama_state_seq_get_size(sp, s->id));
+        const size_t got = llama_state_seq_get_data(sp, blob.data(), blob.size(), s->id);
+        const size_t set = llama_state_seq_set_data(cp, blob.data(), blob.size(), s->id);
+        CHECK(got == blob.size() && got > 0 && set == got, "state copy of sequence %d (%zu, %zu of %zu bytes)", s->id, got, set, blob.size());
+    }
+    spec_seq A2 = A, B2 = B;
+    std::vector<std::vector<float>> rows, rows2;
+    const auto steps = [&](llama_context * ctx, spec_seq & a, spec_seq & bq, std::vector<std::vector<float>> & out, bool first) {
+        uint64_t u = 0, m = 0;
+        snap_delta d;
+        for (const auto & r : loose_step(ctx, a, K, nv, "after the joint ubatch", &worst)) out.push_back(r);   // the pending tokens of the joint ubatch
+        d.get(&u, &m);
+        if (first) {
+            CHECK(!count || (u == 0 && m > 0), "the step after a joint ubatch replays (took %llu, replayed %llu)", (unsigned long long) u, (unsigned long long) m);
+        }
+        for (const auto & r : loose_step(ctx, a, K, nv, "after the joint ubatch", &worst)) out.push_back(r);
+        for (const auto & r : loose_step(ctx, bq, K, nv, "after the joint ubatch", &worst)) out.push_back(r);
+        for (const auto & r : loose_step(ctx, bq, K, nv, "after the joint ubatch", &worst)) out.push_back(r);
+    };
+    steps(sp, A, B, rows, true);
+    steps(cp, A2, B2, rows2, false);
+    int n_same = 0;
+    for (size_t i = 0; i < rows.size() && i < rows2.size(); ++i) n_same += same_bits(rows[i], rows2[i]) ? 1 : 0;
+    CHECK(rows.size() == rows2.size() && n_same == (int) rows.size(),
+          "joint ubatch: %d of %zu rows after it equal those of a context that loaded the states after it", n_same, rows.size());
+    printf("  joint ubatch, K %d, %d accepted, prompts %d/%d: %d of %d rows bit-identical to plain decoding (worst cosine %.8f); "
+           "%d of %zu rows after it bit-identical to the state-loaded context\n", K, p < 0 ? K : p, salt0, salt1, A.n_equal + B.n_equal,
+           A.n_rows + B.n_rows, worst, n_same, rows.size());
     llama_free(sp);
+    llama_free(cp);
 }
 
 int main(int argc, char ** argv) {
@@ -649,6 +741,8 @@ int main(int argc, char ** argv) {
         if (K >= 1) {
             joint_case(dev_model, nv, K, -1, snap_check);
             joint_case(dev_model, nv, K, 0, snap_check);
+            // other prompts: on the tiny Qwen 3.5 model at K = 3 the rows of sequence 0 after the ubatch differ from plain decoding
+            joint_case(dev_model, nv, K, -1, snap_check, 1, 11);
         }
         // the replay records ran (the pending tokens were replayed) and the Gated DeltaNet records worked on their state cache cell
         // (SW-82), unless TSR_GDN_CELL = 0 turned the groups off

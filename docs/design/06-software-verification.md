@@ -1473,7 +1473,13 @@ The plan depends on `r`: the graph key mixes in the value that `rs_rep_n` holds 
 read the backend stops with a message that names the tensor. Scope of the device form: one sequence in the ubatch, a
 scalar gate, `H_v` a multiple of 16, `S_k = S_v`, `1 <= n_pend <= 16`, the caches in a Tesseract buffer. Everything
 else is refused (KDA models, more than one sequence, caches in another backend's memory) and runs on the CPU: the
-cache copies and stores still lower, so the scheduler does not stop. A replay record can run at the last of the three
+cache copies and stores still lower, so the scheduler does not stop. In a ubatch of two or more sequences the conv
+window, the `SSM_CONV`, the q and k norms and the recurrence run on the CPU. Its rows are close to plain decoding on the
+device but not always bit for bit: ggml-cpu's `SSM_CONV`, as built here, sums the taps with fused multiply-adds (the
+compiler contracts its loop), while the SSM_CONV kind rounds each product (`d_conv` VOP.MUL, then VOP.ADD in tap order,
+§7.10), so a conv output can differ in its last bit. The q8_0 activations of the next `MUL_MAT`
+absorb most such differences, but not all of them. The states that ubatch writes carry the difference into the
+sequence's later steps. A replay record can run at the last of the three
 gathers of the pending rows instead of at the node, when every node of the layer that fills, gathers or moves the cells
 of the state comes before it; else it runs at the node. The graphs of llama.cpp put every such node before the gathers,
 so a real run always takes the first case; `test_gdn_replay_lowering` pins the second on a graph whose state fill comes after
@@ -1536,7 +1542,11 @@ the record of each layer after its launch: with `keep` the slots, else none. A s
 (one set per layer), so alternating sequences replay. A cache that is freed takes its slots and records with it.
 `TSR_GDN_SNAP=0` turns the slots off. The counters hook reports the layer steps that took a slot and those that
 replayed. Tests: `test_gdn_replay_lowering` pins the words; `test-tsr-mtp` runs a state reload, a new sequence on a
-used cell, two sequences, a joint ubatch of two sequences and a sequence copy and compares every row with plain decoding, bit for bit.
+used cell, two sequences and a sequence copy and compares every row with plain decoding, bit for bit. It also runs a
+joint ubatch of two sequences, whose conv and recurrence run on the CPU (SW-112 above). The rows of that ubatch and of
+the steps after it are checked against plain decoding by cosine. The ubatch is also checked bit for bit against the same
+ubatch with the sequences in the other order, and the steps after it against a second context that loaded the states of
+both sequences after the ubatch.
 
 With `GGML_SCHED_DEBUG=2` the verification graph and the draft graph are two scheduler splits (the CPU's
 token-embedding lookup and one Tesseract split); `TSR_STATS` shows one launch per verification, per draft step
