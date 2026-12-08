@@ -5,7 +5,9 @@
 // Gemma 4 26B-A4B (a per-expert output scale): the node sequence the pinned llama.cpp emits (build_moe_ffn in
 // src/llama-graph.cpp and the router of src/models/gemma4.cpp): rms_norm, scale, mul, mul_mat (the router),
 // soft_max, argsort_top_k, get_rows, sum_rows, clamp, div, mul_mat_id (gate-up), geglu_split of two views,
-// mul_mat_id (down), repeat + get_rows + mul (the scale), mul (the weights), eight views and seven adds.
+// mul_mat_id (down, with the per-expert scale as its operand src[3]: ggml_mul_mat_id_ext), mul (the weights), eight views
+// and seven adds. The graphs of an older llama.cpp had the scale as repeat + get_rows + mul after the down mul_mat_id: the
+// synthetic "chain" form below keeps that fusion (SW-64) under test.
 //
 // Qwen3-30B-A3B (src/models/qwen3moe.cpp): the router reads the normed input as the experts do, the gate and up
 // experts are two tensors (two mul_mat_id with the same ids and input), swiglu_split of their two results, no scale
@@ -20,7 +22,7 @@
 // agreeing tokens be within NMSE 5e-3 (the
 // CPU multiplies Q4_K by Q8_K and the device accumulates in another order; the router and the exponentials
 // differ at rounding level). Which ops the device takes follows TSR_KINDS: the default takes the routing group
-// (one MOE_ROUTE record) and the scale group, `m6,+MUL_MAT_ID` only the matrix products (the CPU selects),
+// (one MOE_ROUTE record) and the scale, `m6,+MUL_MAT_ID` only the matrix products (the CPU selects),
 // `all,-MOE_ROUTE` takes everything but the routing; TSR_TEST_ROUTE / TSR_TEST_MMID state what supports_op must answer
 // for SOFT_MAX / ARGSORT and for MUL_MAT_ID. Exit code 0 on success.
 //
@@ -80,7 +82,7 @@ struct weights {
     ggml_tensor * q3_inp = nullptr, * q3_gate = nullptr, * q3_up = nullptr;      // Qwen3 layer: router, separate gate and up experts
     ggml_context * ctx = nullptr;
     ggml_backend_buffer_t buf = nullptr;
-    ggml_context * ctx2 = nullptr;          // the scale table in host memory (Gemma 4's: its loader probe has no kind)
+    ggml_context * ctx2 = nullptr;          // the scale table in host memory (the scheduler copies it to the device)
     ggml_backend_buffer_t buf2 = nullptr;
 };
 
@@ -158,9 +160,10 @@ struct layer {
     std::vector<ggml_tensor *> chain;       // the routing and scale chain ops
 };
 
-// llama.cpp's build_moe_ffn (norm_w, softmax gating) in Gemma 4's form (GELU, one gate-up tensor, down_exps_s, the router
-// behind rms_norm / scale / mul) or, with `qwen3`, in Qwen3's (SILU, gate and up tensors, no scale, the router on the normed input).
-static layer build_layer(const weights & w, int64_t T, bool qwen3 = false) {
+// llama.cpp's build_moe_ffn (norm_w, softmax gating) in Gemma 4's form (GELU, one gate-up tensor, down_exps_s as the operand
+// src[3] of the down mul_mat_id, the router behind rms_norm / scale / mul) or, with `qwen3`, in Qwen3's (SILU, gate and up
+// tensors, no scale, the router on the normed input). `chain`: Gemma 4's scale as the node chain an older llama.cpp built.
+static layer build_layer(const weights & w, int64_t T, bool qwen3 = false, bool chain = false) {
     layer l;
     ggml_init_params ip = { ggml_tensor_overhead() * 128 + ggml_graph_overhead_custom(256, false), nullptr, true };
     l.ctx = ggml_init(ip);
@@ -212,8 +215,9 @@ static layer build_layer(const weights & w, int64_t T, bool qwen3 = false) {
                                         N_FF * gate_up->nb[0]);
         cur = ggml_geglu_split(ctx, gate, up);
     }
-    ggml_tensor * experts = ggml_mul_mat_id(ctx, w.down, cur, selected);
-    if (!qwen3) {
+    ggml_tensor * experts = qwen3 || chain ? ggml_mul_mat_id(ctx, w.down, cur, selected)
+                                           : ggml_mul_mat_id_ext(ctx, w.down, cur, selected, w.down_s, nullptr);
+    if (!qwen3 && chain) {
         ggml_tensor * s = ggml_reshape_3d(ctx, w.down_s, 1, N_EXPERT, 1);
         s = ggml_repeat_4d(ctx, s, 1, N_EXPERT, T, 1);
         l.chain.push_back(s);
@@ -253,8 +257,8 @@ struct result {
 
 // The graph on the scheduler: `dev` set: the device first and the CPU for what it does not take (as llama.cpp's loader
 // does); else the CPU alone.
-static result run_on(bool dev, const weights & w, int64_t T, const std::vector<float> & x, bool qwen3) {
-    layer l = build_layer(w, T, qwen3);
+static result run_on(bool dev, const weights & w, int64_t T, const std::vector<float> & x, bool qwen3, bool chain) {
+    layer l = build_layer(w, T, qwen3, chain);
     ggml_backend_t bes[2] = { g_tsr, g_cpu };
     ggml_backend_buffer_type_t bufts[2] = { ggml_backend_get_default_buffer_type(g_tsr), ggml_backend_get_default_buffer_type(g_cpu) };
     ggml_backend_sched_t sched = dev ? ggml_backend_sched_new(bes, bufts, 2, 256, false, false)
@@ -275,10 +279,10 @@ static result run_on(bool dev, const weights & w, int64_t T, const std::vector<f
 // 8th and 9th probabilities are closer than that may pick the other one. The inputs are drawn so that it is rare.
 static constexpr double OTHER_EXPERTS = 0.02;
 
-static void run_case(const weights & wd, const weights & wc, int64_t T, bool qwen3 = false) {
+static void run_case(const weights & wd, const weights & wc, int64_t T, bool qwen3 = false, bool chain = false) {
     const std::vector<float> x = randn(N_EMBD * T, 1.0f);
-    const result d = run_on(true, wd, T, x, qwen3);
-    const result c = run_on(false, wc, T, x, qwen3);
+    const result d = run_on(true, wd, T, x, qwen3, chain);
+    const result c = run_on(false, wc, T, x, qwen3, chain);
     int same = 0;
     double worst = 0;
     std::vector<float> od, oc;
@@ -488,6 +492,29 @@ int main() {
     for (int64_t T : { 1, 2, 5, 17, 70, 130, 256 }) {
         run_case(wd, wc, T);
     }
+    // the weight scale operand in the loader's probe (llama.cpp's weight_buft_supported): the scale is an unallocated tensor of
+    // the file's shape. The vector of n_expert is accepted by shape alone; a scalar, [n_out, n_expert] and a scale for x are not
+    if (getenv("TSR_TEST_MMID") != nullptr) {
+        const bool em = atoi(getenv("TSR_TEST_MMID")) != 0;
+        ggml_init_params ip = { ggml_tensor_overhead() * 16, nullptr, true };
+        ggml_context * pc = ggml_init(ip);
+        ggml_tensor * b = ggml_new_tensor_3d(pc, GGML_TYPE_F32, N_FF, N_USED, 512);
+        ggml_tensor * ids = ggml_new_tensor_2d(pc, GGML_TYPE_I32, N_USED, 512);
+        ggml_tensor * s_vec = ggml_new_tensor_1d(pc, GGML_TYPE_F32, N_EXPERT);
+        ggml_tensor * s_one = ggml_new_tensor_1d(pc, GGML_TYPE_F32, 1);
+        ggml_tensor * s_chan = ggml_new_tensor_2d(pc, GGML_TYPE_F32, N_EMBD, N_EXPERT);
+        ggml_tensor * s_x = ggml_new_tensor_1d(pc, GGML_TYPE_F32, N_EXPERT);
+        CHECK(s_vec->buffer == nullptr, "the probe's scale has no buffer");
+        CHECK(ggml_backend_supports_op(g_tsr, ggml_mul_mat_id_ext(pc, wd.down, b, ids, nullptr, nullptr)) == em, "no scale");
+        CHECK(ggml_backend_supports_op(g_tsr, ggml_mul_mat_id_ext(pc, wd.down, b, ids, s_vec, nullptr)) == em,
+              "an unallocated F32 [n_expert] scale (probe by shape), expected %d", (int) em);
+        CHECK(!ggml_backend_supports_op(g_tsr, ggml_mul_mat_id_ext(pc, wd.down, b, ids, s_one, nullptr)), "a scalar scale is refused");
+        CHECK(!ggml_backend_supports_op(g_tsr, ggml_mul_mat_id_ext(pc, wd.down, b, ids, s_chan, nullptr)), "[n_out, n_expert] is refused");
+        CHECK(!ggml_backend_supports_op(g_tsr, ggml_mul_mat_id_ext(pc, wd.down, b, ids, s_vec, s_x)), "a scale for x is refused");
+        CHECK(ggml_backend_supports_op(g_tsr, ggml_mul_mat_id_ext(pc, wd.down, b, ids, wd.down_s, nullptr)) == em,
+              "the allocated scale of the weights buffer, expected %d", (int) em);
+        ggml_free(pc);
+    }
     if (getenv("TSR_TEST_ROUTE") != nullptr && atoi(getenv("TSR_TEST_ROUTE")) != 0) {   // the device takes the router group
         run_route_layouts();
     }
@@ -517,13 +544,21 @@ int main() {
             run_case(wd, wc, T, true);
         }
     }
-    // the scale table in host memory, as llama.cpp's loader places it for Gemma 4: the scheduler copies the reshaped view
-    // to the device (a leaf of its own), and the scale group must still fuse (without it graph_compute aborts)
+    // the scale chain of an older llama.cpp (synthetic graphs): the scale group fuses into the MUL_MAT_ID record
+    {
+        printf("scale as a node chain (REPEAT, GET_ROWS, MUL):\n");
+        for (int64_t T : { 1, 17, 70 }) {
+            run_case(wd, wc, T, false, true);
+        }
+    }
+    // the scale table in host memory (a weight on the CPU through a tensor override): the scheduler copies the scale to the device
+    // (a leaf of its own), for both forms (without the copy being taken graph_compute aborts)
     {
         const weights wh = make_weights(g_tsr, h, true, true);
         printf("scale table in host memory:\n");
         for (int64_t T : { 1, 17 }) {
             run_case(wh, wc, T);
+            run_case(wh, wc, T, false, true);
         }
         ggml_backend_buffer_free(wh.buf);
         ggml_backend_buffer_free(wh.buf2);

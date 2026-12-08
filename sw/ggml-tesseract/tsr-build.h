@@ -197,11 +197,13 @@ bool tsr_build_supports(const tsr_build_env & env, const ggml_tensor * op, std::
 //     SUM_ROWS, CLAMP(6.1035e-5, inf), DIV            [k, T] (+ RESHAPE [1, k, T])
 // one MOE_ROUTE record absorbs the six nodes (the group of the SOFT_MAX): the ids are written into the first line of
 // each row of the ARGSORT tensor, the weights into the DIV tensor (for more than 64 tokens through a device scratch and two
-// CPY records, SW-76). And, after a MUL_MAT_ID with a per-expert output
-// scale (Gemma 4's ffn_down_exps.scale):
+// CPY records, SW-76). A per-expert output scale of a MUL_MAT_ID (Gemma 4's ffn_down_exps.scale) is the node's own operand
+// src[3] (ggml_mul_mat_id_ext, llama.cpp b13085): an F32 vector of n_expert in the weights buffer, and the MUL_MAT_ID record takes
+// its address (y = FM(dot, scale[id])). An older llama.cpp built the scale as a chain after the MUL_MAT_ID:
 //     RESHAPE(scale) [1, E], REPEAT [1, E, T], GET_ROWS(repeat, topk) [1, k, T], MUL(MUL_MAT_ID, gathered)
-// the MUL_MAT_ID record takes the scale table (y = FM(dot, scale[id])) and a CPY record moves its result into the MUL's
-// tensor; REPEAT, GET_ROWS and MUL are absorbed. A node of either chain that the fusion did not absorb has no device kind.
+// the synthetic graphs of the tests still have that chain: the MUL_MAT_ID record takes the scale table and a CPY record moves its
+// result into the MUL's tensor; REPEAT, GET_ROWS and MUL are absorbed. A node of either chain that the fusion did not absorb
+// has no device kind. The operand forms that are not on the device (a per-tensor scalar, [n_out, n_expert], src[4]) are refused.
 struct tsr_moe_route {
     int softmax = -1, argsort = -1, get_rows = -1, sum_rows = -1, clamp = -1, div = -1;
     const ggml_tensor * topk = nullptr;      // the VIEW [k, T] of the ARGSORT tensor (ids of the experts)
@@ -308,8 +310,8 @@ bool tsr_gdn_state_shape(const ggml_cgraph * cg, int i, tsr_gdn_shape * out);
 // 64 tokens (one tile) the one MOE_ROUTE record, which writes the ids and the weights where the graph has them; for more
 // tokens (SW-76) the MOE_ROUTE record writes them to the device scratch (env.scratch) and two CPY records move them into
 // the ARGSORT and DIV tensors, because the allocator may have put those where the logits of a later tile still are;
-// tsr_lower_mul_mat_id: the MUL_MAT_ID record of a node, with the scale group's table when sc != nullptr (the record then
-// writes the MUL_MAT_ID's own tensor); w: the resolved weights (nullptr in probe mode). False with *why if a record cannot
+// tsr_lower_mul_mat_id: the MUL_MAT_ID record of a node, with the table of its src[3] scale or of the scale group (sc != nullptr,
+// the record then writes the MUL_MAT_ID's own tensor); w: the resolved weights (nullptr in probe mode). False with *why if a record cannot
 // be expressed or the firmware's planner refuses it.
 constexpr uint32_t TSR_MOE_ROUTE_RECS = 3;
 bool tsr_lower_moe_route(const tsr_build_env & env, const ggml_cgraph * cg, const tsr_moe_route & g, tsr_rec * recs, uint32_t * n,

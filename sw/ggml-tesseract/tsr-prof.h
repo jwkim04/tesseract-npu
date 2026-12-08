@@ -78,7 +78,7 @@ struct node {
 
 struct group {
     int32_t id = 0;
-    std::string kind;                        // MOE_ROUTE, MOE_SCALE, MM_ADD, MM_SCALE, MM_SOFTCAP, RMS_MUL, SSM_CONV, GDN_CELL
+    std::string kind;                        // MOE_ROUTE, MOE_SCALE (the scale chain of synthetic graphs), MM_ADD, MM_SCALE, MM_SOFTCAP, RMS_MUL, SSM_CONV, GDN_CELL
     int32_t head = -1;
     std::vector<int32_t> members;
 };

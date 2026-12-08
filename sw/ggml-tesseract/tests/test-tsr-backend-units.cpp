@@ -1945,14 +1945,67 @@ static void test_supports_refusals() {
         ggml_tensor * ok = ggml_mul_mat_id(c.ctx, W, x, ids);
         ok->data = fake_at(0x300000);
         CHECK(supported(env, ok));                                           // the accepted form
+        // the scale of the weights: F32 [n_expert] is the table the record reads; the probe of llama.cpp's loader passes it
+        // unallocated, so the probe takes its shape alone. A scalar and [n_out, n_expert] are refused, so are a scale of other
+        // length and a scale in a type ggml allows but the table is not (here F32 only: ggml asserts it)
         ggml_tensor * sc1 = ggml_new_tensor_1d(c.ctx, GGML_TYPE_F32, 1);
         ggml_tensor * sce = ggml_new_tensor_1d(c.ctx, GGML_TYPE_F32, NE);
         ggml_tensor * scc = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, N, NE);
+        CHECK(sce->buffer == nullptr && sce->data == nullptr);
         for (ggml_tensor * s : { sc1, sce, scc }) {
             ggml_tensor * t = ggml_mul_mat_id_ext(c.ctx, W, x, ids, s, nullptr);
             t->data = fake_at(0x300000);
             CHECK(t->src[3] == s && t->src[4] == nullptr);
-            refused(t, "weight scale operand");
+            if (s == sce) {
+                CHECK(supported(env, t));
+            } else {
+                refused(t, s == sc1 ? "a per-tensor scalar scale" : "per output channel");
+            }
+        }
+        {
+            // build mode: the record's SCALE word is the handle of the table where the device addresses it; a table the device
+            // cannot address (no data) or of another length stops the lowering
+            ggml_tensor * t = ggml_mul_mat_id_ext(c.ctx, W, x, ids, sce, nullptr);
+            t->data = fake_at(0x300000);
+            const tsr_moe_w mw = { TSR_FMT_Q8_0, 0x1000u, 0x10u, (uint32_t) NE };
+            tsr_rec r;
+            std::string why2;
+            CHECK(!tsr_lower_mul_mat_id(env, false, t, nullptr, &mw, &r, &why2) && why2.find("weight scale") != std::string::npos);
+            sce->data = fake_at(0x500000);
+            why2.clear();
+            CHECK(tsr_lower_mul_mat_id(env, false, t, nullptr, &mw, &r, &why2));
+            CHECK(r.kind == tsr::opl::K_MUL_MAT_ID && r.args[tsr::opl::mmid::SCALE] == tsr_dram_handle(1, 0x500000));
+            const tsr_moe_scale chain;
+            CHECK(!tsr_lower_mul_mat_id(env, false, t, &chain, &mw, &r, &why2));      // the operand and a chain together
+            sce->data = nullptr;
+            ggml_tensor * sc_n = ggml_new_tensor_1d(c.ctx, GGML_TYPE_F32, NE + 1);
+            ggml_tensor * t2 = ggml_mul_mat_id_ext(c.ctx, W, x, ids, sce, nullptr);
+            t2->src[3] = sc_n;
+            t2->data = fake_at(0x300000);
+            refused(t2, "elements for");
+            ggml_tensor * h16 = ggml_new_tensor_1d(c.ctx, GGML_TYPE_F16, NE);
+            ggml_tensor * t3 = ggml_mul_mat_id_ext(c.ctx, W, x, ids, sce, nullptr);
+            t3->src[3] = h16;
+            t3->data = fake_at(0x300000);
+            refused(t3, "not F32");
+            // elements 8 bytes apart (a permuted view, llama.cpp's test_mul_mat_id with a scale view), a view at 4 bytes
+            ggml_tensor * big = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, 2, NE);
+            ggml_tensor * strided = ggml_view_1d(c.ctx, big, NE, 0);
+            strided->nb[0] = 2 * sizeof(float);
+            ggml_tensor * t4 = ggml_mul_mat_id_ext(c.ctx, W, x, ids, sce, nullptr);
+            t4->src[3] = strided;
+            t4->data = fake_at(0x300000);
+            refused(t4, "contiguous");
+            ggml_tensor * off4 = ggml_view_1d(c.ctx, big, NE, sizeof(float));
+            ggml_tensor * t5 = ggml_mul_mat_id_ext(c.ctx, W, x, ids, sce, nullptr);
+            t5->src[3] = off4;
+            t5->data = fake_at(0x300000);
+            refused(t5, "64-byte offset");
+            ggml_tensor * off0 = ggml_view_1d(c.ctx, big, NE, 0);
+            ggml_tensor * t6 = ggml_mul_mat_id_ext(c.ctx, W, x, ids, sce, nullptr);
+            t6->src[3] = off0;
+            t6->data = fake_at(0x300000);
+            CHECK(supported(env, t6));
         }
         // the precision request for x: Q8 is what the device does, F32 is not met
         ggml_tensor * pq = ggml_mul_mat_id(c.ctx, W, x, ids);

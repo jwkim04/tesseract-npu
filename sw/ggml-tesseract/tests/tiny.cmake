@@ -276,6 +276,23 @@ if (TARGET llama)
     endif()
 endif()
 
+# ---- the weight scale of a MUL_MAT_ID (SW-109) ---------------------------------------------------------
+# llama.cpp's loader probes a weight with its scale operand (ggml_mul_mat_id_ext) and puts the scale into the weight's buffer: the tiny MoE
+# Gemma 4 (16 experts, ffn_down_exps.scale) must place every ffn_down_exps in a Tesseract weight buffer, with its scale raw beside it, and
+# the decode graph's MUL_MAT_ID records must carry the scale table (the debug line says "+ scale"). A refusal in the probe would put the
+# experts in host memory and leave no "weight ...ffn_down_exps" line.
+if (TARGET llama-completion AND TSR_FW_ELF)
+    add_test(NAME ggml_tesseract_moe_scale_placement
+             COMMAND sh -c "TSR_DEBUG=1 $1 -m $2 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 128 --temp 0 -n 3 -no-cnv -p hello < /dev/null > $3 2>&1 || true && \
+                            [ \"$(grep -c '^\\[tesseract\\] weight  *blk\\.[0-9]*\\.ffn_down_exps\\.weight' $3)\" = 4 ] && \
+                            [ \"$(grep -c '^\\[tesseract\\] raw  *blk\\.[0-9]*\\.ffn_down_exps\\.scale' $3)\" = 4 ] && \
+                            [ \"$(grep -c 'MUL_MAT_ID .*+ scale' $3)\" -ge 4 ]"
+                     sh $<TARGET_FILE:llama-completion> ${TSR_TINY_MODEL_DIR}/gemma4-tiny-moe-q8_0.gguf
+                     ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/moe_scale_placement.log)
+    set_tests_properties(ggml_tesseract_moe_scale_placement PROPERTIES TIMEOUT 120
+                         ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=4;LLAMA_ATTN_ROT_DISABLE=1")
+endif()
+
 # ---- the profile report (sw/tools/prof, docs/prof-dbg.md "The profile report") ----------------------
 # TSR_DUMP_PLAN on a tiny MoE model and a tiny dense Gemma 4 on the simulator: the dump's files, the same generated text as
 # without it, prof_report.py's report.html / trace.perfetto.json / summary.json and the rules of the page. The ideal MVM

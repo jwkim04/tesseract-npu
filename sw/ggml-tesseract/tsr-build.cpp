@@ -1066,11 +1066,9 @@ bool tsr_lower_mul_mat_id(const tsr_build_env & env, bool probe, const ggml_tens
         // ggml_prec_set_src(node, prec, 1): the device quantizes x to 8 bits, so a request for more is not met
         return tsr_fail(why, "MUL_MAT_ID: src1 precision above Q8 requested (ggml_prec_set_src)");
     }
-    if (node->src[3] != nullptr) {
-        // ggml_mul_mat_id_ext's scale for the weights: a scalar, one per expert or one per output channel and expert
-        // (llama.cpp's ffn_down_exps.scale of Gemma 4 26B-A4B). The record does not read it, so the node stays on the
-        // CPU, and so does the expert weight: llama.cpp's load-time probe carries the scale
-        return tsr_fail(why, "MUL_MAT_ID with a weight scale operand (ggml_mul_mat_id_ext, src[3]) is not on the device yet");
+    const ggml_tensor * SC = node->src[3];
+    if (SC != nullptr && sc != nullptr) {
+        return tsr_fail(why, "MUL_MAT_ID with a weight scale operand (src[3]) and a scale chain after it");
     }
     if (!tsr_kind_in_image(env.kinds, opl::K_MUL_MAT_ID)) {
         return tsr_fail(why, "kind MUL_MAT_ID is not in the booted image (%s)", env.image.c_str());
@@ -1119,6 +1117,31 @@ bool tsr_lower_mul_mat_id(const tsr_build_env & env, bool probe, const ggml_tens
     if (!tsr_addr(env, probe, X, "x", &xh, why) || !tsr_addr(env, probe, IDS, "ids", &ih, why) ||
         !tsr_addr(env, probe, node, "result", &dh, why)) {
         return false;
+    }
+    if (SC != nullptr) {
+        // ggml_mul_mat_id_ext's scale for the weights (llama.cpp's ffn_down_exps.scale of Gemma 4 26B-A4B): the table the record
+        // reads, F32 [n_expert]. A scalar and the per-output-channel form ([n_out, n_expert]) are not on the device. The
+        // probe checks the shape, the strides and the raw_ok rule (which accepts the loader's unallocated tensor of the file's
+        // shape) and plans with a table handle, so it plans the geometry of the build; a build resolves the table in the buffer
+        // it lives in (the weights buffer: a raw tensor, tsr_addr).
+        if (SC->type != GGML_TYPE_F32 || SC->ne[1] != 1 || SC->ne[2] != 1 || SC->ne[3] != 1) {
+            return tsr_fail(why, "MUL_MAT_ID: the weight scale '%s' is %s [%lld, %lld] (per output channel and expert, or not F32): "
+                            "only an F32 vector of n_expert is on the device", SC->name, ggml_type_name(SC->type), (long long) SC->ne[0],
+                            (long long) SC->ne[1]);
+        }
+        if (SC->ne[0] != NE) {
+            return tsr_fail(why, "MUL_MAT_ID: the weight scale '%s' has %lld elements for %lld experts (a per-tensor scalar scale is "
+                            "not on the device)", SC->name, (long long) SC->ne[0], (long long) NE);
+        }
+        // contiguous elements, and a view at a 64-byte offset: the table is read as lines (the shape of the tensor, not its data,
+        // says so, so the probe checks it too)
+        if (!ggml_is_contiguous(SC) || (SC->view_src != nullptr && SC->view_offs % TSR_LINE_BYTES != 0)) {
+            return tsr_fail(why, "MUL_MAT_ID: the weight scale '%s' is not a contiguous F32 vector of %lld experts at a 64-byte offset",
+                            SC->name, (long long) NE);
+        }
+        if (!tsr_addr(env, probe, SC, "weight scale", &sh, why)) {
+            return false;
+        }
     }
     if (sc != nullptr) {
         const ggml_tensor * tab = sc->table;
@@ -2045,7 +2068,8 @@ bool tsr_moe_route_match(const ggml_cgraph * cg, int i, tsr_moe_route * out) {
     return true;
 }
 
-// The scale group of the MUL_MAT_ID i (tsr-build.h), by structure: MUL(mmid, GET_ROWS(REPEAT(RESHAPE(table)), ids)).
+// The scale group of the MUL_MAT_ID i (tsr-build.h), by structure: MUL(mmid, GET_ROWS(REPEAT(RESHAPE(table)), ids)). The pinned
+// llama.cpp passes the scale as the operand src[3] and builds no chain; the group is the form of synthetic graphs.
 bool tsr_moe_scale_match(const ggml_cgraph * cg, int i, tsr_moe_scale * out) {
     const int n = cg->n_nodes;
     const ggml_tensor * sm = cg->nodes[i];
@@ -2065,9 +2089,8 @@ bool tsr_moe_scale_match(const ggml_cgraph * cg, int i, tsr_moe_scale * out) {
     if (g.get_rows < 0 || g.repeat < 0 || gr->src[1] != sm->src[2] || !ggml_node_has_n_uses(cg, g.get_rows, 1) ||
         !ggml_node_has_n_uses(cg, g.repeat, 1)) return false;
     const ggml_tensor * rs = rp->src[0];
-    // The table is the RESHAPE of the leaf, or, when the scheduler copied the view's result to this backend (the
-    // table of Gemma 4 lives in host memory: no kind of the image takes a MUL_MAT_ID weight that is not an expert
-    // tensor), the copy: a leaf of its own with the same elements.
+    // The table is the RESHAPE of the leaf, or, when the scheduler copied the view's result to this backend (a table in
+    // host memory), the copy: a leaf of its own with the same elements.
     if (rs == nullptr) return false;
     if (rs->op == GGML_OP_RESHAPE && rs->src[0] != nullptr && rs->src[0]->op == GGML_OP_NONE) {
         g.table = rs->src[0];
