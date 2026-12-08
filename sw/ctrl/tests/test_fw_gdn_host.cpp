@@ -39,6 +39,7 @@ uint32_t HND(uint32_t ch, uint64_t beat) { return (ch << 28) | uint32_t(beat & 0
 struct rec_t {
     uint32_t sv, hk, hv, T, ns;
     uint32_t qhs = 0, vhs = 0, qpad = 0, vpad = 0, gpad = 0;   // head strides, token padding (lines); 0: dense
+    bool q_is_k = false;                                       // Q names the same DRAM as K (the replay record, SW-112)
 };
 // The tensors of the test's DRAM layout (channel, first beat): q ch0 0x100, k ch1 0x100, v ch2 0x100, g ch3 0x100, beta
 // ch0 0x200, result ch1 0x400, state out ch2 0x800, state in ch3 0x1000.
@@ -57,6 +58,7 @@ std::vector<uint32_t> make_record(const rec_t & r) {
     a[g::BETA] = HND(0, BETA_BEAT); a[g::BETA_TOKEN_STRIDE] = gts;
     a[g::S_V] = r.sv; a[g::H_K] = r.hk; a[g::H_V] = r.hv; a[g::N_TOKENS] = r.T; a[g::N_SEQS] = r.ns;
     a[g::SCALE] = SCALE_BITS;
+    if (r.q_is_k) a[g::Q] = a[g::K];
     return a;
 }
 
@@ -507,6 +509,33 @@ void test_random() {
     CHECK(n_tok >= 24, "the random records reach the token block pipeline (%ld)", n_tok);
 }
 
+// The replay record of the replay form (SW-112): Q names the DRAM of K (q reaches the attention rows only, and the rows go to a sink).
+// The planner has no rule about it, and the kernel runs the same ops in the same order: only the loads of q read other beats.
+void test_replay_alias() {
+    const rec_t cases[] = { { 64, 2, 4, 1, 1 }, { 64, 2, 4, 2, 1 }, { 128, 4, 16, 2, 1 }, { 128, 4, 16, 1, 1 }, { 32, 2, 16, 3, 1 } };
+    for (const rec_t & base : cases) {
+        for (uint32_t spm : { 4u << 20, 512u << 10 }) {
+            rec_t alias = base;
+            alias.q_is_k = true;
+            char what[128];
+            snprintf(what, sizeof(what), "replay alias (S_v %u, H_k %u, H_v %u, T %u, spm %u KiB)", base.sv, base.hk, base.hv, base.T, spm >> 10);
+            run_out a, b;
+            run_record(base, spm, &a);
+            run_record(alias, spm, &b);
+            CHECK(b.ret == 0u && b.err == 0u && b.ret == a.ret && b.plan_status == a.plan_status && b.R == a.R && b.gs == a.gs,
+                  "%s: ret 0x%x error %u plan 0x%x R %u Gs %u (without the alias: ret 0x%x plan 0x%x R %u Gs %u)", what, b.ret, b.err,
+                  b.plan_status, b.R, b.gs, a.ret, a.plan_status, a.R, a.gs);
+            CHECK(a.pushes.size() == b.pushes.size(), "%s: %zu pushes against %zu", what, b.pushes.size(), a.pushes.size());
+            for (size_t i = 0; i < std::min(a.pushes.size(), b.pushes.size()); ++i) {
+                const uint32_t B = a.ring_line;
+                CHECK(opchar(a.pushes[i].w[0]) == opchar(b.pushes[i].w[0]) &&
+                          (opchar(a.pushes[i].w[0]) == 'L' || normalize(a.pushes[i], B) == normalize(b.pushes[i], B)),
+                      "%s: push %zu differs", what, i);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -514,5 +543,6 @@ int main() {
     test_sequence_t1();
     test_sequence_t2();
     test_random();
+    test_replay_alias();
     return test_finish("fw_gdn_host");
 }

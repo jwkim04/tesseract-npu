@@ -247,7 +247,7 @@ tsr-mtp -m TARGET.gguf [-md MTP.gguf] --spec-type draft-mtp --mtp-mode all --mtp
   weight streams (T ≤ T_MAX / 2, [rtl-mvm.md](rtl-mvm.md) §15); from K = 2 on they read one. Past the
   best K the verify launch gets longer than the drafts repay: K = 2 to 4 are slower than plain decoding
   on the 2B, and K = 4 on Gemma 4 and on the 27B.
-- Gemma 4 has no recurrent layers, so its target keeps no rollback snapshots and the process phase
+- Gemma 4 has no recurrent layers, so its target keeps no pending tokens to replay and the process phase
   costs no launches. The draft head shares the target's KV cache. The target is about 25.6 GiB on the
   card.
 

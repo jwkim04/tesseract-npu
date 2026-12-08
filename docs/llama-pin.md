@@ -50,6 +50,35 @@ same as without the patch. The name `inp_pos_pruned` is not the position input t
 (`inp_pos` followed by nothing or `#0`), so the pass counting does not change. Gemma 4 rotates with NEOX, so the
 IMROPE position check does not apply. [SW](design/06-software-verification.md) SW-111 gives the decision.
 
+## Recurrent memory with replay
+
+With `n_rs_seq > 0` (multi-token prediction or speculative decoding) llama.cpp builds the replay form of the recurrent
+layers of Qwen3.5, Qwen3.8 and Qwen4 (`src/llama-context.cpp`: `cparams.rs_replay`; the architecture list is
+`llm_arch_supports_rs_rollback` in `src/llama-arch.cpp`). The backend depends on these facts.
+
+- `n_pend = n_rs_seq + 1`. `keep` is `2 <= T <= n_pend` (`rs_replay_keep` in `src/models/delta-net-base.cpp`, the same
+  rule as `find_slot` in `src/llama-memory-recurrent.cpp`). `find_slot` sets the number `r` of pending tokens to replay
+  (`rs_rep`) from the count of the sequence and then counts the tokens of the ubatch as pending; `seq_rm` of `k` tokens
+  lowers the count by `k`.
+- The caches of a cell: `cache_r_l` is channel-first, `[C, n_conv + n_pend]` per cell (columns `0 … n_conv + n_pend - 1`),
+  `cache_s_l` one state per cell, `cache_spk_l` the keys of the pending tokens (`S_k · H_k · n_pend` values),
+  `cache_spv_l` the values (`S_v · H_v · n_pend`) and `cache_spgb_l` the gates and then the betas (`g0 · H_v · 2 · n_pend`).
+  All are created in the buffer of the layer's device (`src/llama-memory-recurrent.cpp`).
+- The graph inputs: `rs_rep_n` (I32 `[n_seqs]`, the count `r`) and `rs_rep_cols` (I32 `[n_conv, n_seqs]`,
+  `cols[s][c] = r + c`) (`src/llama-graph.cpp`, `build_rs_inp_impl`). For Qwen3.x the window ids of the conv are
+  `rs_rep_cols` itself.
+- `build_conv_state_replay` and `build_recurrent_attn_replay` (`src/models/delta-net-base.cpp`) build the nodes in this
+  order: the conv `build_rs`, the window `GET_ROWS`, the `CONCAT` along dim 1, the commit `CPY`; the state `build_rs`;
+  `TRANSPOSE`, `CONT`, `SSM_CONV` and `SILU`; the three gathers of the pending rows (`build_rs` with `gathered`: a `FILL`,
+  `GET_ROWS` of all `rs_s_copy` and a `CPY` of the extra states); `ggml_gated_delta_net_ext`; the state `CPY`; the four
+  stores of `k`, `v`, the gates and the betas. `ggml_gated_delta_net_ext` is the node with op params `K = 1`, `n_pend` and
+  `keep` and sources 6 to 9 (the gathered rows and `rs_rep_n`). The CPU kernel (`ggml-cpu/ops.cpp`) replays the `r` pending
+  tokens oldest first with the per-token step and no output row, writes the state after the replay if `keep`, runs the new
+  tokens, and writes the final state if not `keep`; the scale is `1 / sqrtf(S_v)`. [SW](design/06-software-verification.md)
+  §7.11 (SW-112 to SW-114) says how the backend lowers them.
+- The MTP draft context has no recurrent layer, so `n_rs_seq` is clamped to 0 there (`src/llama-memory-recurrent.cpp`).
+  Gemma 4 has no recurrent layer and rolls back by KV removal.
+
 As a CMake subproject llama.cpp defaults `LLAMA_BUILD_COMMON`, `_TESTS`, `_TOOLS` and `_SERVER` to OFF
 (`CMakeLists.txt:129-135`). The Tesseract top-level CMakeLists turns them on. `llama-cli` is built from the
 server sources, and `llama-completion` is the plain CLI.

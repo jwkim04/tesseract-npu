@@ -25,6 +25,8 @@ namespace opl = tsr::opl;
 // Small helpers
 // ---------------------------------------------------------------------------------------------
 
+static inline void tsr_mix(uint64_t * h, uint64_t v);
+
 static uint32_t tsr_l16(uint64_t n) {            // L(n): lines of n f32 values (VU §4.2)
     return (uint32_t) ((n + 15u) / 16u);
 }
@@ -56,6 +58,12 @@ static bool tsr_fail(std::string * why, const char * fmt, ...) {
         *why = buf;
     }
     return false;
+}
+
+bool tsr_gdn_is_replay(const ggml_tensor * node) {
+    return node->op == GGML_OP_GATED_DELTA_NET &&
+           (node->src[6] != nullptr || node->src[7] != nullptr || node->src[8] != nullptr || node->src[9] != nullptr ||
+            tsr_param_i32(node, 1) != 0);
 }
 
 bool tsr_node_is_noop(const ggml_tensor * node) {
@@ -780,15 +788,10 @@ static bool tsr_lower_fa(const tsr_build_env & env, bool probe, const ggml_tenso
 // CPY (f32 -> f32, into src1) and CONT (f32, a new contiguous tensor): whole rows. A copy whose two sides
 // have different row lengths but the same number of values is regrouped into the source's rows when the
 // destination is one dense run (a CONT of a head-strided view, the Gated DeltaNet state into its cache
-// cell): the rows are then the source's ne0 values, which are whole lines.
-static bool tsr_lower_cpy(const tsr_build_env & env, bool probe, const ggml_tensor * node, tsr_rec * r, std::string * why) {
-    const ggml_tensor * s = node->src[0];
-    if (s == nullptr || s->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32 || ggml_nelements(s) != ggml_nelements(node)) {
-        return tsr_fail(why, "%s: F32 -> F32 with the same number of values only", ggml_op_name(node->op));
-    }
-    if (node->view_src != nullptr && tsr_foreign_buffer(env, node)) {
-        return tsr_fail(why, "%s writes '%s', which is in another backend's memory", ggml_op_name(node->op), tsr_base(node)->name);
-    }
+// cell): the rows are then the source's ne0 values, which are whole lines. A copy that neither rule takes
+// is tried with dense rows (SW-114: tsr_lower_cpy_dense).
+static bool tsr_lower_cpy_rules(const tsr_build_env & env, bool probe, const ggml_tensor * node, const ggml_tensor * s, tsr_rec * r,
+                                std::string * why) {
     tsr_rows D, S;
     if (s->ne[0] == node->ne[0] && ggml_nrows(s) == ggml_nrows(node)) {
         if (!tsr_out_rows(env, probe, node, "destination", &D, why) || !tsr_f32_rows(env, probe, s, "source", &S, why)) {
@@ -820,6 +823,144 @@ static bool tsr_lower_cpy(const tsr_build_env & env, bool probe, const ggml_tens
     const opl::cpy_args w{ dh, rl, S.h, S.stride, rl, (uint32_t) S.rows };
     opl::put_args(w, r->args);
     return true;
+}
+
+// SW-114: the rows of a tensor after joining the first `joined` dimensions that follow each other (each joined dimension d has
+// nb[d] = the elements so far times 4, a dimension of one element is skipped): the elements of one row, the rows (the rest of the
+// dimensions must be equally spaced rows), and the bytes between rows (0 for one row).
+struct tsr_dense {
+    uint64_t row_elems = 0, rows = 0, stride = 0;
+};
+static bool tsr_dense_rows(const int64_t * ne, const size_t * nb, int joined, tsr_dense * o) {
+    if (nb[0] != 4) {
+        return false;
+    }
+    uint64_t elems = (uint64_t) ne[0];
+    int d = 1;
+    for (; d < joined; ++d) {
+        if (ne[d] == 1) {
+            continue;
+        }
+        if ((uint64_t) nb[d] != elems * 4ull) {
+            return false;
+        }
+        elems *= (uint64_t) ne[d];
+    }
+    uint64_t rows = 1, st = 0, next = 0;
+    for (; d < GGML_MAX_DIMS; ++d) {
+        if (ne[d] == 1) {
+            continue;
+        }
+        if (st == 0) {
+            st = nb[d];
+        } else if ((uint64_t) nb[d] != next) {
+            return false;
+        }
+        rows *= (uint64_t) ne[d];
+        next = (uint64_t) nb[d] * (uint64_t) ne[d];
+    }
+    o->row_elems = elems;
+    o->rows = rows;
+    o->stride = rows > 1 ? st : 0;
+    return true;
+}
+
+// The same rows on both sides with the strides of each side of its own, whole lines, the longest rows first.
+static bool tsr_dense_pair(const int64_t * ne, const size_t * nbd, const size_t * nbs, int max_joined, tsr_dense * D, tsr_dense * S) {
+    for (int j = max_joined; j >= 1; --j) {
+        if (!tsr_dense_rows(ne, nbd, j, D) || !tsr_dense_rows(ne, nbs, j, S) || D->row_elems != S->row_elems || D->rows != S->rows) {
+            continue;
+        }
+        bool ok = D->row_elems != 0 && (D->row_elems * 4) % TSR_LINE_BYTES == 0 && D->row_elems * 4 / TSR_LINE_BYTES <= UINT32_MAX &&
+                  D->rows <= UINT32_MAX;
+        for (const tsr_dense * x : { D, S }) {
+            ok = ok && (x->rows <= 1 || (x->stride % TSR_LINE_BYTES == 0 && x->stride >= x->row_elems * 4 &&
+                                         x->stride / TSR_LINE_BYTES <= UINT32_MAX));
+        }
+        if (ok) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A CPY of two views of the same shape whose rows (tsr_dense_rows) are whole lines, with the strides of each side of its own:
+// Gated DeltaNet's pending rows (v: the token rows of a convolution output into the cells' dense rows; g and beta: the n tokens'
+// gates as one row), the conv window (a window of the CONCAT into the cells of several sequences). When no length of row fits both
+// sides, dimensions 2 and 3 are copied one slice at a time (a record each, at most 16).
+static bool tsr_lower_cpy_dense(const tsr_build_env & env, bool probe, const ggml_tensor * node, const ggml_tensor * s, tsr_rec * r,
+                                std::string * why) {
+    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+        if (s->ne[d] != node->ne[d]) {
+            return tsr_fail(why, "%s: the two sides differ in shape", ggml_op_name(node->op));
+        }
+    }
+    const uint64_t slices = (uint64_t) node->ne[2] * (uint64_t) node->ne[3];
+    tsr_dense D, S;
+    bool whole = tsr_dense_pair(node->ne, node->nb, s->nb, GGML_MAX_DIMS, &D, &S);
+    if (!whole) {
+        const int64_t ne2[GGML_MAX_DIMS] = { node->ne[0], node->ne[1], 1, 1 };
+        if (slices > 16) {
+            return tsr_fail(why, "%s: %llu slices, at most 16", ggml_op_name(node->op), (unsigned long long) slices);
+        }
+        if (!tsr_dense_pair(ne2, node->nb, s->nb, 2, &D, &S)) {
+            return tsr_fail(why, "%s: no length of row that is whole lines fits both sides", ggml_op_name(node->op));
+        }
+    }
+    if (node->view_src != nullptr && tsr_foreign_buffer(env, node)) {
+        return tsr_fail(why, "%s writes '%s', which is in another backend's memory", ggml_op_name(node->op), tsr_base(node)->name);
+    }
+    uint32_t dh = 0, sh = 0;
+    if (!tsr_addr(env, probe, node, "destination", &dh, why) || !tsr_addr(env, probe, s, "source", &sh, why)) {
+        return false;
+    }
+    const uint32_t rl = (uint32_t) (D.row_elems * 4 / TSR_LINE_BYTES);
+    const uint32_t dst_stride = D.rows > 1 ? (uint32_t) (D.stride / TSR_LINE_BYTES) : rl;
+    const uint32_t src_stride = S.rows > 1 ? (uint32_t) (S.stride / TSR_LINE_BYTES) : rl;
+    const uint64_t n_rec = whole ? 1 : slices;
+    for (uint64_t q = 0; q < n_rec; ++q) {
+        const uint64_t i2 = whole ? 0 : q % (uint64_t) node->ne[2], i3 = whole ? 0 : q / (uint64_t) node->ne[2];
+        const uint64_t doff = i2 * node->nb[2] + i3 * node->nb[3], soff = i2 * s->nb[2] + i3 * s->nb[3];
+        if (doff % TSR_LINE_BYTES != 0 || soff % TSR_LINE_BYTES != 0) {
+            return tsr_fail(why, "%s: a slice does not start on a line", ggml_op_name(node->op));
+        }
+        tsr_rec c;
+        c.kind = opl::K_CPY;
+        c.n_args = opl::cpy::NARGS;
+        const opl::cpy_args w{ dh + (uint32_t) (doff / TSR_LINE_BYTES), dst_stride, sh + (uint32_t) (soff / TSR_LINE_BYTES), src_stride, rl,
+                               (uint32_t) D.rows };
+        opl::put_args(w, c.args);
+        if (q == 0) {
+            *r = c;
+        } else if (!probe) {
+            r->more.push_back(c);
+        }
+        if (!probe && !tsr_plan_ok(env, c, why)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool tsr_lower_cpy(const tsr_build_env & env, bool probe, const ggml_tensor * node, tsr_rec * r, std::string * why) {
+    const ggml_tensor * s = node->src[0];
+    if (s == nullptr || s->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32 || ggml_nelements(s) != ggml_nelements(node)) {
+        return tsr_fail(why, "%s: F32 -> F32 with the same number of values only", ggml_op_name(node->op));
+    }
+    if (node->view_src != nullptr && tsr_foreign_buffer(env, node)) {
+        return tsr_fail(why, "%s writes '%s', which is in another backend's memory", ggml_op_name(node->op), tsr_base(node)->name);
+    }
+    std::string first;
+    if (tsr_lower_cpy_rules(env, probe, node, s, r, &first)) {
+        return true;
+    }
+    std::string second;
+    *r = tsr_rec();
+    if (tsr_lower_cpy_dense(env, probe, node, s, r, &second)) {
+        return true;
+    }
+    *r = tsr_rec();
+    return tsr_fail(why, "%s", first.c_str());
 }
 
 // FILL (ggml_fill, ggml_fill_inplace): every element of a contiguous F32 tensor becomes the f32 in op_params[0]. llama.cpp's
@@ -879,7 +1020,52 @@ static bool tsr_lower_fill(const tsr_build_env & env, bool probe, const ggml_ten
 // of the result is a row of the first operand followed by the row of the second, so two CPY records do it: the first operand's
 // rows into the result's rows at line 0, the second's after them. Rows are whole lines (ne0 a multiple of 16) so the stores
 // leave the neighbors alone. (The CONCAT of the conv state is another shape: tsr_conv_concat_ok.)
+// CONCAT along dim 1 of two F32 matrices of one slice (ne2 = ne3 = 1; SW-113: the replay conv window [C, n_conv] and the tokens
+// [C, T]): the result's rows are the first operand's rows and then the second's, so two CPY records do it. The rows are whole
+// lines (ne0 a multiple of 16).
+static bool tsr_lower_concat_rows(const tsr_build_env & env, bool probe, const ggml_tensor * node, tsr_rec * r, std::string * why) {
+    const ggml_tensor * a = node->src[0], * b = node->src[1];
+    if (a == nullptr || b == nullptr || node->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32) {
+        return tsr_fail(why, "CONCAT: F32 only");
+    }
+    if (a->ne[0] % 16 != 0 || a->ne[0] <= 0 || b->ne[0] != a->ne[0] || node->ne[0] != a->ne[0] || a->ne[2] != 1 || a->ne[3] != 1 ||
+        b->ne[2] != 1 || b->ne[3] != 1 || node->ne[2] != 1 || node->ne[3] != 1 || node->ne[1] != a->ne[1] + b->ne[1] ||
+        a->ne[1] <= 0 || b->ne[1] <= 0) {
+        return tsr_fail(why, "CONCAT along dim 1: one slice of rows that are whole lines (ne0 %lld, a multiple of 16) wanted",
+                        (long long) a->ne[0]);
+    }
+    tsr_rows D, A, B;
+    if (!tsr_out_rows(env, probe, node, "result", &D, why) || !tsr_f32_rows(env, probe, a, "first operand", &A, why) ||
+        !tsr_f32_rows(env, probe, b, "second operand", &B, why)) {
+        return false;
+    }
+    if (D.rows != (uint64_t) node->ne[1] || A.rows != (uint64_t) a->ne[1] || B.rows != (uint64_t) b->ne[1]) {
+        return tsr_fail(why, "CONCAT along dim 1: the operands' rows do not match the result's");
+    }
+    const uint32_t la = tsr_l16(A.elems), dstride = D.rows > 1 ? D.stride : la;
+    r->kind = opl::K_CPY;
+    r->n_args = opl::cpy::NARGS;
+    const opl::cpy_args w0{ D.h, dstride, A.h, A.rows > 1 ? A.stride : la, la, (uint32_t) A.rows };
+    opl::put_args(w0, r->args);
+    if (!probe && !tsr_plan_ok(env, *r, why)) {
+        return false;
+    }
+    tsr_rec s;
+    s.kind = opl::K_CPY;
+    s.n_args = opl::cpy::NARGS;
+    const opl::cpy_args w1{ D.h + (uint32_t) (A.rows * dstride), dstride, B.h, B.rows > 1 ? B.stride : la, la, (uint32_t) B.rows };
+    opl::put_args(w1, s.args);
+    if (!probe && !tsr_plan_ok(env, s, why)) {
+        return false;
+    }
+    r->more.push_back(s);
+    return true;
+}
+
 static bool tsr_lower_concat(const tsr_build_env & env, bool probe, const ggml_tensor * node, tsr_rec * r, std::string * why) {
+    if (tsr_param_i32(node, 0) == 1) {
+        return tsr_lower_concat_rows(env, probe, node, r, why);
+    }
     const ggml_tensor * a = node->src[0], * b = node->src[1];
     if (a == nullptr || b == nullptr || node->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
         tsr_param_i32(node, 0) != 0) {
@@ -1336,17 +1522,16 @@ static bool tsr_gdn_token_rows(const tsr_build_env & env, bool probe, const ggml
 // state tensor, STATE_OUT follows the result's rows. The record is the whole node's: all T tokens, the final state as slot 0
 // (tsr_lower_gdn_slots splits it for K > 1 state snapshots).
 static bool tsr_lower_gdn(const tsr_build_env & env, bool probe, const ggml_tensor * node, const ggml_tensor * cell, bool in_place,
-                          tsr_rec * r, std::string * why) {
+                          tsr_rec * r, std::string * why, bool replay_ok = false) {
     const ggml_tensor * q = node->src[0], * k = node->src[1], * v = node->src[2], * g = node->src[3], * b = node->src[4],
                       * s = node->src[5];
     if (!q || !k || !v || !g || !b || !s) {
         return tsr_fail(why, "GATED_DELTA_NET without all six operands");
     }
-    if (node->src[6] != nullptr || node->src[7] != nullptr || node->src[8] != nullptr || node->src[9] != nullptr ||
-        tsr_param_i32(node, 1) != 0) {
+    if (!replay_ok && tsr_gdn_is_replay(node)) {
         // ggml_gated_delta_net_ext, llama.cpp's rs_replay form (MTP drafts on the hybrid models): src[6..9] are the
-        // pending K / V / g·beta rows and their count, op param 1 the pending token count; the record has no replay
-        return tsr_fail(why, "GATED_DELTA_NET with a replay of pending tokens (src[6..9], op param 1)");
+        // pending K / V / g·beta rows and their count, op param 1 the pending token count (tsr_lower_gdn_replay)
+        return tsr_fail(why, "GATED_DELTA_NET with a replay of pending tokens (src[6..9], op param 1) outside tsr_lower_gdn_replay");
     }
     if (node->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || s->type != GGML_TYPE_F32) {
         return tsr_fail(why, "GATED_DELTA_NET: operands are not F32");
@@ -1421,6 +1606,187 @@ static bool tsr_lower_gdn(const tsr_build_env & env, bool probe, const ggml_tens
     a[gd::N_TOKENS] = (uint32_t) T; a[gd::N_SEQS] = (uint32_t) ns;
     a[gd::SCALE] = tsr_bits(1.0f / sqrtf((float) Sv));          // ggml-cpu: the output is scaled by 1 / sqrtf(S_v)
     return true;
+}
+
+// The replay form of the Gated DeltaNet (SW-112, tsr-build.h). llama.cpp's rs_replay node (ggml_gated_delta_net_ext) runs the r kept
+// pending tokens of the cell (their k, v, gate and beta rows, gathered into copies at src[6..8]) and then the T new tokens; with
+// keep the cell keeps the state after the replay, else the state after the new tokens. The kind has no replay: two records of the
+// one kind. A runs the r tokens with Q = K (q reaches the output only, and A's output is a sink) and B the new tokens. Each is the
+// per-token step of the K = 1 record, with the state passing through DRAM as f32, so the chain is bit-identical to one record over
+// r + T tokens (the chain of SW-83).
+uint64_t tsr_gdn_sink_y_bytes(const ggml_tensor * node) {
+    const ggml_tensor * v = node->src[2];
+    return v == nullptr || v->ne[0] <= 0 ? 0 : (uint64_t) v->ne[1] * (uint64_t) v->ne[0] * (uint64_t) ((v->ne[0] + 15) / 16) * TSR_LINE_BYTES;
+}
+
+uint64_t tsr_gdn_sink_x_bytes(const ggml_tensor * node) {
+    const ggml_tensor * v = node->src[2];
+    const int64_t n_pend = tsr_param_i32(node, 1);
+    return v == nullptr || v->ne[0] <= 0 || n_pend <= 0
+               ? 0
+               : (uint64_t) n_pend * (uint64_t) v->ne[1] * (uint64_t) ((v->ne[0] + 15) / 16) * TSR_LINE_BYTES;
+}
+
+uint64_t tsr_graph_sink_bytes(const ggml_cgraph * cg) {
+    uint64_t need = 0;
+    uint32_t slot = 0;
+    for (int i = 0; i < cg->n_nodes; ++i) {
+        const ggml_tensor * n = cg->nodes[i];
+        if (!tsr_gdn_is_replay(n) || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        need = std::max<uint64_t>(need, tsr_gdn_sink_y_bytes(n) + (uint64_t) (slot + 1u) * tsr_gdn_sink_x_bytes(n));
+        slot++;
+    }
+    return need;
+}
+
+std::vector<const ggml_tensor *> tsr_replay_inputs(const ggml_cgraph * cg) {
+    std::vector<const ggml_tensor *> v;
+    for (int i = 0; i < cg->n_nodes; ++i) {
+        const ggml_tensor * n = cg->nodes[i];
+        if (!tsr_gdn_is_replay(n) || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || n->src[9] == nullptr) {
+            continue;
+        }
+        if (std::find(v.begin(), v.end(), n->src[9]) == v.end()) {
+            v.push_back(n->src[9]);
+        }
+    }
+    return v;
+}
+
+uint64_t tsr_graph_key_values(uint64_t key, const std::vector<int32_t> & values) {
+    uint64_t h = key;
+    tsr_mix(&h, values.size());
+    for (int32_t x : values) {
+        tsr_mix(&h, (uint64_t) (uint32_t) x);
+    }
+    return h;
+}
+
+bool tsr_lower_gdn_replay(const tsr_build_env & env, bool probe, const ggml_tensor * node, const ggml_tensor * cell, uint32_t slot,
+                          tsr_gdn_replay_recs * out, std::string * why) {
+    *out = tsr_gdn_replay_recs();
+    const ggml_tensor * pk = node->src[6], * pv = node->src[7], * pgb = node->src[8], * nrep = node->src[9];
+    if (pk == nullptr || pv == nullptr || pgb == nullptr || nrep == nullptr || node->src[2] == nullptr || node->src[0] == nullptr ||
+        node->src[1] == nullptr || node->src[3] == nullptr) {
+        return tsr_fail(why, "GATED_DELTA_NET: the replay form has all of src[6..9] or none");
+    }
+    const int64_t n_pend = tsr_param_i32(node, 1);
+    const bool keep = tsr_param_i32(node, 2) != 0;
+    const int64_t Sv = node->src[2]->ne[0], Hv = node->src[2]->ne[1], T = node->src[2]->ne[2], ns = node->src[2]->ne[3],
+                  Hk = node->src[0]->ne[1];
+    if (n_pend < 1 || n_pend > (int64_t) TSR_GDN_REPLAY_PEND_MAX) {
+        return tsr_fail(why, "GATED_DELTA_NET replay of %lld pending tokens (1 .. %u)", (long long) n_pend, TSR_GDN_REPLAY_PEND_MAX);
+    }
+    if (ns != 1) {
+        return tsr_fail(why, "GATED_DELTA_NET replay for %lld sequences in one ubatch: one sequence only (SW-112)", (long long) ns);
+    }
+    if (node->src[3]->ne[0] != 1 || Hv % 16 != 0 || node->src[1]->ne[0] != Sv) {
+        return tsr_fail(why, "GATED_DELTA_NET replay: a scalar gate, H_v a multiple of 16 and S_k = S_v (H_v %lld, g0 %lld)",
+                        (long long) Hv, (long long) node->src[3]->ne[0]);
+    }
+    if (pk->type != GGML_TYPE_F32 || pv->type != GGML_TYPE_F32 || pgb->type != GGML_TYPE_F32 || !ggml_is_contiguous(pk) ||
+        !ggml_is_contiguous(pv) || !ggml_is_contiguous(pgb) || pk->ne[0] != Sv || pk->ne[1] != Hk || pk->ne[2] != n_pend ||
+        pk->ne[3] != 1 || pv->ne[0] != Sv || pv->ne[1] != Hv || pv->ne[2] != n_pend || pv->ne[3] != 1 || pgb->ne[0] != 1 ||
+        pgb->ne[1] != Hv || pgb->ne[2] != 2 * n_pend || pgb->ne[3] != 1) {
+        return tsr_fail(why, "GATED_DELTA_NET replay: the pending rows are not contiguous F32 k [S, H_k, n_pend], v [S, H_v, n_pend], "
+                             "gate and beta [1, H_v, 2 n_pend]");
+    }
+    if (nrep->type != GGML_TYPE_I32 || ggml_nelements(nrep) != 1 || !tsr_is_leaf(nrep) || !ggml_is_contiguous(nrep)) {
+        return tsr_fail(why, "GATED_DELTA_NET replay: the pending count '%s' is not a leaf of one I32", nrep->name);
+    }
+    if (tsr_param_i32(node, 0) != 1) {
+        return tsr_fail(why, "GATED_DELTA_NET replay with K = %d state snapshots", tsr_param_i32(node, 0));
+    }
+    if (!tsr_kind_in_image(env.kinds, opl::K_GATED_DELTA_NET) || !tsr_kind_in_image(env.kinds, opl::K_CPY)) {
+        return tsr_fail(why, "GATED_DELTA_NET replay: GATED_DELTA_NET or CPY is not in the booted image (%s)", env.image.c_str());
+    }
+    // B: the node's own record (all the operands of the new tokens), on the cell if there is a group
+    tsr_rec b;
+    if (!tsr_lower_gdn(env, probe, node, cell, true, &b, why, true)) {
+        return false;
+    }
+    int32_t r = 0;
+    if (!probe) {
+        std::vector<int32_t> rv;
+        if (!env.read_i32 || !env.read_i32(nrep, &rv) || rv.size() != 1) {
+            return tsr_fail(why, "GATED_DELTA_NET replay: the count of pending tokens '%s' cannot be read", nrep->name);
+        }
+        r = rv[0];
+        if (r < 0 || r > n_pend) {
+            return tsr_fail(why, "GATED_DELTA_NET replay: %d pending tokens to replay of at most %lld", r, (long long) n_pend);
+        }
+    }
+    namespace gd = opl::gdn;
+    const uint32_t L = (uint32_t) Sv / 16u, Lg = tsr_l16((uint64_t) Hv), Hk32 = (uint32_t) Hk, Hv32 = (uint32_t) Hv;
+    const uint32_t nt = (uint32_t) (T * ns);
+    const uint32_t dh = b.args[gd::DST];
+    const uint32_t state_r = probe ? 0u : dh + nt * Hv32 * L;           // the node's state rows R
+    uint32_t pkh = 0, pvh = 0, pgbh = 0, sh = 0;
+    if (!tsr_addr(env, probe, pk, "pending k", &pkh, why) || !tsr_addr(env, probe, pv, "pending v", &pvh, why) ||
+        !tsr_addr(env, probe, pgb, "pending gate / beta", &pgbh, why)) {
+        return false;
+    }
+    if (cell == nullptr && !tsr_addr(env, probe, node->src[5], "state", &sh, why)) {
+        return false;
+    }
+    // the sinks
+    uint32_t xh = 0, yh = 0;
+    if (!probe) {
+        tsr_tloc loc;
+        const uint64_t yb = tsr_gdn_sink_y_bytes(node), xb = tsr_gdn_sink_x_bytes(node), need = yb + (uint64_t) (slot + 1u) * xb;
+        if (!env.sink || !env.sink(need, &loc) || loc.off % TSR_BEAT_BYTES != 0 ||
+            (loc.off + need) / TSR_BEAT_BYTES > 0x0FFFFFFFull) {
+            return tsr_fail(why, "GATED_DELTA_NET replay: the sink area of %llu bytes is not there", (unsigned long long) need);
+        }
+        yh = tsr_dram_handle(loc.ch, loc.off);
+        xh = tsr_dram_handle(loc.ch, loc.off + yb + (uint64_t) slot * xb);
+    }
+    const uint32_t cell_h = b.args[gd::STATE_OUT];            // the cell, with a group (tsr_lower_gdn wrote it for both words)
+    // A (r > 0, always in probe mode): the r pending tokens, Q = K, the attention rows into the sink slot
+    if (probe || r > 0) {
+        tsr_rec a = b;
+        uint32_t * w = a.args;
+        w[gd::DST] = xh;
+        w[gd::STATE_OUT] = cell != nullptr ? cell_h : state_r;
+        w[gd::STATE_IN] = cell != nullptr ? cell_h : sh;
+        w[gd::Q] = pkh; w[gd::Q_HEAD_STRIDE] = L; w[gd::Q_TOKEN_STRIDE] = Hk32 * L;
+        w[gd::K] = pkh; w[gd::K_HEAD_STRIDE] = L; w[gd::K_TOKEN_STRIDE] = Hk32 * L;
+        w[gd::V] = pvh; w[gd::V_HEAD_STRIDE] = L; w[gd::V_TOKEN_STRIDE] = Hv32 * L;
+        w[gd::G] = pgbh; w[gd::G_TOKEN_STRIDE] = Lg;
+        w[gd::BETA] = pgbh + (uint32_t) n_pend * Lg; w[gd::BETA_TOKEN_STRIDE] = Lg;
+        w[gd::N_TOKENS] = probe ? 1u : (uint32_t) r;
+        w[gd::N_SEQS] = 1u;
+        if (!tsr_plan_ok(env, a, why)) {
+            return false;
+        }
+        out->a.push_back(a);
+    }
+    // B's states: with a group both on the cell (keep: the cell stays at the state after the replay and B writes the node's dead
+    // state rows); without, A wrote R, B continues from there, and with keep B's final state goes to the sink Y
+    if (cell != nullptr) {
+        b.args[gd::STATE_IN] = cell_h;
+        b.args[gd::STATE_OUT] = keep ? state_r : cell_h;
+    } else {
+        b.args[gd::STATE_IN] = probe || r > 0 ? state_r : sh;
+        b.args[gd::STATE_OUT] = keep ? yh : state_r;
+        if (keep && (probe || r == 0)) {
+            // the graph's CPY moves R into the cell: with nothing replayed R is the state the cell has, copy it there first
+            tsr_rec c;
+            c.kind = opl::K_CPY;
+            c.n_args = opl::cpy::NARGS;
+            const uint32_t row = (uint32_t) Sv * L;
+            const opl::cpy_args w{ state_r, row, sh, row, row, Hv32 };
+            opl::put_args(w, c.args);
+            if (!tsr_plan_ok(env, c, why)) {
+                return false;
+            }
+            out->pre.push_back(c);
+        }
+    }
+    out->b = b;
+    return tsr_plan_ok(env, b, why);
 }
 
 // GATED_DELTA_NET with K state snapshots (SW-83): ggml_gated_delta_net(..., K) writes the state after each of the last
@@ -1500,7 +1866,69 @@ struct tsr_conv_parts {
     const ggml_tensor * x = nullptr;        // [C, T, n_seqs]: the tokens' channel rows
     const ggml_tensor * w = nullptr;        // [d_conv, C] taps
     uint32_t dc = 0, C = 0, T = 0, ns = 0;
+    // SW-113, the replay form: the SSM_CONV reads the CONT of the transposed window (concat is then the dim-1 CONCAT `cols`, state
+    // is not used)
+    bool replay = false;
+    const ggml_tensor * cont = nullptr;
 };
+
+// SW-113: llama.cpp's rs_replay builds the conv window channels first (build_conv_state_replay, n_seqs = 1):
+//   W = GET_ROWS(hist, rs_rep_cols)          [C, n_conv]   hist: the cell's history rows, a reshape of a view of cache_r_l<N>
+//   cols = CONCAT(W, x, dim 1)               [C, n_conv + T]
+//   CPY(view of cols, view of the cell)      the n_conv (or n_conv + T) last columns: commits the window
+//   conv_input = CONT(TRANSPOSE(cols))       [n_conv + T, C]; read by the SSM_CONV only
+// W, the CONCAT and the commit are generic records (GET_ROWS, two CPYs, CPY). The CONT becomes one CPY that copies cols into
+// conv_input as rows of C channels: the device's window layout, the tensor does not hold the transposed values. The SSM_CONV record
+// reads its window from there. It does not read cols: ggml-alloc frees cols after the CONT, and the SSM_CONV's result may take its
+// bytes. Its state output is the window's own first rows (STATE_OUT = STATE_IN, which the kind allows): the commit has been made.
+struct tsr_conv_rep {
+    const ggml_tensor * cont = nullptr, * cols = nullptr, * w = nullptr, * x = nullptr;   // w: the GET_ROWS of the window
+    uint32_t n_conv = 0, C = 0, T = 0;
+};
+
+static bool tsr_conv_rep_of_cont(const ggml_tensor * cont, tsr_conv_rep * p, std::string * why) {
+    if (cont == nullptr || cont->op != GGML_OP_CONT || cont->type != GGML_TYPE_F32 || cont->view_src != nullptr ||
+        cont->src[0] == nullptr || cont->src[0]->op != GGML_OP_TRANSPOSE || cont->src[0]->src[0] == nullptr) {
+        return tsr_fail(why, "not a CONT of a transposed window");
+    }
+    const ggml_tensor * cols = cont->src[0]->src[0];
+    if (cols->op != GGML_OP_CONCAT || tsr_param_i32(cols, 0) != 1 || cols->type != GGML_TYPE_F32 || cols->view_src != nullptr ||
+        cols->src[0] == nullptr || cols->src[1] == nullptr) {
+        return tsr_fail(why, "not a CONT of a CONCAT along dim 1");
+    }
+    const ggml_tensor * w = cols->src[0], * x = cols->src[1];
+    if (w->op != GGML_OP_GET_ROWS || w->src[0] == nullptr || w->src[1] == nullptr || w->type != GGML_TYPE_F32) {
+        return tsr_fail(why, "the window is not a GET_ROWS of the conv history");
+    }
+    const ggml_tensor * t = w->src[0];
+    while (t != nullptr && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->src[0] != nullptr) {
+        t = t->src[0];
+    }
+    const ggml_tensor * ids = w->src[1];
+    if (t == nullptr || t->op != GGML_OP_NONE || strncmp(t->name, "cache_r_l", 9) != 0 || ids->type != GGML_TYPE_I32 ||
+        ids->ne[1] != 1 || ids->ne[2] != 1 || ids->ne[3] != 1 || !ggml_is_contiguous(ids) || !tsr_is_leaf(ids)) {
+        return tsr_fail(why, "the window rows are not those of a conv history cache by a leaf of one sequence's column ids");
+    }
+    const int64_t C = cols->ne[0], n_conv = w->ne[1], T = x->ne[1];
+    if (C <= 0 || (C & 15) != 0 || n_conv < 1 || n_conv + 1 > (int64_t) opl::sconv::D_CONV_MAX || T < 1 || ids->ne[0] != n_conv ||
+        w->ne[0] != C || w->ne[2] != 1 || w->ne[3] != 1 || w->src[0]->ne[0] != C || w->src[0]->ne[2] != 1 || w->src[0]->ne[3] != 1 ||
+        x->type != GGML_TYPE_F32 || x->ne[0] != C || x->ne[2] != 1 || x->ne[3] != 1 || cols->ne[1] != n_conv + T || cols->ne[2] != 1 ||
+        cols->ne[3] != 1 || cont->ne[0] != n_conv + T || cont->ne[1] != C || cont->ne[2] != 1 || cont->ne[3] != 1 ||
+        !ggml_is_contiguous(cont)) {
+        return tsr_fail(why, "the replay window's shape: one sequence, C a multiple of 16 (C %lld, d_conv %lld, T %lld)", (long long) C,
+                        (long long) n_conv + 1, (long long) T);
+    }
+    if (p != nullptr) {
+        p->cont = cont;
+        p->cols = cols;
+        p->w = w;
+        p->x = x;
+        p->n_conv = (uint32_t) n_conv;
+        p->C = (uint32_t) C;
+        p->T = (uint32_t) T;
+    }
+    return true;
+}
 
 // Where the CONCAT's conv state comes from: the cache itself (the build_rs of a cache that holds no snapshots reads a
 // view of it in place) or the GET_ROWS gather of it (the snapshot form), through the reshapes and views of build_rs.
@@ -1566,7 +1994,25 @@ static bool tsr_conv_parts_of(const ggml_tensor * conv, tsr_conv_parts * p, std:
     if (conv->type != GGML_TYPE_F32 || conv->src[1] == nullptr || conv->src[1]->type != GGML_TYPE_F32) {
         return tsr_fail(why, "SSM_CONV: F32 operands only");
     }
-    if (!tsr_conv_concat_ok(conv->src[0], p, why)) {
+    tsr_conv_parts local;
+    if (p == nullptr) {
+        p = &local;
+    }
+    if (conv->src[0] != nullptr && conv->src[0]->op == GGML_OP_CONT) {
+        tsr_conv_rep rp;
+        if (!tsr_conv_rep_of_cont(conv->src[0], &rp, why)) {
+            return false;
+        }
+        p->concat = rp.cols;
+        p->state = nullptr;
+        p->x = rp.x;
+        p->dc = rp.n_conv + 1u;
+        p->C = rp.C;
+        p->T = rp.T;
+        p->ns = 1;
+        p->replay = true;
+        p->cont = rp.cont;
+    } else if (!tsr_conv_concat_ok(conv->src[0], p, why)) {
         return false;
     }
     const ggml_tensor * w = conv->src[1];
@@ -1652,6 +2098,66 @@ bool tsr_lower_conv_window(const tsr_build_env & env, bool probe, const ggml_ten
     return true;
 }
 
+bool tsr_is_conv_window_cont(const ggml_tensor * node) {
+    return tsr_conv_rep_of_cont(node, nullptr, nullptr);
+}
+
+// The CPY of the replay window's CONT (tsr_conv_rep): cols into conv_input, n_conv + T rows of C channels.
+static bool tsr_lower_conv_rep_cont(const tsr_build_env & env, bool probe, const ggml_tensor * cont, tsr_rec * r, std::string * why) {
+    tsr_conv_rep p;
+    if (!tsr_conv_rep_of_cont(cont, &p, why)) {
+        return false;
+    }
+    if (!tsr_kind_in_image(env.kinds, opl::K_SSM_CONV) || !tsr_kind_in_image(env.kinds, opl::K_CPY) || tsr_foreign_buffer(env, p.w->src[0])) {
+        return tsr_fail(why, "CONT of a conv window: SSM_CONV or CPY is not in the booted image (%s) or the conv cache is not in "
+                        "Tesseract memory", env.image.c_str());
+    }
+    uint32_t dh = 0, sh = 0;
+    if (!tsr_addr(env, probe, cont, "conv window", &dh, why) || !tsr_addr(env, probe, p.cols, "window columns", &sh, why)) {
+        return false;
+    }
+    const uint32_t Lc = p.C / 16u;
+    r->kind = opl::K_CPY;
+    r->n_args = opl::cpy::NARGS;
+    const opl::cpy_args w{ dh, Lc, sh, Lc, Lc, p.n_conv + p.T };
+    opl::put_args(w, r->args);
+    return true;
+}
+
+// The SSM_CONV record of the replay form: it reads the window from conv_input (the CONT's tensor; n_conv rows of history, then the
+// T token rows) and writes the new state over the same lines (the commit is the window's own CPY).
+static bool tsr_lower_conv_rep(const tsr_build_env & env, bool probe, const tsr_conv_parts & p, const ggml_tensor * conv,
+                               const ggml_tensor * silu, tsr_rec * r, std::string * why) {
+    if (!tsr_conv_state_in_device(env, p.concat) || tsr_foreign_buffer(env, p.w) || !tsr_kind_in_image(env.kinds, opl::K_CPY)) {
+        return tsr_fail(why, "SSM_CONV: its conv cache or taps are in another backend's memory, or CPY is not in the booted image");
+    }
+    const ggml_tensor * out = silu != nullptr ? silu : conv;
+    if (silu != nullptr && (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || silu->src[0] != conv ||
+                            !ggml_are_same_shape(silu, conv))) {
+        return tsr_fail(why, "SSM_CONV + SILU: not a SILU of the convolution");
+    }
+    tsr_rows D;
+    uint32_t win = 0, wh = 0;
+    if (!tsr_out_rows(env, probe, out, "result", &D, why) || !tsr_addr(env, probe, p.cont, "conv window", &win, why) ||
+        !tsr_addr(env, probe, p.w, "taps", &wh, why)) {
+        return false;
+    }
+    const uint32_t Lc = p.C / 16u;
+    if (p.T > 1 && (D.rows != (uint64_t) p.T || D.stride < Lc)) {
+        return tsr_fail(why, "SSM_CONV: the token rows are not a single run of T rows");
+    }
+    namespace c = opl::sconv;
+    r->kind = opl::K_SSM_CONV;
+    r->n_args = c::NARGS;
+    uint32_t * a = r->args;
+    a[c::DST] = D.h; a[c::DST_TOKEN_STRIDE] = p.T > 1 ? D.stride : Lc;
+    a[c::X] = win + (p.dc - 1u) * Lc; a[c::X_TOKEN_STRIDE] = Lc;
+    a[c::STATE_IN] = win; a[c::STATE_OUT] = win; a[c::W] = wh;
+    a[c::N_CH] = p.C; a[c::D_CONV] = p.dc; a[c::N_TOKENS] = p.T; a[c::N_SEQS] = 1u;
+    a[c::FLAGS] = silu != nullptr ? c::FLAG_SILU : 0u;
+    return true;
+}
+
 // The fused record. conv: the SSM_CONV node; silu: the SILU node that follows it (or nullptr); cpy: the state
 // CPY node (or nullptr in probe mode, supports_op asks the SSM_CONV alone).
 bool tsr_lower_conv_group(const tsr_build_env & env, bool probe, const ggml_tensor * conv, const ggml_tensor * silu,
@@ -1659,6 +2165,9 @@ bool tsr_lower_conv_group(const tsr_build_env & env, bool probe, const ggml_tens
     tsr_conv_parts p;
     if (!tsr_conv_parts_of(conv, &p, why)) {
         return false;
+    }
+    if (p.replay) {
+        return tsr_lower_conv_rep(env, probe, p, conv, silu, r, why);
     }
     if (!probe && cpy == nullptr) {
         return tsr_fail(why, "SSM_CONV: no state CPY in the group (the record would not write the state)");
@@ -1808,7 +2317,13 @@ bool tsr_lower_m7(const tsr_build_env & env, bool probe, const ggml_tensor * nod
         case GGML_OP_SET_ROWS:       ok = tsr_lower_set_rows(env, probe, node, out, why); break;
         case GGML_OP_FLASH_ATTN_EXT: ok = tsr_lower_fa(env, probe, node, out, why); break;
         case GGML_OP_CPY:
-        case GGML_OP_CONT:           ok = tsr_lower_cpy(env, probe, node, out, why); break;
+        case GGML_OP_CONT:
+            if (node->op == GGML_OP_CONT && tsr_conv_rep_of_cont(node, nullptr, nullptr)) {   // the window of the replay conv (SW-113)
+                ok = tsr_lower_conv_rep_cont(env, probe, node, out, why);
+            } else {
+                ok = tsr_lower_cpy(env, probe, node, out, why);
+            }
+            break;
         case GGML_OP_UNARY:          ok = tsr_lower_unary(env, probe, node, out, why); break;
         case GGML_OP_FILL:           ok = tsr_lower_fill(env, probe, node, out, why); break;
         case GGML_OP_MUL_MAT_ID:
@@ -1822,7 +2337,21 @@ bool tsr_lower_m7(const tsr_build_env & env, bool probe, const ggml_tensor * nod
             return tsr_fail(why, "op %s belongs to a MoE routing or scale chain that did not fuse into one record (the graph differs "
                                  "from llama.cpp's build_moe_ffn: docs/design/06-software-verification.md SW-64)", ggml_op_desc(node));
         case GGML_OP_CONCAT:         ok = tsr_lower_concat(env, probe, node, out, why); break;
-        case GGML_OP_GATED_DELTA_NET: ok = tsr_lower_gdn_slots(env, probe, node, fused, true, out, why); break;
+        case GGML_OP_GATED_DELTA_NET:
+            if (tsr_gdn_is_replay(node)) {
+                tsr_gdn_replay_recs rr;
+                ok = tsr_lower_gdn_replay(env, probe, node, fused, env.gdn_slot, &rr, why);
+                if (ok) {
+                    std::vector<tsr_rec> all = rr.pre;
+                    all.insert(all.end(), rr.a.begin(), rr.a.end());
+                    all.push_back(rr.b);
+                    *out = all[0];
+                    out->more.assign(all.begin() + 1, all.end());
+                }
+            } else {
+                ok = tsr_lower_gdn_slots(env, probe, node, fused, true, out, why);
+            }
+            break;
         case GGML_OP_SSM_CONV:       ok = tsr_lower_conv_group(env, probe, node, nullptr, nullptr, out, why); break;
         default:
             return tsr_fail(why, "op %s has no device kind", ggml_op_desc(node));
@@ -2212,8 +2741,8 @@ static void tsr_moe_groups(const tsr_build_env & env, const ggml_cgraph * cg, ts
 static bool tsr_gdn_gather_shape(const ggml_cgraph * cg, int i, tsr_gdn_shape * sh) {
     const ggml_tensor * node = cg->nodes[i];
     const int n_nodes = cg->n_nodes;
-    if (node->src[5] == nullptr || node->src[0] == nullptr || node->src[2] == nullptr) {
-        return false;
+    if (node->src[5] == nullptr || node->src[0] == nullptr || node->src[2] == nullptr || tsr_gdn_is_replay(node)) {
+        return false;                                             // the replay form keeps no snapshots: tsr_gdn_view_shape
     }
     const int64_t Sv = node->src[2]->ne[0], Hv = node->src[2]->ne[1], T = node->src[2]->ne[2], ns = node->src[2]->ne[3];
     const int64_t nw = std::min<int64_t>(T, tsr_param_i32(node, 0));     // snapshot slots the graph's CPY writes (SW-83)
@@ -2302,9 +2831,13 @@ static bool tsr_gdn_gather_shape(const ggml_cgraph * cg, int i, tsr_gdn_shape * 
 static bool tsr_gdn_view_shape(const ggml_cgraph * cg, int i, tsr_gdn_shape * sh) {
     const ggml_tensor * node = cg->nodes[i];
     const int n_nodes = cg->n_nodes;
-    if (node->src[5] == nullptr || node->src[0] == nullptr || node->src[2] == nullptr || node->src[6] != nullptr ||
-        node->src[7] != nullptr || node->src[8] != nullptr || node->src[9] != nullptr || tsr_param_i32(node, 1) != 0) {
-        return false;                                             // no state, or the replay form (src[6..9]): not this group
+    if (node->src[5] == nullptr || node->src[0] == nullptr || node->src[2] == nullptr) {
+        return false;
+    }
+    const bool replay = tsr_gdn_is_replay(node);
+    if (replay && (node->src[6] == nullptr || node->src[7] == nullptr || node->src[8] == nullptr || node->src[9] == nullptr ||
+                   tsr_param_i32(node, 1) < 1)) {
+        return false;                                             // half a replay form
     }
     const int64_t Sv = node->src[2]->ne[0], Hv = node->src[2]->ne[1], T = node->src[2]->ne[2], ns = node->src[2]->ne[3];
     if (std::min<int64_t>(T, tsr_param_i32(node, 0)) != 1) {
@@ -2378,6 +2911,14 @@ static bool tsr_gdn_view_shape(const ggml_cgraph * cg, int i, tsr_gdn_shape * sh
     sh->cell0 = (int32_t) (view->view_offs / cache->nb[1]);
     sh->ids = nullptr;
     sh->from_cache = true;
+    sh->replay = replay;
+    for (int q = 0; replay && q < 3; ++q) {                       // the GET_ROWS that gathered the pending rows (earlier nodes)
+        const ggml_tensor * g = node->src[6 + q];
+        while (g != nullptr && (g->op == GGML_OP_RESHAPE || g->op == GGML_OP_VIEW)) g = g->src[0];
+        for (int j = 0; g != nullptr && g->op == GGML_OP_GET_ROWS && j < i; ++j) {
+            if (cg->nodes[j] == g) sh->pend[q] = j;
+        }
+    }
     return true;
 }
 
@@ -2417,6 +2958,38 @@ static bool tsr_gdn_state_group(const tsr_build_env & env, const ggml_cgraph * c
         c->slots = 1;
         c->in_place = true;
         c->absorb_cpy = true;
+        if (sh.replay) {
+            const ggml_tensor * node = cg->nodes[i];
+            c->replay = true;
+            c->rep_n = node->src[9];
+            c->n_pend = (uint32_t) tsr_param_i32(node, 1);
+            c->keep = tsr_param_i32(node, 2) != 0;
+            // SW-112: the replay record may run at the last of the gathers of the pending rows (where Tesseract Pivot hoists them,
+            // PV-17), when every node of the layer that fills, gathers or moves the cells of the state is before it: it reads the
+            // cell and writes it in place, so a node that clears or moves the cell must not come after it. Else at the node.
+            int last = -1;
+            for (int q = 0; q < 3; ++q) {
+                c->pend[q] = sh.pend[q];
+                last = sh.pend[q] < 0 || last < -1 ? -2 : std::max(last, sh.pend[q]);
+            }
+            c->emit_at = i;
+            if (last >= 0 && last < i) {
+                const ggml_tensor * cache = tsr_base(cg->nodes[sh.cpy]);
+                bool ok = true;
+                for (int j = 0; j < cg->n_nodes && ok; ++j) {
+                    const ggml_tensor * u = cg->nodes[j];
+                    if (j == i || j == sh.cpy || j == last || (u->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || tsr_node_is_noop(u)) continue;
+                    bool touches = tsr_base(u) == cache;
+                    for (int q = 0; q < GGML_MAX_SRC && !touches; ++q) {
+                        touches = u->src[q] != nullptr && tsr_base(u->src[q]) == cache;
+                    }
+                    ok = !touches || j < last;
+                }
+                if (ok) {
+                    c->emit_at = last;
+                }
+            }
+        }
         return true;
     }
     if (!env.read_i32) {
@@ -2474,6 +3047,26 @@ bool tsr_conv_group_shape(const ggml_cgraph * cg, int i, tsr_conv_shape * out) {
     tsr_conv_parts p;
     if (!tsr_conv_parts_of(node, &p, nullptr)) {
         return false;
+    }
+    if (p.replay) {
+        // SW-113: the CONT of the window (earlier, read by this SSM_CONV only) and the SILU that follows
+        int icont = -1;
+        for (int j = i - 1; j >= 0 && icont < 0; --j) {
+            if (cg->nodes[j] == p.cont) icont = j;
+        }
+        if (icont < 0 || !ggml_node_has_n_uses(cg, icont, 1) || (p.cont->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return false;
+        }
+        out->cont = icont;
+        if (ggml_node_has_n_uses(cg, i, 1)) {
+            const int k = tsr_fusion_user(cg, i);
+            const ggml_tensor * u = k >= 0 ? cg->nodes[k] : nullptr;
+            if (u != nullptr && (u->flags & GGML_TENSOR_FLAG_COMPUTE) && u->op == GGML_OP_UNARY &&
+                ggml_get_unary_op(u) == GGML_UNARY_OP_SILU && u->src[0] == node) {
+                out->silu = k;
+            }
+        }
+        return true;
     }
     int ic = -1, icpy = -1, isilu = -1;
     for (int j = i - 1; j >= 0 && ic < 0; --j) {
@@ -2537,6 +3130,7 @@ tsr_fusion tsr_build_fusion(const tsr_build_env & env, const ggml_cgraph * cg) {
     f.conv_cpy.assign(n, -1);
     f.conv_cpys.assign((size_t) n, {});
     f.conv_silu.assign(n, -1);
+    f.conv_cont.assign(n, -1);
     for (int i = 0; i < n; ++i) {            // SSM_CONV groups (tsr_lower_conv_group)
         const ggml_tensor * node = cg->nodes[i];
         if (node->op != GGML_OP_SSM_CONV || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !tsr_kind_in_image(env.kinds, opl::K_SSM_CONV)) {
@@ -2544,6 +3138,17 @@ tsr_fusion tsr_build_fusion(const tsr_build_env & env, const ggml_cgraph * cg) {
         }
         tsr_conv_shape cs;
         if (!tsr_conv_group_shape(cg, i, &cs)) {
+            continue;
+        }
+        if (cs.cont >= 0) {                  // the replay form (SW-113): the window's CONT is its own record, only the SILU folds in
+            int isilu = cs.silu;
+            if (isilu >= 0 && !(f.into[isilu] < 0 && tsr_can_hoist(cg, i, isilu, nullptr, cg->nodes[isilu]))) {
+                isilu = -1;
+            }
+            f.conv_cont[i] = cs.cont;
+            f.conv_silu[i] = isilu;
+            if (isilu >= 0) f.into[isilu] = i;
+            f.n_pairs++;
             continue;
         }
         const int ic = cs.concat, icpy = cs.cpy;
@@ -2578,16 +3183,21 @@ tsr_fusion tsr_build_fusion(const tsr_build_env & env, const ggml_cgraph * cg) {
         f.n_pairs++;
     }
     f.gdn_cell.assign(n, tsr_gdn_cell{});
+    uint32_t n_replay = 0;
     for (int i = 0; i < n; ++i) {            // GATED_DELTA_NET state cells (tsr_gdn_state_group, SW-82)
         const ggml_tensor * node = cg->nodes[i];
         if (node->op != GGML_OP_GATED_DELTA_NET || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
             !tsr_kind_in_image(env.kinds, opl::K_GATED_DELTA_NET)) {
             continue;
         }
+        if (tsr_gdn_is_replay(node)) {
+            f.gdn_cell[i].slot = n_replay++;                 // the layer's sink slot, with or without a group
+        }
         tsr_gdn_cell c;
         if (!tsr_gdn_state_group(env, cg, i, &c)) {
             continue;
         }
+        c.slot = f.gdn_cell[i].slot;
         f.gdn_cell[i] = c;
         if (c.in_place) {
             if (c.gather >= 0) f.into[c.gather] = i;

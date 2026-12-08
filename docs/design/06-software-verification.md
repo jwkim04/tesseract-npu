@@ -1255,7 +1255,7 @@ at most 4,096 experts per tensor; N a multiple of 16; K a multiple of the format
 a normalized top-k only (no bias, group selection, sigmoid or softmax-after-top-k: those graphs run the
 router on the CPU).
 
-### 7.10 Gated DeltaNet and the Qwen3.5 / 3.8 layer graph (SW-67 to SW-74, SW-78, SW-79, SW-82)
+### 7.10 Gated DeltaNet and the Qwen3.5 / 3.8 layer graph (SW-67 to SW-74, SW-78, SW-79, SW-82, SW-112, SW-113)
 
 The three kinds SOFTPLUS, SSM_CONV and GATED_DELTA_NET, their planners, references, the backend lowering and
 the tests cover a whole decode graph of the family in one launch per token. The kinds compose existing VU
@@ -1283,6 +1283,10 @@ The GDN layer graph (one token; nodes in graph order) and its device records:
 | state | the same `FILL`, `GET_ROWS` and move `CPY` on `cache_s_l` (rows only when a sequence moves); the recurrence reads a view of the cells | FILL, GET_ROWS, CPY (records only when they have rows) |
 | recurrence | `GATED_DELTA_NET` (scalar gate, K = 1) on the view of the cells, a `CPY` of the new state into the same cells | one GATED_DELTA_NET record with `STATE_IN` = `STATE_OUT` = the cell and the `CPY` folded in (SW-82) |
 | output | `RMS_NORM` + `MUL`, `SILU` of z, `MUL`, `MUL_MAT` ssm_out, residual `ADD` | RMS_NORM, UNARY SILU, MUL, MUL_MAT |
+
+With `n_rs_seq > 0` (multi-token prediction, §7.11) llama.cpp builds the replay form of the conv state, the recurrence and the
+pending rows: the conv window is `GET_ROWS`, `CONCAT` along dim 1, `CONT` and a `CPY` of the commit (SW-113), and the
+recurrence is `GATED_DELTA_NET` with the pending rows as operands (two records, SW-112).
 
 State layouts. `cache_s_l` is `H_v` states per cell, state `h` being `S_v` rows of `S_v` f32, row `j` holding
 `S[.][j]` (the ggml-cpu layout; one row is `S_v / 16` lines). The recurrence of `ggml_gated_delta_net`, per
@@ -1402,9 +1406,11 @@ through DRAM more than once per layer and token. The record reads the cell and w
   rebuilds the plan with the gather and the copy (three passes).
 
 In both shapes no node between the state's first read and the `CPY` touches the cache rows the `CPY` writes
-(checked by address), and no other node reads the gathered copy, the cell view or the result's state rows. A graph
-with the replay of pending tokens (`GATED_DELTA_NET` with sources 6 to 9) is no group. `TSR_GDN_CELL=0` turns the
-group off; the results are bit-identical with and without it. `TSR_STATS` prints how many records ran on their cell.
+(checked by address), and no other node reads the gathered copy, the cell view or the result's state rows. The
+replay form (`GATED_DELTA_NET` with sources 6 to 9, SW-112) is a group of the first shape. The gathered form is
+what the deprecated `ggml_gated_delta_net(…, K)` and the synthetic graphs of the unit tests build; no llama.cpp graph of the
+pinned tree builds it, and the matcher stays until upstream removes the API. `TSR_GDN_CELL=0` turns the group off;
+the results are bit-identical with and without it. `TSR_STATS` prints how many records ran on their cell.
 
 SW-69 Softplus. The ggml node is `softplus(x) = log(1 + exp(x))`; the CPU computes `x > 20 ? x : logf(1 + expf(x))`,
 which loses the relative accuracy of small results. `SOFTPLUS` computes the stable form
@@ -1417,37 +1423,97 @@ Not supported: more than one sequence in a ubatch end to end (the kinds and the 
 the kind tests cover it; no llama.cpp run does), vision positions and a KDA gate. Snapshots and rollback are
 §7.11.
 
-### 7.11 Multi-token prediction: the verification batch on the device (SW-83, SW-85, SW-86 and SW-88)
+### 7.11 Multi-token prediction: the verification batch on the device (SW-83, SW-85, SW-86, SW-88, SW-112 to SW-114)
 
 The verification batch, the draft head and the rollback run on the device with no RTL, firmware, record or ABI
-change and no llama.cpp patch: everything is host lowering of the graphs the pinned llama.cpp builds.
+change: everything is host lowering of the graphs the pinned llama.cpp builds.
 
-What the pinned llama.cpp does. `llama_context_params.n_rs_seq = K` keeps `1 + K` groups of rows in every
-recurrent cache (`mem_size · (1 + K)` rows, group `g` at rows `g · mem_size …`). A ubatch writes the state after
-each of its last `min(T, K + 1)` tokens into the groups, most recent first (group `s` is the state `s` tokens
-back): `ggml_gated_delta_net(…, K + 1)` returns the attention rows followed by `K + 1` state snapshots and one
-`CPY` of the `min(T, K + 1)` snapshots goes into a 3D view of the cache; in `build_conv_state` one `CPY` per
-slot copies the window of the `CONCAT` that starts `s` tokens earlier into the group `s`.
-`llama_memory_seq_rm(seq, p0, -1)` sets `rs_idx = pos - (p0 - 1)` and moves the position back; the next
-graph's `rs_s_copy` then names the snapshot cell, so the gather reads the snapshot. The MTP drafter
-(`--spec-type draft-mtp`) is three decodes per step: the draft context runs K single-token steps (an `eh_proj`
-of the concatenated normed embedding and hidden state, one full-attention layer with its FFN, the output head),
-the target decodes `[id_last, d_0 … d_{K-1}]` with every row an output, and the draft context then catches up
-on the same `K + 1` tokens. The MTP block is in the target GGUF or in a second model (`-md`).
+What the pinned llama.cpp does. `llama_context_params.n_rs_seq = K` makes the recurrent memory of the hybrid models
+(Qwen3.5, Qwen3.8, Qwen4) replay (`rs_replay`). Every cell holds the committed state, the committed conv history and
+the inputs of its last `K + 1` tokens as pending rows (the key, the value, the gate and the beta of each token, in the
+caches `cache_spk_l`, `cache_spv_l` and `cache_spgb_l`). A ubatch of `T` tokens with `2 <= T <= K + 1` keeps its
+tokens pending: the cell keeps the state after the pending tokens that came before, the conv window as it was, and the
+inputs of the new tokens are stored behind. Any other ubatch commits its final state. `llama_memory_seq_rm(seq, p0, -1)`
+only lowers the count of pending tokens. The next graph first replays the `r` tokens that are left (the I32 input
+`rs_rep_n`; the conv window is chosen by `rs_rep_cols`, columns `r … r + d_conv - 2` of the cell's history), then runs
+its own tokens. Gemma 4 has no recurrent layer and rolls back by KV removal. The MTP drafter (`--spec-type draft-mtp`)
+is three decodes per step: the draft context runs K single-token steps (an `eh_proj` of the concatenated normed
+embedding and hidden state, one full-attention layer with its FFN, the output head), the target decodes
+`[id_last, d_0 … d_{K-1}]` with every row an output, and the draft context then catches up on the same `K + 1` tokens.
+The MTP block is in the target GGUF or in a second model (`-md`).
+
+SW-112 The replay as two records of the one kind. For a layer with `T` new tokens, `r` pending tokens to replay and
+`keep` (op params 1 and 2 of the node are `n_pend = K + 1` and `keep`), the node `GATED_DELTA_NET` with the pending
+operands (sources 6 to 9: the gathered copies of the rows and the I32 count `rs_rep_n`) is two records of the kind
+`GATED_DELTA_NET`, no new kind.
+
+| Word | A (only when `r > 0`) | B |
+|---|---|---|
+| `DST` | a sink slot of this layer (`r` token rows used) | the node's attention rows |
+| `STATE_OUT` | the cell (group), else the node's state rows R | group: `keep` ? R : the cell; else `keep` ? sink Y : R |
+| `STATE_IN` | the cell (group), else the state | group: the cell; else `r > 0` ? R : the state |
+| `Q`, `K` | the gathered pending keys (`Q` = `K`) | the node's `q`, `k` |
+| `V`, `G`, `BETA` | the gathered pending values, gates and betas | the node's |
+| `N_TOKENS` | `r` | `T` |
+
+A runs the `r` pending tokens, B the new tokens. Each record is the per-token step of the K = 1 record with the state
+passing through DRAM as f32, so the pair is bit for bit one record over the `r + T` tokens (the chain of SW-83;
+`fw_gdn_rv` `gdn_replay` checks it against the reference, also with A split into records of one token). `q` reaches the
+attention rows only and A's rows go to a sink, so A's `Q` names the keys. With the state group (SW-82) both work on
+the cell in place: A moves the cell to the state after the replay, and with `keep` B writes the node's state rows,
+which nothing reads (the matcher checks it), so the cell stays at the state after the replay; without `keep` B writes
+the cell. Without the group (`TSR_GDN_CELL=0`, or a node the matcher refuses) A writes R and B continues from R; with
+`keep` B's final state goes to the sink Y, and with `r = 0` one `CPY` first copies the state into R, so that the
+graph's `CPY` of R into the cell is right. The sinks are one area of the backend (`tsr_sink_prepare`): the state sink
+Y and one slot of `n_pend · H_v · L` lines per replay layer of the graph, so the replay records of two layers have no
+dependency between them. They are taken before a graph is built and never grown while one is lowered.
+
+The plan depends on `r`: the graph key mixes in the value that `rs_rep_n` holds (the backend reads it at every
+`graph_compute`; the plan stores it and a hit compares it), one plan per value in the plan cache. If the count cannot be
+read the backend stops with a message that names the tensor. Scope of the device form: one sequence in the ubatch, a
+scalar gate, `H_v` a multiple of 16, `S_k = S_v`, `1 <= n_pend <= 16`, the caches in a Tesseract buffer. Everything
+else is refused (KDA models, more than one sequence, caches in another backend's memory) and runs on the CPU: the
+cache copies and stores still lower, so the scheduler does not stop. A replay record can run at the last of the three
+gathers of the pending rows instead of at the node, when every node of the layer that fills, gathers or moves the cells
+of the state comes before it; else it runs at the node. The graphs of llama.cpp put every such node before the gathers,
+so a real run always takes the first case; `test_gdn_replay_lowering` pins the second on a graph whose state fill comes after
+the last gather. The three gathers are a unit of Tesseract Pivot that the search moves (PV-17).
+
+SW-113 The replay conv window. llama.cpp builds, for one sequence, `W = GET_ROWS(history, rs_rep_cols)` (the columns
+of the cell's history that the window starts at, `[C, d_conv - 1]`), `cols = CONCAT(W, x, dim 1)`, a `CPY` of the last
+`d_conv - 1` columns of `cols` (with `keep` all `d_conv - 1 + T`) into the cell, and `conv_input = CONT(TRANSPOSE(cols))`,
+which the `SSM_CONV` reads. `cache_r_l` keeps ggml's layout here: `n_conv + n_pend` rows of `C` channels per cell (a
+row is `C / 16` lines), so the device's rows of channels are the rows of `cols`. `W` is a `GET_ROWS` record (the ids
+`rs_rep_cols` reach the device through the preload table, and the source declares the whole history of the cell read,
+because the ids are data), the `CONCAT` along dim 1 is two `CPY` records, the commit is one `CPY` record. The `CONT`
+is one `CPY` record that copies `cols` into `conv_input` as rows of channels: that tensor holds the device's window,
+not the transposed values. The `SSM_CONV` record reads its window there and its state output is the window's own first
+rows (`STATE_OUT = STATE_IN`, which the kind allows); the commit is the `CPY` of `cols`. It does not read `cols`:
+ggml-alloc frees `cols` after the `CONT`, and the result of the `SSM_CONV` may take its bytes. The matcher
+(`tsr_conv_rep_of_cont`) requires one sequence, a `CONT` of the `TRANSPOSE` of a `CONCAT` along dim 1 whose first operand
+is a `GET_ROWS` of a view of `cache_r_l<N>` by an I32 leaf, the `CONT` read by the `SSM_CONV` only, `C` a multiple of 16
+and `d_conv - 1 <= 7`. A `CONT` of this shape that reaches `graph_compute` without its `SSM_CONV` in the same graph stops
+the backend with a message, because the CPU would read the device's layout. The `SILU` after the `SSM_CONV` folds into
+its record. `r` reaches the conv through the ids only, so the conv records need no plan variant.
+
+SW-114 `CPY` with dense rows. A `CPY` that the equal-row and regrouping rules above do not take is tried with the rows
+that remain after joining dimensions that follow each other (`nb[d] = elements so far · 4`) on each side: the same row
+length and row count on both sides, every row a whole number of lines, the strides of each side its own. The pending
+rows of a layer are stored this way: `v` is a view of the conv output (heads `S_v` apart, tokens `C` apart) and goes into
+the cells' dense rows as `n_st` rows of `H_v · S_v / 16` lines; the gate and the beta are one row of `n_st · H_v` values
+each; the conv window of two sequences is two rows of `(d_conv - 1) · C` values. When no row length fits both sides, dimensions
+2 and 3 are copied one slice at a time (a record each, at most 16). The old rules go first, so every copy they took has
+the words it had.
 
 SW-83 Snapshots by chains of K = 1 records. A record has one `STATE_OUT`, so a node with `nw = min(T, K + 1)`
-slots becomes `nw` records on its one sequence: the first runs tokens `0 … T - nw` and stores slot `nw - 1`,
-and record `j >= 1` runs token `T - nw + j` from the state record `j - 1` wrote and stores slot `nw - 1 - j`
-(`tsr_lower_gdn_slots`). Each is the K = 1 record of its tokens, so a snapshot is bit for bit what a kernel that
-stored its tile after each token would write, and the attention rows are those of one record of `T` tokens. The
-`SSM_CONV` record writes slot 0 itself; slots `1 … nw - 1` are `CPY` records from the window (rows
-`T - s … T - s + d_conv - 2`) into the group (`tsr_lower_conv_group`). A decode token with `n_rs_seq > 0`
-therefore runs exactly the records of a context without snapshots. The state group of SW-82 takes the slots'
-`CPY` (`absorb_cpy`): the records write the cache's groups directly, reading the cell when the gather ids are
-the identity and the gather's copy otherwise (after a rejection). More than one sequence with more than one slot
-per ubatch is refused with a message. Without the group (`TSR_GDN_CELL=0`) the chain writes the slots into the
-result tensor's state rows and the generic `CPY` records move them. The cost is one extra read and write of
-the state per token and layer.
+slots (the deprecated `ggml_gated_delta_net(…, K + 1)`, which returns the attention rows followed by `nw` state
+snapshots and is not built by any graph of the pinned llama.cpp) becomes `nw` records on its one sequence: the first
+runs tokens `0 … T - nw` and stores slot `nw - 1`, and record `j >= 1` runs token `T - nw + j` from the state record
+`j - 1` wrote and stores slot `nw - 1 - j` (`tsr_lower_gdn_slots`). Each is the K = 1 record of its tokens, so a
+snapshot is bit for bit what a kernel that stored its tile after each token would write, and the attention rows are
+those of one record of `T` tokens. The `SSM_CONV` record writes slot 0 itself; slots `1 … nw - 1` are `CPY` records
+from the window into the group (`tsr_lower_conv_group`). More than one sequence with more than one slot per ubatch is
+refused with a message. The lowering stays for the synthetic graphs of the tests until upstream removes the API.
 
 With `GGML_SCHED_DEBUG=2` the verification graph and the draft graph are two scheduler splits (the CPU's
 token-embedding lookup and one Tesseract split); `TSR_STATS` shows one launch per verification, per draft step
@@ -1505,9 +1571,11 @@ through `0 … K` (the tokens behind it replaced by wrong ones, then `seq_rm`); 
 --verify-identical` adds it as a device phase compared with the CPU against the floor and with the plain
 device run. `test-tsr-mtp` (ctest `ggml_tesseract_mtp_*`, §10.2) checks every accepted length 0 … K and every
 rollback: all rows of the verification batches are bit-identical to plain decoding on the same device, within
-`cos >= 0.9995` of the CPU, and every verification is one launch.
+`cos >= 0.9995` of the CPU, and every verification is one launch. It also runs a plain one-token decode between
+verifications, a prompt that continues a sequence with pending tokens, a sequence copy of such a sequence followed by
+a step on the copy, and asserts that the replay records ran and that every `GATED_DELTA_NET` record worked on its cell.
 
-Not supported: more than one sequence with snapshots in one ubatch; the draft head's own `K` chain heads
+Not supported: more than one sequence with pending tokens in one ubatch on the device (the node runs on the CPU); the draft head's own `K` chain heads
 (`step35`: one head per draft step) and DFlash; probabilistic (sampled) drafting.
 
 ---
@@ -1737,13 +1805,13 @@ multiples of 64 bytes.
 | RMS_NORM | F32 rows |
 | GLU | SWIGLU, or GEGLU lowered to GEGLU16 (the CPU's fp16-table form, VU §6.5); split form or non-swapped single form |
 | ROPE | NORM/NEOX, F32, I32 positions that are a graph input, freq_factors F32 or none, head_dim a multiple of 16 (≤ 1024) and n_dims a multiple of 32 (NEOX) or 16 (NORM) (VU §5.4); IMROPE as NEOX when the positions are llama.cpp's `inp_pos` input and its streams are equal (text, SW-72); no other mrope / vision modes |
-| GET_ROWS | F32 src0 in a compute buffer, I32 ids that are a graph input |
+| GET_ROWS | F32 src0 in a compute buffer, I32 ids that are a graph input; the gathers of the cells of a recurrent-state cache (the pending rows of the replay) and of a conv history by `rs_rep_cols` (SW-112, SW-113) |
 | SET_ROWS | dst in a KV buffer, F32 src, I64 ids that are a graph input (any other SET_ROWS: false, R1) |
 | FLASH_ATTN_EXT | AT §2.6: Q F32; K/V q8_0 views in KV buffers; D = DK = DV ∈ {64, 128, 256, 512}; mask F16 or none; `max_bias` = 0; `logit_softcap` = 0; no sinks; `n_kv_max` = 0 |
-| CPY, CONT | F32 → F32 with contiguous rows; a copy whose two sides have rows of different length but the same values, into one dense run, regroups into the source's rows (the new GDN state into its cache cell) |
+| CPY, CONT | F32 → F32 with contiguous rows; a copy whose two sides have rows of different length but the same values, into one dense run, regroups into the source's rows (the new GDN state into its cache cell); else the dense rows of SW-114 (the pending rows of the replay, a conv window of several sequences). The CONT of a replay conv window is a CPY into the device's channel rows (SW-113) |
 | UNARY | TANH; GELU lowered to GELU16; SILU; SIGMOID; SOFTPLUS (kind SOFTPLUS, SW-69). A tensor whose rows break the 64-byte rule is one flat row when it is contiguous (the `[1, H_v]` gate tensors) |
-| GATED_DELTA_NET | F32; scalar gate (`g->ne[0] = 1`), K state snapshots (K > 1 with one sequence only: a chain of records, §7.11), S_v a multiple of 16 up to 256, H_v a multiple of H_k, g / beta contiguous with H_v a multiple of 16 when there is more than one token, state contiguous; q / k / v rows with heads and tokens 64-byte spaced (§7.10) |
-| CONCAT, SSM_CONV, CPY of a conv state | the group of §7.10 (SW-71): CONCAT(state, transposed tokens) along time, SSM_CONV with F32 taps, d_conv 2 … 8, C a multiple of 16, and the state CPY (one per rollback slot, §7.11), with the state cache in a Tesseract buffer; any other CONCAT: F32 along dim 0 with rows of whole lines (two CPY records, SW-85) |
+| GATED_DELTA_NET | F32; scalar gate (`g->ne[0] = 1`), K state snapshots (K > 1 with one sequence only: a chain of records, §7.11), the replay form with one sequence, `H_v` a multiple of 16, `S_k = S_v` and `n_pend <= 16` (two records, SW-112), S_v a multiple of 16 up to 256, H_v a multiple of H_k, g / beta contiguous with H_v a multiple of 16 when there is more than one token, state contiguous; q / k / v rows with heads and tokens 64-byte spaced (§7.10) |
+| CONCAT, SSM_CONV, CPY of a conv state | the group of §7.10 (SW-71): CONCAT(state, transposed tokens) along time, SSM_CONV with F32 taps, d_conv 2 … 8, C a multiple of 16, and the state CPY (one per rollback slot, §7.11), with the state cache in a Tesseract buffer; the replay form of that group (SW-113): `GET_ROWS` of the history, CONCAT along dim 1 (one slice, F32, rows of whole lines: two CPY records), the commit CPY, the CONT and the SSM_CONV that reads it, one sequence; any other CONCAT: F32 along dim 0 with rows of whole lines (two CPY records, SW-85) |
 | FILL | F32, contiguous, in a Tesseract buffer: a view of a recurrent-state cache or a tensor of its own. A view starts and ends on a 64-byte line (the stores write whole lines). A view of no rows is supported and makes no record. What is refused runs on the CPU when the tensor is its own; a view of a cache in a Tesseract buffer cannot move, and the scheduler stops with an error. A destination of more than 4,096 lines is written as rows of 4,096 lines and a record for the rest, which the ring budget can lower (SW-109) |
 | GET_ROWS, SCALE, CPY on a recurrent-state cache | when the cache is in a Tesseract buffer; a cache in another backend's memory keeps the op on the CPU (SW-72) |
 | DUP, nodes without `GGML_TENSOR_FLAG_COMPUTE` | false (R1) |
@@ -2157,10 +2225,10 @@ cut into several launches by the 256-line preload area, and a FLASH_ATTN of more
 | SW-80 | The VU, QACT, store and MVM cycle models follow the RTL and the card (§4.5; VU §7.9, §7.13): the VU's cycles come from its lanes (`tsr_sim_opts.vu_timing`, `TSR_SIM_VU_TIMING`; the default is the U200 image's 16 / 16 / 8 lanes, the release image is `k4`) and from latencies measured on the RTL unit (dependent ops, the reduction's partial ring, the two-stage ROPE, the AT vector ops). QACT A256 17 cycles per 256-block + 72, A32 16 per 32-block + 44, or with `CAPS` bit 17 `T * (2 * b + 2 * ceil(b / 16)) + 53` for b = K / 32 blocks. Store lines + 110, MVM fill 144. `TSR_SIM_CARD=k4full` is the card configuration | A simulator that undercharges the VU and QACT cannot explain card timing. The unit overlaps independent ops (VU §7.8), so the model slightly overcharges a stream of small independent ops. The default stays 16 lanes because the lane count is an elaboration parameter and the unit tests and trace replays are not the card. |
 | SW-81 | Weights as ggml blocks in the PyTorch backend: `tesseract_torch.QuantLinear` holds a Q8_0 or Q4_K weight as a uint8 buffer of ggml blocks `[N, row_bytes]` and calls the custom op `tesseract::linear_blocks`, which uploads the blocks unchanged (`Device.upload_blocks`, cached by storage, format and K like a float weight) and runs `linear` (QACT A32 or A256, f32 result) | The blocks stay byte-identical (the test reads them back) and y equals the numpy spec model of the format; a Q4_K weight is read at 0.5625 bytes per element, a Q8_0 weight at 1.0625. |
 | SW-82 | The GDN state on its cache cell: the `GATED_DELTA_NET` record reads the cell its state `CPY` writes and writes the new state back into it (`STATE_IN` = `STATE_OUT` = the cell). With the state read from a view of the cache the group is in place by structure; with the state gathered it is in place when the ids of the gather say that every sequence keeps its cell (`rs_s_copy[j]` = `kv_head + j`) | The record already supports `STATE_IN` = `STATE_OUT`; the graph was the obstacle. ggml's result is a new tensor, so true in-place needs a match on the graph. A state read from a view of the cache names the cell the `CPY` writes, so the structure decides, with no index values to read. Only the gathered state needs the ids, which are runtime data. |
-| SW-83 | Rollback snapshots as chains of K = 1 records: with `n_rs_seq` = K the `GATED_DELTA_NET` node (K + 1 slots) is a chain of `min(T, K + 1)` records on its one sequence: the first runs the tokens up to `T - nw` and stores slot `nw - 1`, each later record one token from the state before it and stores the next slot | No firmware, record, ABI or numerics change: each record is the K = 1 record of its tokens, so every snapshot and every attention row is bit-identical to a record that stores its tile after each token. |
+| SW-83 | Rollback snapshots as chains of K = 1 records: with `n_rs_seq` = K the `GATED_DELTA_NET` node (K + 1 slots) is a chain of `min(T, K + 1)` records on its one sequence: the first runs the tokens up to `T - nw` and stores slot `nw - 1`, each later record one token from the state before it and stores the next slot | No firmware, record, ABI or numerics change: each record is the K = 1 record of its tokens, so every snapshot and every attention row is bit-identical to a record that stores its tile after each token. No graph of the pinned llama.cpp builds snapshots (SW-112); the lowering stays for the deprecated `ggml_gated_delta_net(…, K)` and the unit tests' synthetic graphs, and goes when upstream removes the API. |
 | SW-84 | The profile dump of the ggml backend ([prof-dbg.md](../prof-dbg.md) §3.1): `TSR_DUMP_PLAN=<dir>` makes the backend write the plan of every graph it builds (nodes with placement, fusion groups, records with arguments, DRAM ranges, weight bytes, ideal MVM cycles and SPM tile plan, the reason each list ended), one line per launch with its PERF deltas, the nodes `supports_op` refused with the reason, and the trace writer's records; it starts and stops the trace writer in the process (a ring window taken from the IO allocator) and turns the PROF bit on. It reads what the builder decided and changes no record, no schedule and no output bit | `cb_eval` cuts splits and changes what is measured (prof-dbg.md §6). A llama.cpp patch is not needed: the splits come from `GGML_SCHED_DEBUG=2` and the refusals from `supports_op`. A tool outside the backend cannot know which node a record came from or what the builder fused. |
 | SW-85 | `CONCAT` of two rows as two `CPY` records: `concat(e_norm, h_norm)` along dim 0 (F32, rows of whole lines) is two `CPY` records into the result's rows | Without it the draft graph has two CPU islands and two device launches per step; with it one split and one launch. The concatenated row is what the CPU quantizes block by block, so nothing changes numerically. |
-| SW-86 | Multi-token prediction runs on llama.cpp unchanged: the pinned drafter (`--spec-type draft-mtp`) drives a target context with `n_rs_seq` = K and a draft context built from the MTP block on the same device: per step K draft launches, one verification launch with every row an output, one catch-up launch | Everything the graphs need is in the pinned source (SW-73's argument again). |
+| SW-86 | Multi-token prediction runs on llama.cpp unchanged: the pinned drafter (`--spec-type draft-mtp`) drives a target context with `n_rs_seq` = K (which replays its pending tokens, SW-112) and a draft context built from the MTP block on the same device: per step K draft launches, one verification launch with every row an output, one catch-up launch | Everything the graphs need is in the pinned source (SW-73's argument again). |
 | SW-87 | The live monitor ([prof-dbg.md](../prof-dbg.md) §7): the process that owns the card publishes a one-page record in shared memory (`/dev/shm/tsr-mon-<pid>`, `sw/transport/tsr_mon.h`: a versioned layout behind a seqlock) from `tsr_opl_dev`, so the ggml backend and `tsr_rt` both publish; it is on by default (`TSR_MON=0` turns it off), updates its counters after every launch (`tok_decode` counts the tokens the main context generates, accepted drafts of speculative decoding included, `tok_prefill` its prompt tokens, `passes` every context's scheduler passes) and reads the PERF counters at most every `TSR_MON_PERF_MS` (100 ms). `tsr-top` (Python `curses`, `sw/tools/top`) reads the records, the board sensors from `xbutil` and the PCIe link from sysfs, and never opens the compute unit while an owner is alive; `tsr-mon-probe` (attach mode, `tsr-top --probe`) is opt-in for an idle card | A monitor that opens the card itself would fail while a run is on the card (the XRT open is exclusive) and could make a starting run fail. Nothing the owner does changes: PERF does not move between launches, the record is a copy, and klcheck logits are bit-identical with the publisher on and off. |
 | SW-88 | The output head in row blocks: a matrix for which T_MAX tokens do not fit one tile of `mm_plan` is stored at upload as `P` in {2, 4, 8} row blocks of `N / P` rows (N a multiple of `16 P`; the smallest `P` that plans `t_tile` = T_MAX), each symmetric over the channels like an expert | A very large vocabulary matrix gets `t_tile` 1, so a verification batch would read the matrix once per token and the MVM would not be weight-bound at T above 1. |
 | SW-89 | FA_NEW across a cut with a copy of the K indices: when ggml-alloc puts a node's result on the K indices of a SET_ROWS_KV before a later FLASH_ATTN on the same plane (layers that share KV), a CPY right after the SET_ROWS_KV copies them into a backend area, and a FLASH_ATTN in a later list preloads FA_NEW from the copy (SW-43, §9.3) | Without it the FLASH_ATTN of a sharing layer read overwritten bytes whenever a cut separated it from the SET_ROWS_KV (a ubatch of a few hundred tokens), so Gemma 4 E4B aborted in prefill at `-ub 512`. Re-emitting or reordering would change the list structure of every graph; the copy costs one CPY per index tensor and only in graphs that need it. The result bits do not change. |
@@ -2186,6 +2254,9 @@ cut into several launches by the 256-line preload area, and a FLASH_ATTN of more
 | SW-109 | FILL (0x22) is a kind of its own: a raw store of one f32 word with no source, built from existing operations (`SOP.MOVI` of the value, `VOP.SETC`, `ST`). It is not a SCALE by 0 and not a CPY from a line of zeros. llama.cpp clears the recurrent-state cell of a new sequence with an in-place `ggml_fill` of a view of the cache, and that cell holds what the sequence before it left, or what a card image download left in the DRAM. `FM(NaN, 0)` and `FM(inf, 0)` are NaN, so a multiplication keeps such content. A CPY with a source stride of 0 would repeat a line, but that line must hold the value in device memory that the host wrote in this open, and the host would keep one in every buffer. `VOP.SETC` copies the bits of the s register, so every value is exact, NaN payloads included. A destination above 4,096 lines is written as rows of 4,096 lines, with a record of its own for the rest: the ring budget bounds a row, and the state of one layer is 32,768 lines or more | The clearing must not depend on the old bytes, and no existing kind changes its revision. The record needs no memory beyond the destination. The writers and readers of a state cell are DMA records in one in-order queue; the op's dependencies matter for FILL only against a non-DMA writer. |
 | SW-110 | The per-expert output scale of a MUL_MAT_ID is the node's operand src[3] (`ggml_mul_mat_id_ext`, llama.cpp's `ffn_down_exps.scale` of Gemma 4 26B-A4B). The record takes the table's address as its SCALE word, writes its own tensor, and no node follows it. Only an F32 vector of `n_expert` is lowered; a per-tensor scalar, `[n_out, n_expert]` and a scale for x (src[4]) are refused. The loader's weight-placement probe passes an unallocated scale of the file's shape, so the probe checks the shape, the strides and the raw-address rule, which accepts that tensor; a build resolves the table in the buffer it lives in (the weights buffer, where llama.cpp puts a scale beside its weight, or the compute buffer copy that the scheduler makes of a scale in host memory) | The scale goes where the weight goes, so a probe that refused an unallocated scale would load every `ffn_down_exps` into host memory, and a probe that skipped the scale would accept a record the build refuses. The firmware already applies `table[id]` after the dot product (SW-62), so the numerics do not change with the form of the graph. A scalar needs a table of `n_expert` words that the loader does not make; refusing it moves the weight to the CPU, the safe failure. |
 | SW-111 | The pruned rows of a Gemma 4 model with shared KV layers (E2B, E4B) reach the device as the inputs the backend already lowers: the pruned masks carry the name `attn_inp_kq_mask_pruned` / `attn_inp_kq_mask_swa_pruned`, the pruned positions are an I32 graph input `inp_pos_pruned` that `llm_graph_input_gemma4_prune::set_input` writes from `ubatch->pos` at the kept rows, and the input of the output rows is named `inp_out_ids_pruned`, the name the token counter looks for (`out_ids`, one entry per output row). The change is `third_party/patches/0002-gemma4-prune-inputs.patch`; the backend itself has no rule for it | The backend summarizes a KQ mask by its name and reads ROPE positions from a graph input only (SW-15, SW-32). Without the patch the masks have no name and the positions are computed by a GET_ROWS, so FLASH_ATTN_EXT and ROPE of every shared layer would run on the CPU and the decode token would split into several launches. A rule in the backend for a computed position vector would be a second form of the same input; one name and one graph input keep one form. The patch changes no value that llama.cpp computes on the CPU: the rows kept, their positions and their masks are the same |
+| SW-112 | The replay of llama.cpp's `rs_replay` (`GATED_DELTA_NET` with the pending operands, §7.11) is two records of the kind `GATED_DELTA_NET`: A over the `r` pending tokens with `Q` = `K` and a sink for its rows, then B over the new tokens; plans keyed by the value of `rs_rep_n`, read at every `graph_compute`; sinks in an area of the backend; A runs at the last gather of the pending rows when every node that fills, gathers or moves the state's cells is before it, else at the node. A new kind with the replay in one record (0x2C: the words of 0x2F, the pending rows and the count) is kept in reserve | No firmware, kind table, kind revision or ABI change. Each record is the per-token step of the K = 1 record with the state through DRAM as f32, so the pair is bit for bit one record over the tokens (SW-83). Two records keep the replay a unit of its own, whose inputs come from the previous step, so Tesseract Pivot can put it under the streaming of a matrix product (PV-17); one record would wait for the new tokens' `q`, `k` and `v` and keep the replay on the dependency chain. A new kind would save two state passes per layer and step and needs a Basis minor. |
+| SW-113 | The replay conv window is `GET_ROWS` of the cell's history by `rs_rep_cols` (preload ids), `CONCAT` along dim 1 as two `CPY` records, the commit `CPY`, the `CONT` of the transposed window as a `CPY` into the device's channel rows, and `SSM_CONV` at revision 1 reading that tensor with `STATE_OUT` = `STATE_IN`. In replay mode `cache_r_l` has ggml's layout (`n_conv + n_pend` rows of `C`), so the device-owned layout of SW-68 applies without replay only | The `CONT` has to be a `CPY` of its own and the `SSM_CONV` must not read `cols`: the allocator frees `cols` after the `CONT` and may give its bytes to the `SSM_CONV`'s result, which the record would then read while it writes it. If the `SSM_CONV` taps are in another backend's memory (`-ot ssm_conv1d=CPU`), the `CONT` still lowers and the `SSM_CONV` does not, and the scheduler stops with a message that names the `CONT`; the taps belong in the Tesseract buffer. No kind or revision change. |
+| SW-114 | `CPY` with dense rows: the rows after joining the dimensions that follow each other on each side, whole lines, a stride of its own per side; slices of dimensions 2 and 3 when no row length fits (at most 16); tried after the old rules fail | llama.cpp stores the pending rows of the replay as views whose dimensions do not nest (`v` heads against tokens, `g` and `beta` as one row). Without the rule the scheduler stops, because a view of a cache in a Tesseract buffer cannot move. The old rules go first, so the words of every copy they took are unchanged. |
 
 ---
 

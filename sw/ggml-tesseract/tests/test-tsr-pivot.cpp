@@ -295,6 +295,35 @@ void test_later_window() {
     CHECK(t < tsr_pivot_eval(u, identity(8)));
 }
 
+// A BLOCK unit marked movable (PV-17) is hoisted for itself: the work of a replay layer's gathers needs the cell and the pending
+// rows only, so it goes under the streaming of the product m whose result the glue c waits for. Without the mark the BLOCK unit
+// stays where it is (a BLOCK unit moves only as an ancestor).
+void test_movable() {
+    units_t u;
+    u.push_back(glue(1500, {}));                          // 0 n
+    u.push_back(mm(20000, {0}));                          // 1 m
+    u.push_back(glue(500, {1}));                          // 2 c reads m
+    u.push_back(block(9000, {}));                         // 3 R: no preds
+    u.push_back(glue(100, {2, 3}));                       // 4 g
+    expect_order("a BLOCK unit stays", u, identity(5));
+    u[3].movable = true;
+    const order_t want = {0, 1, 3, 2, 4};
+    expect_order("a movable BLOCK unit goes under the streaming", u, want);
+    CHECK(tsr_pivot_eval(u, want) < tsr_pivot_eval(u, identity(5)));
+    // a unit that needs m is not moved in front of it, and a unit that needs c stays behind c
+    u[3].preds = { 2 };
+    expect_order("a movable BLOCK unit behind its pred", u, identity(5));
+    // the flag is for BLOCK units only: a GLUE unit that carries it stays
+    units_t v;
+    v.push_back(glue(1500, {}));
+    v.push_back(mm(20000, {0}));
+    v.push_back(glue(500, {1}));
+    v.push_back(glue(9000, {}));
+    v.push_back(glue(100, {2, 3}));
+    v[3].movable = true;
+    expect_order("a movable GLUE unit stays", v, identity(5));
+}
+
 void test_nothing() {
     // a dependent chain: every unit reads the one before
     units_t u;
@@ -570,6 +599,7 @@ int main() {
     test_eval();
     test_valid();
     test_block();
+    test_movable();
     test_siblings();
     test_later_window();
     test_nothing();

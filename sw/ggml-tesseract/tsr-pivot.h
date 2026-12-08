@@ -17,8 +17,8 @@
 // orders; it does not predict the time of one. All numbers are integers and every step is integer
 // arithmetic, so the same input gives the same result on every host.
 //
-// The search starts from the original order and tries, for each unit with MVM work, to hoist it (with its
-// ancestors) to an earlier position; it keeps a move when the model's time falls by at least a threshold,
+// The search starts from the original order and tries, for each unit with MVM work (and each BLOCK unit marked movable), to hoist
+// it (with its ancestors) to an earlier position; it keeps a move when the model's time falls by at least a threshold,
 // and repeats until a pass moves nothing. The order it ends with is a fixed point: a second run on it moves
 // nothing.
 //
@@ -58,6 +58,8 @@ struct tsr_pivot_unit {
     int64_t tail  = 0;               // MVM_ID: the control core is busy until this many cycles before the MVM end
     int64_t back  = 0;               // MVM, MVM_ID, ATTN: ST of the result on the glue pipeline
     bool    defer = false;           // MVM: the ST can wait for the first reader (MUL_MAT_BEGIN / MUL_MAT_END)
+    bool    movable = false;         // BLOCK: the search hoists this unit for itself (PV-17): work that needs none of the data of
+                                     // the units around it, so that an MVM unit streams while the control core runs it
 };
 
 // The control-core cost of one record in core cycles (measured by fw_exec_perf, a clk_rv cycle is two core

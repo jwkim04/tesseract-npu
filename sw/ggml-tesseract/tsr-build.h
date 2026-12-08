@@ -140,9 +140,17 @@ struct tsr_build_env {
     // GATED_DELTA_NET, tsr_gdn_cell) is built only with it, and the backend checks the values again before it reuses
     // the plan.
     std::function<bool(const ggml_tensor *, std::vector<int32_t> *)> read_i32;
+    // Build mode: the replay sinks (SW-112): a device area of at least `bytes` bytes (64-byte aligned, never part of a graph's
+    // tensors, taken before the build: the backend never grows it while a graph is lowered). Its first tsr_gdn_sink_y_bytes hold the
+    // state sink Y, then one slot of tsr_gdn_sink_x_bytes per replay GATED_DELTA_NET layer of the graph. False when the area is
+    // not there or too small.
+    std::function<bool(uint64_t bytes, tsr_tloc *)> sink;
     // Whether tsr_build_fusion may put a GATED_DELTA_NET on its state cache cell (tsr_gdn_cell). TSR_GDN_CELL=0 turns it off
     // (the state passes through DRAM as the graph says, in a record of its own and a CPY: the same results, for a comparison).
     bool gdn_cell = true;
+    // The replay GATED_DELTA_NET being lowered through tsr_lower_m7: its sink slot (the layer's number among the replay nodes of the
+    // graph, tsr_gdn_cell::slot). The backend sets it before it lowers such a node.
+    uint32_t gdn_slot = 0;
 };
 
 // Pass 1: nodes that cost nothing on the device.
@@ -172,6 +180,38 @@ bool tsr_lower_m7(const tsr_build_env & env, bool probe, const ggml_tensor * nod
 // record also reads its state from the cell the CPY writes (the ids are the identity), else it reads the state tensor.
 bool tsr_lower_gdn_group(const tsr_build_env & env, const ggml_tensor * node, const ggml_tensor * cpy, bool in_place, tsr_rec * out,
                          std::string * why);
+
+// The replay form of the Gated DeltaNet (SW-112): llama.cpp's rs_replay (ggml_gated_delta_net_ext) runs the r pending tokens of
+// the cell's inputs (src[6..8], the gathered copies; r = the I32 src[9] of one sequence) before the T new tokens. Two records of
+// the one GATED_DELTA_NET kind: `a` (only for r > 0) replays them with Q = K and the attention rows into a sink; `b` runs the T
+// new tokens; keep (op param 2) says whether the cell keeps the state after the replay (the new tokens stay pending) or after the
+// new tokens. With cell (the state group's CPY: the cache cell the records read and write) both work on the cell in place; without
+// it a writes the node's state rows R and b continues from there (b's final state goes to the sink Y when keep, and with r = 0
+// and keep `pre` copies the state into R, so that the graph's CPY of R is right). slot: the layer's sink slot. Probe mode answers
+// supports_op for any r. Build mode reads r with env.read_i32.
+constexpr uint32_t TSR_GDN_REPLAY_PEND_MAX = 16;
+struct tsr_gdn_replay_recs {
+    std::vector<tsr_rec> pre;
+    std::vector<tsr_rec> a;
+    tsr_rec b;
+};
+bool tsr_lower_gdn_replay(const tsr_build_env & env, bool probe, const ggml_tensor * node, const ggml_tensor * cell, uint32_t slot,
+                          tsr_gdn_replay_recs * out, std::string * why);
+// Whether node is a GATED_DELTA_NET of the replay form (any of src[6..9] or op param 1 set).
+bool tsr_gdn_is_replay(const ggml_tensor * node);
+// The sinks of a replay layer (SW-112): bytes of the state sink Y, and of one slot X (n_pend token rows of attention output).
+uint64_t tsr_gdn_sink_y_bytes(const ggml_tensor * node);
+uint64_t tsr_gdn_sink_x_bytes(const ggml_tensor * node);
+// The bytes of sink area a graph needs (0 without a replay GATED_DELTA_NET with the COMPUTE flag).
+uint64_t tsr_graph_sink_bytes(const ggml_cgraph * cg);
+// The distinct count inputs (src[9]) of the replay GATED_DELTA_NET nodes of a graph, in node order, and the graph key mixed with their
+// values (the plan depends on r: tsr_lower_gdn_replay).
+std::vector<const ggml_tensor *> tsr_replay_inputs(const ggml_cgraph * cg);
+uint64_t tsr_graph_key_values(uint64_t key, const std::vector<int32_t> & values);
+
+// Whether node is the CONT of a replay conv window (SW-113): the device holds that tensor as rows of channels, so only the SSM_CONV
+// record of its group may read it.
+bool tsr_is_conv_window_cont(const ggml_tensor * node);
 
 // The MUL_MAT half of a fused MUL_MAT + ADD (pass 3): sets args' Y / Y_STRIDE to the ADD's result and
 // ADD / ADD_STRIDE to its other operand (a bias row: stride 0; the residual: its row stride).
@@ -255,6 +295,18 @@ struct tsr_gdn_cell {
     // gather, if the ids are not the identity, still runs and the record reads its copy)
     uint32_t slots = 1;
     bool absorb_cpy = false;
+    // SW-112: the replay form of llama.cpp's rs_replay (ggml_gated_delta_net_ext). rep_n: the I32 input with the number r of
+    // pending tokens the node replays; n_pend, keep: op params 1 and 2; pend[0..2]: the nodes of the GET_ROWS that gather the
+    // pending k, v and gate / beta rows (-1 when an operand is not a gather); emit_at: the node after which the replay record runs
+    // (the last gather when every state node of the layer is before it, else the GATED_DELTA_NET itself); slot: the layer's
+    // number among the replay GATED_DELTA_NET nodes of the graph (its sink slot).
+    bool replay = false;
+    const ggml_tensor * rep_n = nullptr;
+    uint32_t n_pend = 0;
+    bool keep = false;
+    int32_t pend[3] = { -1, -1, -1 };
+    int32_t emit_at = -1;
+    uint32_t slot = 0;
 };
 
 struct tsr_fusion {
@@ -271,6 +323,9 @@ struct tsr_fusion {
     std::vector<int32_t> conv_concat, conv_cpy, conv_silu;
     // SW-83: every state CPY of an SSM_CONV group (conv_cpy[i] is the one of slot 0, the final state)
     std::vector<std::vector<int32_t>> conv_cpys;
+    // SW-113: the replay form of the conv group: for the SSM_CONV node i, the CONT (earlier) whose copy of the window it reads; -1
+    // for none. conv_silu holds its SILU as for the other form.
+    std::vector<int32_t> conv_cont;
     // GATED_DELTA_NET nodes with their state gather and state CPY (tsr_gdn_cell): by node index
     std::vector<tsr_gdn_cell> gdn_cell;
     uint32_t n_pairs = 0;
@@ -294,6 +349,7 @@ tsr_fusion tsr_build_fusion(const tsr_build_env & env, const ggml_cgraph * cg);
 struct tsr_conv_shape {
     int concat = -1, cpy = -1, silu = -1;
     std::vector<int32_t> cpys;            // every state CPY (cpy is the one of the final state)
+    int cont = -1;                        // the replay form (SW-113): the CONT of the window (concat, cpy and cpys are then unset)
 };
 struct tsr_gdn_shape {
     int gather = -1, cpy = -1;            // gather = -1 when the state is read from the cache (from_cache)
@@ -301,6 +357,9 @@ struct tsr_gdn_shape {
     int32_t cell0 = 0;
     const ggml_tensor * ids = nullptr;    // the gather's index input
     bool from_cache = false;              // the state operand is a view of the cells the CPY writes: in place by structure
+    // the replay form (SW-112): src[6..9] of the node and the nodes of the gathers of its pending rows (-1: not a gather)
+    bool replay = false;
+    int pend[3] = { -1, -1, -1 };
 };
 int  tsr_fusion_user(const ggml_cgraph * cg, int i);
 bool tsr_fuse_pair_shape(const ggml_tensor * node, const ggml_tensor * u);

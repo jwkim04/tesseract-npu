@@ -25,6 +25,10 @@
 //       --gdn 0   CAPS bit 8 is clear (an image without the fused op): every record takes the composition (revision 1's
 //                 bits). Only the suites with a GATED_DELTA_NET record run (gdn, gdn_small, gdn_tok, gdn_chain, chain;
 //                 gdn_tok_small not: two of its records (S_v 128) do not plan on the composition).
+//       gdn_replay*  the replay form of SW-112: a record A over r pending tokens (Q = K, the attention rows into a sink; in place or
+//                 on a state of its own) and a record B over T new tokens from A's state, against one record over the r + T tokens (the
+//                 state and the rows of the new tokens equal bit for bit), and A split into records of one token (S_v 32 composed and
+//                 S_v 128 fused);
 //       chain     SSM_CONV -> SOFTPLUS-free conv output feeding nothing, GDN -> SOFTPLUS (deps across kinds).
 //   test_fw_gdn_rv IMAGE errors
 //       refused records answer BAD_RECORD / SCRATCH and write nothing.
@@ -84,6 +88,7 @@ struct op_t {
     uint32_t index = 0;
     const char * what = "";
 };
+struct mirror;
 struct suite {
     const char * name;
     tsr_config cfg;
@@ -94,6 +99,7 @@ struct suite {
     uint32_t opl_h = H(0, 0x40000u);
     uint64_t io[4] = {0x100000u, 0x40000u, 0x40000u, 0x40000u};
     uint32_t next_ch = 0;
+    std::function<void(const mirror &)> post;     // after the reference ran (the first schedule): checks between the ops' results
     uint32_t take(uint32_t ch, uint64_t lines) {
         const uint64_t b = io[ch];
         io[ch] += (lines + 7u) & ~7ull;
@@ -328,6 +334,7 @@ bool run_suite(suite & s, const char * sched, mirror & m, bool first, run_obs * 
             const int rc = apply_ref(v, o, s.cfg.caps);
             CHECK(rc == tsr::ref::GD_OK, "%s: the reference refused op %u (%s %s): %d", s.name, o.index, kind_nm(o.kind), o.what, rc);
         }
+        if (s.post) s.post(m);
     }
     obs_attach(&out->o, sim);
     fwh h;
@@ -595,6 +602,106 @@ suite suite_gdn_chain() {
     gdn(s, 64, 4, 12, 1, 2, o, "two sequences, record 1");
     return s;
 }
+// The replay form (SW-112): llama.cpp's rs_replay runs the r pending tokens of a cell before the T new ones. Two records of the one
+// kind: A with Q = K over the r pending tokens (the attention rows into a sink), B over the T new tokens from A's state. The tokens
+// are r + T consecutive tokens of one set of tensors: one record ONE runs all of them from the same state, and the pair must leave
+// ONE's state and ONE's rows of the new tokens, bit for bit (checked on the reference, which every record of the device is checked
+// against bit for bit). A in place on the state, or on a state of its own; with the second form A is also run as r records of one
+// token each (the split of the hoist), which must leave the same state.
+void gdn_replay_case(suite & s, uint32_t sv, uint32_t hk, uint32_t hv, uint32_t r, uint32_t T, bool inplace, const char * what) {
+    namespace g = opl::gdn;
+    const uint32_t L = sv / 16u, nt = r + T, Lg = L16(hv), qts = hk * L, vts = hv * L, gts = Lg;
+    const float qs = 1.0f / std::sqrt(float(sv));
+    const uint32_t hq = tensor(s, nt, qts, hk * L * 16u, 0, qs), hk_ = tensor(s, nt, qts, hk * L * 16u, 0, qs);
+    const uint32_t hv_ = tensor(s, nt, vts, hv * L * 16u, 0, 1.0f);
+    const uint32_t hg = tensor(s, nt, gts, hv, 1, -3.0f, -0.001f), hb = tensor(s, nt, gts, hv, 1, 0.0f, 1.0f);
+    const uint32_t s0 = tensor(s, hv * sv, L, sv, 0, 0.3f);
+    const uint32_t scale = 0x3db504f3u;
+    const auto words = [&](uint32_t dst, uint32_t sout, uint32_t sin, uint32_t q, uint32_t k, uint32_t v, uint32_t gg, uint32_t bb,
+                           uint32_t n_tok) {
+        std::vector<uint32_t> a(g::NARGS);
+        a[g::DST] = dst; a[g::STATE_OUT] = sout; a[g::STATE_IN] = sin;
+        a[g::Q] = q; a[g::Q_HEAD_STRIDE] = L; a[g::Q_TOKEN_STRIDE] = qts;
+        a[g::K] = k; a[g::K_HEAD_STRIDE] = L; a[g::K_TOKEN_STRIDE] = qts;
+        a[g::V] = v; a[g::V_HEAD_STRIDE] = L; a[g::V_TOKEN_STRIDE] = vts;
+        a[g::G] = gg; a[g::G_TOKEN_STRIDE] = gts; a[g::BETA] = bb; a[g::BETA_TOKEN_STRIDE] = gts;
+        a[g::S_V] = sv; a[g::H_K] = hk; a[g::H_V] = hv; a[g::N_TOKENS] = n_tok; a[g::N_SEQS] = 1u; a[g::SCALE] = scale;
+        return a;
+    };
+    // ONE: all r + T tokens from s0
+    const uint32_t one_dst = outtensor(s, nt * hv, L), one_state = outtensor(s, hv * sv, L);
+    const int iOne = add_op(s, opl::K_GATED_DELTA_NET, words(one_dst, one_state, s0, hq, hk_, hv_, hg, hb, nt),
+                            {region{one_dst, nt * hv, L, L}, region{one_state, hv * sv, L, L}}, {}, what);
+    // A: the r pending tokens, Q = K, rows into a sink, in place on s0 or into a state of its own (after ONE: it reads s0 too)
+    const uint32_t a_dst = outtensor(s, r * hv, L), a_state = inplace ? s0 : outtensor(s, hv * sv, L);
+    const int iA = add_op(s, opl::K_GATED_DELTA_NET, words(a_dst, a_state, s0, hk_, hk_, hv_, hg, hb, r),
+                          {region{a_dst, r * hv, L, L}, region{a_state, hv * sv, L, L}}, { uint32_t(iOne) }, "replay A (Q = K)");
+    // B: the T new tokens from A's state
+    const uint32_t b_dst = outtensor(s, T * hv, L), b_state = outtensor(s, hv * sv, L);
+    add_op(s, opl::K_GATED_DELTA_NET, words(b_dst, b_state, a_state, hq + r * qts, hk_ + r * qts, hv_ + r * vts, hg + r * gts, hb + r * gts, T),
+           {region{b_dst, T * hv, L, L}, region{b_state, hv * sv, L, L}}, { uint32_t(iA) }, "replay B (the new tokens)");
+    // the split of A: r records of one token, the state passed on, from s0 (in place: not possible, s0 was overwritten)
+    uint32_t split_state = 0;
+    if (!inplace && r > 1) {
+        uint32_t in = s0;
+        int prev = iA;
+        for (uint32_t t = 0; t < r; ++t) {
+            const uint32_t d = outtensor(s, hv, L), so = outtensor(s, hv * sv, L);
+            prev = add_op(s, opl::K_GATED_DELTA_NET, words(d, so, in, hk_ + t * qts, hk_ + t * qts, hv_ + t * vts, hg + t * gts, hb + t * gts, 1u),
+                          {region{d, hv, L, L}, region{so, hv * sv, L, L}}, { uint32_t(prev) }, "replay A, one token");
+            in = so;
+        }
+        split_state = in;
+    }
+    const uint32_t r_hv = hv, r_sv = sv, r_L = L, r_T = T, r_r = r;
+    s.post = [=](const mirror & m) {
+        const auto cmp = [&](uint32_t x, uint32_t y, uint32_t rows, const char * nm) {
+            for (uint32_t row = 0; row < rows; ++row) {
+                const uint64_t ox = (uint64_t(x & 0x0FFFFFFFu) + uint64_t(row) * r_L) * LINE, oy = (uint64_t(y & 0x0FFFFFFFu) + uint64_t(row) * r_L) * LINE;
+                CHECK(memcmp(m.ch[x >> 28].data() + ox, m.ch[y >> 28].data() + oy, size_t(r_L) * LINE) == 0, "replay (%s): %s differs at row %u", nm, "result", row);
+                if (memcmp(m.ch[x >> 28].data() + ox, m.ch[y >> 28].data() + oy, size_t(r_L) * LINE) != 0) return;
+            }
+        };
+        // A's final state: the state of ONE over the first r tokens is not an output; B's state is ONE's final state
+        cmp(b_state, one_state, r_hv * r_sv, "B's state against ONE's");
+        cmp(b_dst, one_dst + r_r * r_hv * r_L, r_T * r_hv, "B's rows against ONE's rows of the new tokens");
+        if (split_state != 0) cmp(split_state, a_state, r_hv * r_sv, "A split per token against A");
+    };
+}
+
+suite suite_gdn_replay() {
+    suite s{};
+    s.name = "gdn_replay";
+    s.cfg = base_cfg(4u << 20);
+    s.seed = 0x6D52;
+    // one case per suite run (the post-check is of one case): the first one here, the others in suite_gdn_replay_k
+    gdn_replay_case(s, 32, 2, 16, 2, 2, false, "S_v 32 (composed), r = 2, T = 2");
+    return s;
+}
+suite suite_gdn_replay_in_place() {
+    suite s{};
+    s.name = "gdn_replay_in_place";
+    s.cfg = base_cfg(4u << 20);
+    s.seed = 0x6D53;
+    gdn_replay_case(s, 32, 2, 16, 1, 2, true, "S_v 32, r = 1, T = 2, A in place");
+    return s;
+}
+suite suite_gdn_replay_fused() {
+    suite s{};
+    s.name = "gdn_replay_fused";
+    s.cfg = base_cfg(4u << 20);
+    s.seed = 0x6D54;
+    gdn_replay_case(s, 128, 4, 16, 2, 2, false, "S_v 128 (fused with CAPS bit 8), r = 2, T = 2");
+    return s;
+}
+suite suite_gdn_replay_fused_in_place() {
+    suite s{};
+    s.name = "gdn_replay_fused_in_place";
+    s.cfg = base_cfg(4u << 20);
+    s.seed = 0x6D55;
+    gdn_replay_case(s, 128, 4, 16, 1, 1, true, "S_v 128, r = 1, T = 1, A in place");
+    return s;
+}
 suite suite_chain() {
     suite s{};
     s.name = "chain";
@@ -695,7 +802,8 @@ int main(int argc, char ** argv) {
     }
     if (mode == "suite") {
         suite (*suites[])() = {suite_softplus, suite_softplus_small, suite_sconv, suite_sconv_small,
-                               suite_gdn, suite_gdn_small, suite_gdn_tok, suite_gdn_tok_small, suite_gdn_chain, suite_chain};
+                               suite_gdn, suite_gdn_small, suite_gdn_tok, suite_gdn_tok_small, suite_gdn_chain, suite_gdn_replay, suite_gdn_replay_in_place,
+                               suite_gdn_replay_fused, suite_gdn_replay_fused_in_place, suite_chain};
         for (auto mk : suites) {
             if (!g_gdn_caps && (mk == suite_softplus || mk == suite_softplus_small || mk == suite_sconv || mk == suite_sconv_small))
                 continue;   // the same on both devices: --gdn 1 runs them

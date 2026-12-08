@@ -1652,7 +1652,11 @@ static void test_supports_sweep() {
             // CONT / CPY (f32 rows), GET_ROWS (f32 source, ids of a leaf)
             ggml_tensor * ct = ggml_cont(c.ctx, a);
             const uint32_t wc[] = { 0, st, 0, st, L, (uint32_t) rows };
-            sweep_check(tsr_build_supports(env, ct, &why), rows_ok && plans(opl::K_CPY, wc, 6), "CONT", n, rows, 0);
+            // rows that break the 64-byte row rule: a contiguous copy is one row of n·rows values when that is whole lines (SW-114)
+            const uint32_t fc = (uint32_t) ((n * rows + 15) / 16);
+            const uint32_t wcd[] = { 0, fc, 0, fc, fc, 1u };
+            sweep_check(tsr_build_supports(env, ct, &why),
+                        rows_ok ? plans(opl::K_CPY, wc, 6) : ((n * rows) % 16 == 0 && plans(opl::K_CPY, wcd, 6)), "CONT", n, rows, 0);
             ggml_tensor * ids = ggml_new_tensor_1d(c.ctx, GGML_TYPE_I32, rows);
             ggml_tensor * gr = ggml_get_rows(c.ctx, a, ids);
             const uint32_t wgr[] = { 0, st, 0, st, 0, (uint32_t) rows, L };
@@ -1923,9 +1927,9 @@ static void test_supports_refusals() {
             ggml_tensor * rep = ggml_gated_delta_net_ext(c.ctx, q, k, v, g, b, st, pk, pv, pgb, nrep, keep);
             rep->data = fake_at(0x8000000);
             CHECK(rep->src[6] == pk && rep->src[9] == nrep && ((const int32_t *) rep->op_params)[1] == (int32_t) n_pend);
-            refused(rep, "replay");
+            CHECK(supported(env, rep));                                     // the replay form is two records of the kind (SW-112)
         }
-        // each part alone, and the pending count alone (op param 1), is enough
+        // half of the form (each part alone, or the pending count alone, op param 1) is refused
         for (int which = 6; which <= 9; ++which) {
             ggml_tensor * one = ggml_gated_delta_net_ext(c.ctx, q, k, v, g, b, st, nullptr, nullptr, nullptr, nullptr, false);
             one->data = fake_at(0x8000000);
@@ -2564,6 +2568,567 @@ static void test_gdn_state_view() {
     (void) why;
 }
 
+// The replay form of the Gated DeltaNet (SW-112, llama.cpp's rs_replay): the records of ggml_gated_delta_net_ext. A graph in the
+// node order of llama.cpp's build_recurrent_attn_replay on fake device addresses: the state cache's cell (build_rs from the
+// cache), the three gathers of the pending rows (FILL, GET_ROWS, the CPY of the extra states), the node and its state CPY.
+struct rep_graph {
+    gctx * c = nullptr;
+    ggml_cgraph * graph = nullptr;
+    ggml_tensor * gdn = nullptr, * cpy = nullptr, * nrep = nullptr, * pk = nullptr, * pv = nullptr, * pgb = nullptr, * st4 = nullptr,
+                * q = nullptr, * ns_view = nullptr, * cell_view = nullptr;
+    int in = -1, ic = -1, igather[3] = { -1, -1, -1 }, ifill_state = -1;
+    int64_t S = 0, hk = 0, hv = 0, T = 0, n_pend = 0;
+    uint64_t cell_off = 0;
+};
+
+struct rep_opts {
+    int64_t S = 64, hk = 2, hv = 16, T = 2, n_pend = 2, head = 3;
+    bool keep = true;
+    bool late_state_fill = false;       // a node that clears the state cell after the gathers (the replay must then run at the node)
+    bool other_reader_of_result = false;
+    bool state_foreign = false;
+};
+
+static void make_rep_graph(gctx * c, const rep_opts & o, rep_graph * out) {
+    const int64_t S = o.S, hk = o.hk, hv = o.hv, T = o.T, n_pend = o.n_pend, D = S * S * hv;
+    rep_graph & g = *out;
+    g.c = c;
+    g.S = S; g.hk = hk; g.hv = hv; g.T = T; g.n_pend = n_pend;
+    ggml_tensor * cache = c->f32(D, 8, 0x4000000, o.state_foreign ? "devw_cache_s_l0" : "cache_s_l0");
+    ggml_tensor * ids = ggml_new_tensor_1d(c->ctx, GGML_TYPE_I32, 1);
+    ids->data = fake_at(0x500000);
+    ggml_set_name(ids, "rs_s_copy");
+    g.nrep = ggml_new_tensor_1d(c->ctx, GGML_TYPE_I32, 1);
+    g.nrep->data = fake_at(0x510000);
+    ggml_set_name(g.nrep, "rs_rep_n");
+    ggml_cgraph * graph = ggml_new_graph(c->ctx);
+    // build_rs of the state from the cache: FILL of the cleared cell, the gather and the move of no rows, the view of the cell
+    ggml_tensor * states = ggml_reshape_2d(c->ctx, cache, D, cache->ne[1]);
+    ggml_tensor * state_zero = ggml_view_1d(c->ctx, states, D, 0);
+    ggml_tensor * fill_s = ggml_fill_inplace(c->ctx, state_zero, 0.0f);
+    ggml_build_forward_expand(graph, fill_s);
+    ggml_tensor * rows0 = ggml_view_1d(c->ctx, ids, 0, 0);
+    ggml_tensor * all0 = ggml_get_rows(c->ctx, states, rows0);
+    all0->data = fake_at(0x5800000);
+    ggml_tensor * move = ggml_cpy(c->ctx, ggml_view_2d(c->ctx, all0, D, 0, all0->nb[1], 0),
+                                  ggml_view_2d(c->ctx, states, D, 0, states->nb[1], (size_t) o.head * states->nb[1]));
+    ggml_build_forward_expand(graph, move);
+    g.cell_view = ggml_view_2d(c->ctx, states, D, 1, states->nb[1], (size_t) o.head * states->nb[1]);
+    ggml_build_forward_expand(graph, g.cell_view);
+    g.st4 = ggml_reshape_4d(c->ctx, g.cell_view, S, S, hv, 1);
+    // the three gathers: build_rs(inp, rows, size, 1, nullptr, gathered = true)
+    struct { int64_t len; int64_t ne0, ne1, ne2; uint64_t cache_off, out_off; const char * name; } pe[3] = {
+        { S * hk * n_pend, S, hk, n_pend, 0x4800000, 0x6000000, "cache_spk_l0" },
+        { S * hv * n_pend, S, hv, n_pend, 0x4a00000, 0x6200000, "cache_spv_l0" },
+        { hv * 2 * n_pend, 1, hv, 2 * n_pend, 0x4c00000, 0x6400000, "cache_spgb_l0" },
+    };
+    ggml_tensor * gathered[3];
+    for (int q = 0; q < 3; ++q) {
+        ggml_tensor * spc = c->f32(pe[q].len, 8, pe[q].cache_off, pe[q].name);
+        ggml_tensor * sts = ggml_reshape_2d(c->ctx, spc, pe[q].len, 8);
+        ggml_tensor * zero = ggml_view_1d(c->ctx, sts, pe[q].len, 0);
+        ggml_build_forward_expand(graph, ggml_fill_inplace(c->ctx, zero, 0.0f));
+        ggml_tensor * all = ggml_get_rows(c->ctx, sts, ids);
+        all->data = fake_at(pe[q].out_off);
+        ggml_build_forward_expand(graph, all);
+        g.igather[q] = -2;
+        ggml_tensor * first = ggml_view_2d(c->ctx, all, pe[q].len, 1, all->nb[1], 0);
+        gathered[q] = ggml_reshape_4d(c->ctx, first, pe[q].ne0, pe[q].ne1, pe[q].ne2, 1);
+        ggml_tensor * extra = ggml_cpy(c->ctx, ggml_view_2d(c->ctx, all, pe[q].len, 0, all->nb[1], 0),
+                                       ggml_view_2d(c->ctx, spc, pe[q].len, 0, spc->nb[1], 9 * spc->nb[1]));
+        ggml_build_forward_expand(graph, extra);
+    }
+    g.pk = gathered[0]; g.pv = gathered[1]; g.pgb = gathered[2];
+    g.q = c->f32(S, hk, 0x100000, "q", T);
+    ggml_tensor * k = c->f32(S, hk, 0x200000, "k", T), * v = c->f32(S, hv, 0x300000, "v", T);
+    ggml_tensor * gt = c->f32(1, hv, 0x400000, "g", T), * bt = c->f32(1, hv, 0x410000, "beta", T);
+    g.q = ggml_reshape_4d(c->ctx, g.q, S, hk, T, 1);
+    k = ggml_reshape_4d(c->ctx, k, S, hk, T, 1);
+    v = ggml_reshape_4d(c->ctx, v, S, hv, T, 1);
+    gt = ggml_reshape_4d(c->ctx, gt, 1, hv, T, 1);
+    bt = ggml_reshape_4d(c->ctx, bt, 1, hv, T, 1);
+    if (o.late_state_fill) {
+        ggml_build_forward_expand(graph, ggml_fill_inplace(c->ctx, ggml_view_1d(c->ctx, states, D, (size_t) o.head * states->nb[1]), 0.0f));
+    }
+    g.gdn = ggml_gated_delta_net_ext(c->ctx, g.q, k, v, gt, bt, g.st4, g.pk, g.pv, g.pgb, g.nrep, o.keep);
+    g.gdn->data = fake_at(0x8000000);
+    g.ns_view = ggml_view_4d(c->ctx, g.gdn, S, S, hv, 1, S * 4, S * S * 4, S * S * hv * 4, (size_t) (S * hv * T * 4));
+    ggml_tensor * dst = ggml_view_2d(c->ctx, cache, D, 1, cache->nb[1], (size_t) o.head * cache->nb[1]);
+    g.cpy = ggml_cpy(c->ctx, g.ns_view, dst);
+    ggml_build_forward_expand(graph, g.gdn);
+    if (o.other_reader_of_result) {
+        ggml_tensor * sc = ggml_scale(c->ctx, g.ns_view, 0.5f);
+        sc->data = fake_at(0x9000000);
+        ggml_build_forward_expand(graph, sc);
+    }
+    ggml_build_forward_expand(graph, g.cpy);
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        ggml_graph_node(graph, i)->flags |= GGML_TENSOR_FLAG_COMPUTE;
+    }
+    g.graph = graph;
+    g.in = node_index(graph, g.gdn);
+    g.ic = node_index(graph, g.cpy);
+    g.cell_off = 0x4000000 + (uint64_t) o.head * 4ull * (uint64_t) D;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        const ggml_tensor * n = ggml_graph_node(graph, i);
+        if (n->op == GGML_OP_GET_ROWS) {
+            for (int q = 0; q < 3; ++q) {
+                if (n->data == fake_at(pe[q].out_off)) g.igather[q] = i;
+            }
+        }
+    }
+}
+
+static void test_gdn_replay_lowering() {
+    fake_kv kv;
+    tsr_build_env env = fake_env(&kv);
+    std::string why;
+    namespace gd = opl::gdn;
+    int32_t rep_val = 0;
+    env.read_i32 = [&](const ggml_tensor * t, std::vector<int32_t> * v) {
+        if (strcmp(t->name, "rs_rep_n") != 0) return false;
+        v->assign(1, rep_val);
+        return true;
+    };
+    const uint64_t sink_base = 0x7000000;
+    env.sink = [&](uint64_t bytes, tsr_tloc * l) {
+        if (bytes > (1u << 24)) return false;
+        l->ch = 1;
+        l->off = sink_base;
+        return true;
+    };
+    const auto H = [](uint64_t off) { return tsr_dram_handle(1, off); };
+    for (bool keep : { false, true }) {
+        for (int group = 0; group < 2; ++group) {
+            for (int r = 0; r <= 2; ++r) {
+                gctx c;
+                rep_opts o;
+                o.keep = keep;
+                rep_graph g;
+                make_rep_graph(&c, o, &g);
+                rep_val = r;
+                const int64_t S = g.S, hv = g.hv, hk = g.hk, T = g.T, n_pend = g.n_pend;
+                const uint32_t L = (uint32_t) S / 16, Lg = (uint32_t) hv / 16;
+                const uint64_t ybytes = (uint64_t) hv * S * L * 64;
+                const uint32_t Hr = H(0x8000000) + (uint32_t) (T * hv * L), Hy = H(sink_base), Hx = H(sink_base + ybytes);
+                const uint32_t cell = H(g.cell_off);
+                const uint32_t Hpk = H(0x6000000), Hpv = H(0x6200000), Hpgb = H(0x6400000);
+                tsr_fusion f = tsr_build_fusion(env, g.graph);
+                const tsr_gdn_cell & gc = f.gdn_cell[(size_t) g.in];
+                // the group: the state CPY is absorbed, the replay record runs after the last gather
+                CHECK(gc.replay && gc.absorb_cpy && gc.in_place && gc.cpy == g.ic && gc.rep_n == g.nrep && gc.n_pend == (uint32_t) n_pend &&
+                      gc.keep == keep && gc.slot == 0u);
+                CHECK(gc.pend[0] == g.igather[0] && gc.pend[1] == g.igather[1] && gc.pend[2] == g.igather[2]);
+                CHECK(gc.emit_at == std::max({ g.igather[0], g.igather[1], g.igather[2] }) && gc.emit_at < g.in);
+                CHECK(f.into[(size_t) g.ic] == g.in);
+                tsr_gdn_replay_recs rr;
+                const bool ok = tsr_lower_gdn_replay(env, false, g.gdn, group ? g.cpy : nullptr, 0, &rr, &why);
+                if (!ok) fprintf(stderr, "test_gdn_replay_lowering: %s\n", why.c_str());
+                CHECK(ok);
+                if (!ok) continue;
+                const tsr_rec & b = rr.b;
+                CHECK(b.kind == opl::K_GATED_DELTA_NET && b.args[gd::N_TOKENS] == (uint32_t) T && b.args[gd::DST] == H(0x8000000));
+                CHECK(b.args[gd::Q] == H(0x100000) && b.args[gd::K] == H(0x200000) && b.args[gd::V] == H(0x300000) && b.args[gd::G] == H(0x400000) &&
+                      b.args[gd::BETA] == H(0x410000) && b.args[gd::Q_HEAD_STRIDE] == L);
+                CHECK(rr.a.size() == (r > 0 ? 1u : 0u));
+                if (group) {
+                    CHECK(rr.pre.empty());
+                    CHECK(b.args[gd::STATE_IN] == cell && b.args[gd::STATE_OUT] == (keep ? Hr : cell));
+                } else {
+                    CHECK(rr.pre.size() == (keep && r == 0 ? 1u : 0u));
+                    CHECK(b.args[gd::STATE_IN] == (r > 0 ? Hr : cell) && b.args[gd::STATE_OUT] == (keep ? Hy : Hr));
+                    if (!rr.pre.empty()) {                    // the CPY of the graph moves R: copy the state there first
+                        const tsr_rec & p = rr.pre[0];
+                        CHECK(p.kind == opl::K_CPY && p.args[opl::cpy::DST] == Hr && p.args[opl::cpy::SRC] == cell &&
+                              p.args[opl::cpy::ROWS] == (uint32_t) hv && p.args[opl::cpy::ROW_LINES] == (uint32_t) S * L);
+                    }
+                }
+                if (r > 0) {
+                    const tsr_rec & a = rr.a[0];
+                    CHECK(a.kind == opl::K_GATED_DELTA_NET && a.args[gd::N_TOKENS] == (uint32_t) r && a.args[gd::N_SEQS] == 1u);
+                    CHECK(a.args[gd::DST] == Hx);                                          // the layer's sink slot
+                    CHECK(a.args[gd::Q] == Hpk && a.args[gd::K] == Hpk && a.args[gd::Q_TOKEN_STRIDE] == (uint32_t) hk * L &&
+                          a.args[gd::K_TOKEN_STRIDE] == (uint32_t) hk * L && a.args[gd::Q_HEAD_STRIDE] == L && a.args[gd::K_HEAD_STRIDE] == L);
+                    CHECK(a.args[gd::V] == Hpv && a.args[gd::V_TOKEN_STRIDE] == (uint32_t) hv * L && a.args[gd::V_HEAD_STRIDE] == L);
+                    CHECK(a.args[gd::G] == Hpgb && a.args[gd::BETA] == Hpgb + (uint32_t) n_pend * Lg && a.args[gd::G_TOKEN_STRIDE] == Lg &&
+                          a.args[gd::BETA_TOKEN_STRIDE] == Lg);
+                    CHECK(a.args[gd::SCALE] == b.args[gd::SCALE] && a.args[gd::S_V] == (uint32_t) S && a.args[gd::H_V] == (uint32_t) hv &&
+                          a.args[gd::H_K] == (uint32_t) hk);
+                    CHECK(a.args[gd::STATE_IN] == (group ? cell : cell) && a.args[gd::STATE_OUT] == (group ? cell : Hr));
+                }
+                // through tsr_lower_m7 (a node without a group in the generic loop): the records in order, in one list
+                if (!group) {
+                    tsr_rec m;
+                    env.gdn_slot = 0;
+                    CHECK(tsr_lower_m7(env, false, g.gdn, nullptr, &m, &why));
+                    CHECK(1 + m.more.size() == rr.pre.size() + rr.a.size() + 1);
+                }
+            }
+        }
+    }
+    // the replay may run after the last gather only when every node that touches the state cell is before it
+    {
+        gctx c;
+        rep_opts o;
+        o.late_state_fill = true;
+        rep_graph g;
+        make_rep_graph(&c, o, &g);
+        tsr_fusion f = tsr_build_fusion(env, g.graph);
+        const tsr_gdn_cell & gc = f.gdn_cell[(size_t) g.in];
+        CHECK(gc.replay && gc.absorb_cpy && gc.emit_at == g.in);
+    }
+    // what must not form a group: another reader of the result's state rows (the node still lowers, with a CPY of its own)
+    {
+        gctx c;
+        rep_opts o;
+        o.other_reader_of_result = true;
+        rep_graph g;
+        make_rep_graph(&c, o, &g);
+        tsr_fusion f = tsr_build_fusion(env, g.graph);
+        const tsr_gdn_cell & gc = f.gdn_cell[(size_t) g.in];
+        CHECK(!gc.absorb_cpy && gc.cpy == -1 && f.into[(size_t) g.ic] < 0);
+        CHECK(tsr_build_supports(env, g.gdn, &why));
+    }
+    // TSR_GDN_CELL = 0
+    {
+        gctx c;
+        rep_opts o;
+        rep_graph g;
+        make_rep_graph(&c, o, &g);
+        env.gdn_cell = false;
+        tsr_fusion f = tsr_build_fusion(env, g.graph);
+        CHECK(!f.gdn_cell[(size_t) g.in].absorb_cpy && f.gdn_cell[(size_t) g.in].slot == 0u);
+        env.gdn_cell = true;
+    }
+    // slots: two layers get two slots; the sink area they need
+    {
+        gctx c;
+        rep_graph a, b;
+        rep_opts o;
+        make_rep_graph(&c, o, &a);
+        make_rep_graph(&c, o, &b);
+        ggml_cgraph * both = ggml_new_graph(c.ctx);
+        for (ggml_cgraph * x : { a.graph, b.graph }) {
+            for (int i = 0; i < ggml_graph_n_nodes(x); ++i) ggml_build_forward_expand(both, ggml_graph_node(x, i));
+        }
+        for (int i = 0; i < ggml_graph_n_nodes(both); ++i) ggml_graph_node(both, i)->flags |= GGML_TENSOR_FLAG_COMPUTE;
+        tsr_fusion f = tsr_build_fusion(env, both);
+        const int ia = node_index(both, a.gdn), ib = node_index(both, b.gdn);
+        CHECK(f.gdn_cell[(size_t) ia].slot == 0u && f.gdn_cell[(size_t) ib].slot == 1u);
+        const uint64_t ybytes = tsr_gdn_sink_y_bytes(a.gdn), xbytes = tsr_gdn_sink_x_bytes(a.gdn);
+        CHECK(ybytes == (uint64_t) a.hv * a.S * (a.S / 16) * 64 && xbytes == (uint64_t) a.n_pend * a.hv * (a.S / 16) * 64);
+        CHECK(tsr_graph_sink_bytes(both) == ybytes + 2 * xbytes);
+        CHECK(tsr_replay_inputs(both).size() == 2);                 // two different count tensors here
+        rep_val = 1;
+        tsr_gdn_replay_recs rb;
+        CHECK(tsr_lower_gdn_replay(env, false, b.gdn, b.cpy, 1, &rb, &why));
+        CHECK(rb.a.size() == 1 && rb.a[0].args[gd::DST] == tsr_dram_handle(1, sink_base + ybytes + xbytes));   // slot 1
+        // the plan key depends on the counts, not on how often they are read
+        const uint64_t k0 = tsr_graph_key(both, 7);
+        CHECK(tsr_graph_key_values(k0, { 1, 1 }) == tsr_graph_key_values(k0, { 1, 1 }));
+        CHECK(tsr_graph_key_values(k0, { 1, 1 }) != tsr_graph_key_values(k0, { 2, 1 }));
+        CHECK(tsr_graph_key_values(k0, { 1 }) != tsr_graph_key_values(k0, { 1, 1 }));
+    }
+    // refusals: a probe says no and names the replay (the node then runs on the CPU)
+    {
+        const auto probe = [&](const char * what, auto && mutate, const char * reason) {
+            gctx c;
+            const int64_t S = 128, hk = 16, hv = 16, T = 1, n_pend = 2;
+            struct P { int64_t S, Sk, hk, hv, ns, n_pend, g0; bool foreign, count_leaf; } p = { S, S, hk, hv, 1, n_pend, 1, false, true };
+            mutate(p);
+            const int64_t Sv = p.S, ns = p.ns, np = p.n_pend;
+            ggml_tensor * q = ggml_new_tensor_4d(c.ctx, GGML_TYPE_F32, p.Sk, p.hk, T, ns);
+            ggml_tensor * k = ggml_new_tensor_4d(c.ctx, GGML_TYPE_F32, p.Sk, p.hk, T, ns);
+            ggml_tensor * v = ggml_new_tensor_4d(c.ctx, GGML_TYPE_F32, Sv, p.hv, T, ns);
+            ggml_tensor * g = ggml_new_tensor_4d(c.ctx, GGML_TYPE_F32, p.g0, p.hv, T, ns);
+            ggml_tensor * b = ggml_new_tensor_4d(c.ctx, GGML_TYPE_F32, 1, p.hv, T, ns);
+            ggml_tensor * st = ggml_new_tensor_4d(c.ctx, GGML_TYPE_F32, Sv, Sv, p.hv, ns);
+            ggml_tensor * pk = ggml_new_tensor_4d(c.ctx, GGML_TYPE_F32, p.Sk, p.hk, np, ns);
+            ggml_tensor * pv = ggml_new_tensor_4d(c.ctx, GGML_TYPE_F32, Sv, p.hv, np, ns);
+            ggml_tensor * pgb = ggml_new_tensor_4d(c.ctx, GGML_TYPE_F32, p.g0, p.hv, 2 * np, ns);
+            ggml_tensor * nr = ggml_new_tensor_1d(c.ctx, GGML_TYPE_I32, ns);
+            uint64_t off = 0x100000;
+            for (ggml_tensor * t : { q, k, v, g, b, st, pk, pv, pgb, nr }) {
+                t->data = fake_at(off);
+                off += (ggml_nbytes(t) + 0xFFFFF) & ~0xFFFFFull;
+            }
+            if (p.foreign) ggml_set_name(st, "devw_state");
+            ggml_tensor * rn = p.count_leaf ? nr : ggml_add(c.ctx, nr, nr);
+            if (!p.count_leaf) rn->data = fake_at(off);
+            ggml_tensor * n = ggml_gated_delta_net_ext(c.ctx, q, k, v, g, b, st, pk, pv, pgb, rn, true);
+            n->data = fake_at(0x8000000);
+            why.clear();
+            const bool ok = tsr_build_supports(env, n, &why);
+            if (reason == nullptr ? !ok : (ok || why.find(reason) == std::string::npos)) {
+                fprintf(stderr, "replay refusal '%s': supported %d, reason '%s'\n", what, (int) ok, why.c_str());
+                g_fail++;
+            }
+        };
+        probe("two sequences", [](auto & p) { p.ns = 2; }, "one sequence only");
+        probe("a per-row gate (KDA)", [](auto & p) { p.g0 = p.S; }, "scalar gate");
+        probe("eight value heads", [](auto & p) { p.hk = 4; p.hv = 8; }, "multiple of 16");
+        probe("17 pending tokens", [](auto & p) { p.n_pend = 17; }, "pending tokens");
+        probe("S_k different from S_v", [](auto & p) { p.Sk = 64; }, "S_k = S_v");
+        probe("a state in another backend's memory", [](auto & p) { p.foreign = true; }, "state");
+        probe("a count that is computed", [](auto & p) { p.count_leaf = false; }, "pending count");
+        probe("the accepted form", [](auto &) {}, nullptr);       // no reason: this one must be supported
+    }
+}
+
+// The window of the replay conv (SW-113): llama.cpp's build_conv_state_replay with n_seqs = 1, then the SSM_CONV and its SILU.
+struct conv_graph {
+    gctx * c = nullptr;
+    ggml_cgraph * graph = nullptr;
+    ggml_tensor * cache = nullptr, * ids = nullptr, * w = nullptr, * x = nullptr, * cols = nullptr, * cont = nullptr, * conv = nullptr,
+                * silu = nullptr, * tail_cpy = nullptr, * taps = nullptr;
+    int64_t C = 0, n_conv = 0, T = 0, n_hist = 0, n_dst = 0, head = 0;
+};
+
+struct conv_opts {
+    int64_t C = 128, n_conv = 3, T = 2, n_pend = 2, head = 1;
+    bool keep = true, other_cont_reader = false, ids_computed = false, concat_dim0 = false, two_seqs = false;
+};
+
+static void make_conv_graph(gctx * c, const conv_opts & o, conv_graph * out) {
+    conv_graph & g = *out;
+    g.c = c;
+    g.C = o.C; g.n_conv = o.n_conv; g.T = o.T; g.head = o.head;
+    const int64_t C = o.C, n_conv = o.n_conv, T = o.T, n_hist = n_conv + o.n_pend, ns = o.two_seqs ? 2 : 1;
+    g.n_hist = n_hist;
+    g.n_dst = o.keep ? n_conv + T : n_conv;
+    g.cache = c->f32(C * n_hist, 4, 0x4000000, "cache_r_l0");
+    ggml_tensor * states = ggml_reshape_2d(c->ctx, g.cache, C * n_hist, 4);
+    ggml_tensor * hist_rows = ggml_view_2d(c->ctx, states, C * n_hist, ns, states->nb[1], (size_t) o.head * states->nb[1]);
+    ggml_tensor * hist = ggml_reshape_3d(c->ctx, hist_rows, C, n_hist, ns);
+    g.ids = ggml_new_tensor_2d(c->ctx, GGML_TYPE_I32, n_conv, ns);
+    g.ids->data = fake_at(0x500000);
+    ggml_set_name(g.ids, "rs_rep_cols");
+    ggml_tensor * ids = g.ids;
+    if (o.ids_computed) {
+        ids = ggml_add(c->ctx, g.ids, g.ids);
+        ids->data = fake_at(0x510000);
+    }
+    g.w = ggml_get_rows(c->ctx, hist, ids);
+    g.w->data = fake_at(0x6000000);
+    g.x = ggml_new_tensor_3d(c->ctx, GGML_TYPE_F32, C, T, ns);
+    g.x->data = fake_at(0x200000);
+    ggml_set_name(g.x, "x");
+    g.cols = ggml_concat(c->ctx, g.w, g.x, o.concat_dim0 ? 0 : 1);
+    g.cols->data = fake_at(0x6200000);
+    ggml_tensor * tr = ggml_transpose(c->ctx, g.cols);
+    g.cont = ggml_cont(c->ctx, tr);
+    g.cont->data = fake_at(0x6400000);
+    g.taps = c->f32(n_conv + 1, C, 0x300000, "taps");
+    g.conv = ggml_ssm_conv(c->ctx, g.cont, g.taps);
+    g.conv->data = fake_at(0x6600000);
+    g.silu = ggml_silu(c->ctx, g.conv);
+    g.silu->data = fake_at(0x6800000);
+    ggml_tensor * tail = ggml_view_3d(c->ctx, g.cols, C, g.n_dst, ns, g.cols->nb[1], g.cols->nb[2], (size_t) (n_conv + T - g.n_dst) * g.cols->nb[1]);
+    ggml_tensor * hist_all = ggml_reshape_3d(c->ctx, g.cache, C, n_hist, 4);
+    ggml_tensor * hist_dst = ggml_view_3d(c->ctx, hist_all, C, g.n_dst, ns, hist_all->nb[1], hist_all->nb[2], (size_t) o.head * hist_all->nb[2]);
+    g.tail_cpy = ggml_cpy(c->ctx, tail, hist_dst);
+    g.graph = ggml_new_graph(c->ctx);
+    ggml_build_forward_expand(g.graph, g.tail_cpy);
+    ggml_build_forward_expand(g.graph, g.silu);
+    if (o.other_cont_reader) {
+        ggml_tensor * sc = ggml_scale(c->ctx, g.cont, 2.0f);
+        sc->data = fake_at(0x6a00000);
+        ggml_build_forward_expand(g.graph, sc);
+    }
+    for (int i = 0; i < ggml_graph_n_nodes(g.graph); ++i) {
+        ggml_graph_node(g.graph, i)->flags |= GGML_TENSOR_FLAG_COMPUTE;
+    }
+}
+
+static void test_conv_replay_group() {
+    fake_kv kv;
+    tsr_build_env env = fake_env(&kv);
+    std::string why;
+    namespace sc = opl::sconv;
+    const auto H = [](uint64_t off) { return tsr_dram_handle(1, off); };
+    for (bool keep : { false, true }) {
+        gctx c;
+        conv_opts o;
+        o.keep = keep;
+        conv_graph g;
+        make_conv_graph(&c, o, &g);
+        const uint32_t Lc = (uint32_t) g.C / 16u;
+        const uint64_t cell = 0x4000000 + (uint64_t) g.head * (uint64_t) g.C * g.n_hist * 4;
+        for (const ggml_tensor * t : { g.w, g.cols, g.cont, g.conv, g.tail_cpy }) {
+            why.clear();
+            if (!tsr_build_supports(env, t, &why)) fprintf(stderr, "test_conv_replay_group: %s refused: %s\n", t->name, why.c_str());
+            CHECK(tsr_build_supports(env, t, &why));
+        }
+        CHECK(tsr_is_conv_window_cont(g.cont) && !tsr_is_conv_window_cont(g.w));
+        tsr_fusion f = tsr_build_fusion(env, g.graph);
+        const int icv = node_index(g.graph, g.conv), ict = node_index(g.graph, g.cont), isl = node_index(g.graph, g.silu);
+        CHECK(f.conv_cont[(size_t) icv] == ict && f.conv_silu[(size_t) icv] == isl && f.into[(size_t) isl] == icv);
+        CHECK(f.conv_concat[(size_t) icv] == -1 && f.conv_cpys[(size_t) icv].empty());
+        tsr_conv_shape cs;
+        CHECK(tsr_conv_group_shape(g.graph, icv, &cs) && cs.cont == ict && cs.silu == isl && cs.cpys.empty());
+        // W = GET_ROWS of the cell's history by the leaf of column ids: the whole history is declared read
+        tsr_rec r;
+        CHECK(tsr_lower_m7(env, false, g.w, nullptr, &r, &why));
+        CHECK(r.kind == opl::K_GET_ROWS && r.args[opl::getrows::DST] == H(0x6000000) && r.args[opl::getrows::SRC] == H(cell) &&
+              r.args[opl::getrows::N_IDS] == (uint32_t) g.n_conv && r.args[opl::getrows::ROW_LINES] == Lc &&
+              r.args[opl::getrows::SRC_STRIDE] == Lc && r.aux == (uint64_t) g.n_hist && r.pre.size() == 1);
+        // cols = CONCAT(W, x, 1): the window rows, then the token rows
+        CHECK(tsr_lower_m7(env, false, g.cols, nullptr, &r, &why));
+        CHECK(r.kind == opl::K_CPY && r.args[opl::cpy::DST] == H(0x6200000) && r.args[opl::cpy::SRC] == H(0x6000000) &&
+              r.args[opl::cpy::ROWS] == (uint32_t) g.n_conv && r.args[opl::cpy::ROW_LINES] == Lc && r.more.size() == 1);
+        CHECK(r.more[0].args[opl::cpy::DST] == H(0x6200000) + (uint32_t) g.n_conv * Lc && r.more[0].args[opl::cpy::SRC] == H(0x200000) &&
+              r.more[0].args[opl::cpy::ROWS] == (uint32_t) g.T);
+        // the commit: the last n_conv columns (keep: all n_conv + T) of cols into the cell
+        CHECK(tsr_lower_m7(env, false, g.tail_cpy, nullptr, &r, &why));
+        CHECK(r.kind == opl::K_CPY && r.args[opl::cpy::DST] == H(cell) &&
+              r.args[opl::cpy::SRC] == H(0x6200000) + (uint32_t) (g.n_conv + g.T - g.n_dst) * Lc &&
+              r.args[opl::cpy::ROWS] == (uint32_t) g.n_dst && r.args[opl::cpy::ROW_LINES] == Lc && r.more.empty());
+        // the CONT: the window as rows of channels, n_conv + T of them
+        CHECK(tsr_lower_m7(env, false, g.cont, nullptr, &r, &why));
+        CHECK(r.kind == opl::K_CPY && r.args[opl::cpy::DST] == H(0x6400000) && r.args[opl::cpy::SRC] == H(0x6200000) &&
+              r.args[opl::cpy::ROWS] == (uint32_t) (g.n_conv + g.T) && r.args[opl::cpy::ROW_LINES] == Lc);
+        // the SSM_CONV: reads the CONT's tensor, writes its state output over the same lines, the SILU folded in
+        CHECK(tsr_lower_conv_group(env, false, g.conv, g.silu, nullptr, &r, &why));
+        CHECK(r.kind == opl::K_SSM_CONV && r.args[sc::X] == H(0x6400000) + (uint32_t) g.n_conv * Lc && r.args[sc::X_TOKEN_STRIDE] == Lc &&
+              r.args[sc::STATE_IN] == H(0x6400000) && r.args[sc::STATE_OUT] == H(0x6400000) && r.args[sc::DST] == H(0x6800000) &&
+              r.args[sc::D_CONV] == (uint32_t) g.n_conv + 1 && r.args[sc::N_TOKENS] == (uint32_t) g.T && r.args[sc::N_SEQS] == 1u &&
+              r.args[sc::N_CH] == (uint32_t) g.C && (r.args[sc::FLAGS] & sc::FLAG_SILU) != 0 && r.args[sc::W] == H(0x300000));
+        CHECK(tsr_lower_conv_group(env, false, g.conv, nullptr, nullptr, &r, &why) && (r.args[sc::FLAGS] & sc::FLAG_SILU) == 0);
+    }
+    // near misses
+    const struct { conv_opts o; const char * what; bool cont_supported, group; } bad[] = {
+        { [] { conv_opts o; o.concat_dim0 = false; o.other_cont_reader = true; return o; }(), "another reader of the CONT", true, false },
+        { [] { conv_opts o; o.ids_computed = true; return o; }(), "ids that are not a leaf", false, false },
+        { [] { conv_opts o; o.two_seqs = true; return o; }(), "two sequences", false, false },
+        { [] { conv_opts o; o.n_conv = 8; return o; }(), "a history of 8 columns", false, false },
+        { [] { conv_opts o; o.C = 100; return o; }(), "channels that are not a multiple of 16", false, false },
+    };
+    for (const auto & t : bad) {
+        gctx c;
+        conv_graph g;
+        make_conv_graph(&c, t.o, &g);
+        why.clear();
+        const bool cont_ok = tsr_build_supports(env, g.cont, &why);
+        const bool conv_ok = tsr_build_supports(env, g.conv, &why);
+        if (cont_ok != t.cont_supported || conv_ok != t.cont_supported) {
+            fprintf(stderr, "test_conv_replay_group: %s: CONT %d, SSM_CONV %d, wanted %d\n", t.what, (int) cont_ok, (int) conv_ok, (int) t.cont_supported);
+            g_fail++;
+        }
+        tsr_fusion f = tsr_build_fusion(env, g.graph);
+        const int icv = node_index(g.graph, g.conv);
+        if ((f.conv_cont[(size_t) icv] >= 0) != t.group) {
+            fprintf(stderr, "test_conv_replay_group: %s: group %d, wanted %d\n", t.what, (int) (f.conv_cont[(size_t) icv] >= 0), (int) t.group);
+            g_fail++;
+        }
+    }
+    // a CONCAT along dim 0 in place of dim 1: not the window (the SSM_CONV and the CONT are not of the replay form)
+    {
+        gctx c;
+        conv_graph g;
+        conv_opts o;
+        make_conv_graph(&c, o, &g);
+        g.cols->op_params[0] = 0;
+        CHECK(!tsr_is_conv_window_cont(g.cont));
+        CHECK(!tsr_build_supports(env, g.conv, &why));
+    }
+}
+
+// CPY with dense rows (SW-114): the views llama.cpp's build_recurrent_attn_replay stores into the pending caches, and the old rules'
+// words for the copies they already took.
+static void test_cpy_collapse() {
+    fake_kv kv;
+    tsr_build_env env = fake_env(&kv);
+    std::string why;
+    const auto H = [](uint64_t off) { return tsr_dram_handle(1, off); };
+    namespace cp = opl::cpy;
+    const int64_t S = 128, hk = 16, hv = 16, T = 2, n_pend = 2, n_st = 2;
+    const int64_t Cc = 2 * hk * S + hv * S;                   // channels of the convolution output
+    // v: a view of the convolution output (heads S apart, tokens C apart) into the cells' v rows [S, H, n_pend, cells]
+    {
+        gctx c;
+        ggml_tensor * conv = c.f32(Cc, T, 0x100000, "conv_out");
+        ggml_tensor * v = ggml_view_4d(c.ctx, conv, S, hv, T, 1, S * 4, (size_t) Cc * 4, (size_t) Cc * 4 * T, (size_t) (2 * hk * S) * 4);
+        ggml_tensor * cache = c.f32(S * hv * n_pend, 8, 0x4000000, "cache_spv_l0");
+        ggml_tensor * cv = ggml_reshape_4d(c.ctx, cache, S, hv, n_pend, 8);
+        ggml_tensor * x_st = ggml_view_4d(c.ctx, v, S, hv, n_st, 1, v->nb[1], v->nb[2], v->nb[3], 0);
+        ggml_tensor * dst = ggml_view_4d(c.ctx, cv, S, hv, n_st, 1, cv->nb[1], cv->nb[2], cv->nb[3], (size_t) 3 * cv->nb[3]);
+        ggml_tensor * cp_v = ggml_cpy(c.ctx, x_st, dst);
+        tsr_rec r;
+        CHECK(tsr_build_supports(env, cp_v, &why));
+        CHECK(tsr_lower_m7(env, false, cp_v, nullptr, &r, &why));
+        CHECK(r.kind == opl::K_CPY && r.args[cp::ROWS] == (uint32_t) n_st && r.args[cp::ROW_LINES] == (uint32_t) (hv * S / 16) &&
+              r.args[cp::SRC_STRIDE] == (uint32_t) (Cc / 16) && r.args[cp::DST_STRIDE] == (uint32_t) (hv * S / 16) &&
+              r.args[cp::SRC] == H(0x100000) + (uint32_t) (2 * hk * S / 16) && r.args[cp::DST] == H(0x4000000) + (uint32_t) (3 * hv * S * n_pend / 16) && r.more.empty());
+    }
+    // g and beta: [1, H, T] contiguous into slot 0 and slot n_pend of the cells' [1, H, 2 n_pend] rows: one row of n_st·H values
+    for (int64_t slot : { (int64_t) 0, n_pend }) {
+        gctx c;
+        ggml_tensor * gt = c.f32(1, hv, 0x100000, "gate", T);
+        ggml_tensor * g4 = ggml_reshape_4d(c.ctx, gt, 1, hv, T, 1);
+        ggml_tensor * cache = c.f32(hv * 2 * n_pend, 8, 0x4000000, "cache_spgb_l0");
+        ggml_tensor * cgb = ggml_reshape_4d(c.ctx, cache, 1, hv, 2 * n_pend, 8);
+        ggml_tensor * x_st = ggml_view_4d(c.ctx, g4, 1, hv, n_st, 1, g4->nb[1], g4->nb[2], g4->nb[3], 0);
+        ggml_tensor * dst = ggml_view_4d(c.ctx, cgb, 1, hv, n_st, 1, cgb->nb[1], cgb->nb[2], cgb->nb[3], (size_t) 5 * cgb->nb[3] + (size_t) slot * cgb->nb[2]);
+        ggml_tensor * cp_g = ggml_cpy(c.ctx, x_st, dst);
+        tsr_rec r;
+        CHECK(tsr_build_supports(env, cp_g, &why));
+        CHECK(tsr_lower_m7(env, false, cp_g, nullptr, &r, &why));
+        CHECK(r.args[cp::ROWS] == 1u && r.args[cp::ROW_LINES] == (uint32_t) (n_st * hv / 16) && r.args[cp::SRC] == H(0x100000) &&
+              r.args[cp::DST] == H(0x4000000) + (uint32_t) ((5 * hv * 2 * n_pend + slot * hv) / 16));
+    }
+    // two sequences: dimension 3 steps by a cell in the cache and by a sequence in the source; the window of a conv (tail rows of cols
+    // in the cells of 2 sequences) steps by a window in the source and a cell in the cache: one record of two rows
+    {
+        gctx c;
+        const int64_t C = 128, n_conv = 3, nd = 3, n_hist = 5;
+        ggml_tensor * cols = c.f32(C, n_conv + T, 0x100000, "cols", 2);
+        ggml_tensor * tail = ggml_view_3d(c.ctx, cols, C, nd, 2, cols->nb[1], cols->nb[2], (size_t) (n_conv + T - nd) * cols->nb[1]);
+        ggml_tensor * cache = c.f32(C * n_hist, 4, 0x4000000, "cache_r_l0");
+        ggml_tensor * hist_all = ggml_reshape_3d(c.ctx, cache, C, n_hist, 4);
+        ggml_tensor * dst = ggml_view_3d(c.ctx, hist_all, C, nd, 2, hist_all->nb[1], hist_all->nb[2], hist_all->nb[2]);
+        ggml_tensor * cp2 = ggml_cpy(c.ctx, tail, dst);
+        tsr_rec r;
+        CHECK(tsr_build_supports(env, cp2, &why));
+        CHECK(tsr_lower_m7(env, false, cp2, nullptr, &r, &why));
+        const uint32_t Lc = (uint32_t) C / 16;
+        // the nd window rows of a sequence are one dense row of nd·C values, a window of the cols / a cell apart
+        CHECK(r.args[cp::ROWS] == 2u && r.args[cp::ROW_LINES] == (uint32_t) nd * Lc && r.more.empty());
+        CHECK(r.args[cp::DST] == H(0x4000000) + (uint32_t) (n_hist * Lc) && r.args[cp::SRC] == H(0x100000) + (uint32_t) ((n_conv + T - nd) * Lc));
+        CHECK(r.args[cp::DST_STRIDE] == (uint32_t) (n_hist * Lc) && r.args[cp::SRC_STRIDE] == (uint32_t) ((n_conv + T) * Lc));
+    }
+    // what the old rules took gives the old words: equal row lengths with equally spaced rows, and a dense destination of regrouped rows
+    {
+        gctx c;
+        ggml_tensor * a = c.f32(256, 5, 0x100000, "a"), * d = c.f32(256, 5, 0x200000, "d");
+        ggml_tensor * cp1 = ggml_cpy(c.ctx, a, d);
+        tsr_rec r;
+        CHECK(tsr_lower_m7(env, false, cp1, nullptr, &r, &why));
+        CHECK(r.args[cp::DST] == H(0x200000) && r.args[cp::DST_STRIDE] == 16u && r.args[cp::SRC] == H(0x100000) && r.args[cp::SRC_STRIDE] == 16u &&
+              r.args[cp::ROW_LINES] == 16u && r.args[cp::ROWS] == 5u);
+    }
+    // refusals: a row of values that is not whole lines, rows that are not 64-byte spaced, too many slices
+    {
+        gctx c;
+        ggml_tensor * a = c.f32(1, 33, 0x100000, "a"), * d = c.f32(1, 33, 0x200000, "d");
+        CHECK(!tsr_build_supports(env, ggml_cpy(c.ctx, a, d), &why));
+        // dimension 1 is every other row, dimension 2 does not continue it: no length of row fits, 20 slices are too many
+        ggml_tensor * big = ggml_new_tensor_4d(c.ctx, GGML_TYPE_F32, 128, 8, 5, 4);
+        big->data = fake_at(0x1000000);
+        ggml_tensor * t1 = ggml_view_4d(c.ctx, big, 128, 3, 5, 4, 1024, big->nb[2], big->nb[3], 0);
+        ggml_tensor * big2 = ggml_new_tensor_4d(c.ctx, GGML_TYPE_F32, 128, 8, 5, 4);
+        big2->data = fake_at(0x4000000);
+        ggml_tensor * t2 = ggml_view_4d(c.ctx, big2, 128, 3, 5, 4, 1024, big2->nb[2], big2->nb[3], 0);
+        CHECK(!tsr_build_supports(env, ggml_cpy(c.ctx, t1, t2), &why));
+        // 4 slices are copied one at a time
+        ggml_tensor * u1 = ggml_view_4d(c.ctx, big, 128, 3, 2, 2, 1024, big->nb[2], big->nb[3], 0);
+        ggml_tensor * u2 = ggml_view_4d(c.ctx, big2, 128, 3, 2, 2, 1024, big2->nb[2], big2->nb[3], 0);
+        ggml_tensor * cp4 = ggml_cpy(c.ctx, u1, u2);
+        tsr_rec r4;
+        CHECK(tsr_build_supports(env, cp4, &why) && tsr_lower_m7(env, false, cp4, nullptr, &r4, &why));
+        CHECK(r4.more.size() == 3 && r4.args[opl::cpy::ROWS] == 3u && r4.args[opl::cpy::SRC_STRIDE] == 16u && r4.args[opl::cpy::ROW_LINES] == 8u);
+    }
+}
+
 // Rollback snapshots (SW-83). With n_rs_seq = K - 1 llama.cpp's graph keeps K snapshot groups per recurrent cache:
 //   GATED_DELTA_NET with K slots (the state after each of the last min(T, K) tokens, most recent first) and ONE CPY of the
 //   slots, a 3D view of the cache with one group (mem_size cells) between slots, behind the gather of the sequence's state;
@@ -3168,6 +3733,9 @@ int main() {
     test_gdn_lowering();
     test_gdn_state_cell();
     test_gdn_state_view();
+    test_gdn_replay_lowering();
+    test_conv_replay_group();
+    test_cpy_collapse();
     test_fill_lowering();
     test_gdn_snapshots();
     test_encoders_agree();

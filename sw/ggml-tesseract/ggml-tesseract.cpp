@@ -338,6 +338,11 @@ struct tsr_plan {
     std::vector<const ggml_tensor *> fa_nodes;   // re-registered as mask readers on every reuse
     std::vector<tsr_msum_ref> fa_refs;           // the words the lists carry
     std::vector<tsr_gdn_cell> gdn_cells;         // the state gathers of GATED_DELTA_NET nodes and what the build decided (SW-82)
+    // SW-112: the counts of pending tokens (rs_rep_n) the plan was built for: the replay GATED_DELTA_NET records depend on them
+    // (the graph key mixes them in, a hit compares them again); the replay records the plan holds and the tokens they replay
+    std::vector<int32_t> rep;
+    uint32_t n_replay_a = 0;
+    uint64_t replay_tokens = 0;
     uint64_t used = 0;                           // LRU stamp
 };
 
@@ -375,6 +380,10 @@ struct tsr_device {
     // replaced stays reserved: cached plans may still name it.
     uint32_t scr_ch = 0;
     uint64_t scr_off = 0, scr_size = 0;
+    // The sinks of the replay GATED_DELTA_NET records (SW-112): the state sink Y and a slot of attention rows per layer, taken from
+    // the top of IO before a graph is lowered (tsr_sink_prepare). A window that was replaced stays reserved: cached plans name it.
+    uint32_t sink_ch = 0;
+    uint64_t sink_off = 0, sink_size = 0;
     // The copies of the K indices that FA_NEW reads across a list cut (tsr_kidx_slot): TSR_KIDX_SLOTS slots, one per index tensor
     // a graph copies, taken at the first use and kept (cached plans name them).
     bool     kidx_ok = false;
@@ -425,6 +434,8 @@ struct tsr_device {
     uint64_t st_staged_launches = 0;
     uint64_t st_fused = 0;         // fused records (MUL_MAT + ADD, RMS_NORM + MUL) launched
     uint64_t st_gdn_cell = 0;      // SW-82: GATED_DELTA_NET records that read and write their cache cell in place
+    uint64_t st_replay_a = 0;      // SW-112: replay GATED_DELTA_NET records (the pending tokens) launched
+    uint64_t st_replay_tokens = 0; // and the tokens they replayed, summed over the layers
     uint64_t st_kind[tsr::opl::N_KINDS] = {};   // records launched per kind
     uint64_t st_plan_hits = 0, st_plan_misses = 0, st_plan_dynamic = 0;   // plan cache (R7)
     uint64_t st_cut_lists = 0;     // lists cut early (4096 records or 256 preload lines)
@@ -3101,6 +3112,26 @@ static bool tsr_scratch_window(tsr_device * d, uint64_t bytes, tsr_tloc * out) {
     return true;
 }
 
+// SW-112: the sink area of the replay records, at least `bytes` bytes. A larger one replaces it and bumps the placement epoch (the
+// cached plans name the old one). Called before a graph is keyed and lowered, never while one is. Callers hold dev->mtx.
+static bool tsr_sink_prepare(tsr_device * d, uint64_t bytes) {
+    if (bytes <= d->sink_size) {
+        return true;
+    }
+    const uint64_t want = tsr_pad(std::max<uint64_t>({ bytes, 2 * d->sink_size, 1ull << 20 }), 1ull << 16);
+    uint64_t off = 0;
+    uint32_t ch = 0;
+    if (!tsr_take_top_window(d, want, &ch, &off)) {
+        return false;
+    }
+    d->sink_ch = ch;
+    d->sink_off = off;
+    d->sink_size = want;
+    d->plan_epoch++;
+    TSR_DBG(1, "replay sinks: %.2f MiB at ch%u+0x%09" PRIx64 "\n", tsr_mib(want), ch, off);
+    return true;
+}
+
 // FA_NEW across a cut (tsr-build.h): the area that holds a graph's copies of the K indices, one slot per index tensor. A slot holds
 // the 680 indices of the longest FLASH_ATTN the device takes (8 bytes each) and is taken at the first use. The DRAM handle of slot
 // `slot` in *h; false when the device has no room for the area or the slot does not exist. Callers hold dev->mtx.
@@ -3183,6 +3214,14 @@ static tsr_build_env tsr_env_of(tsr_device * d) {
     e.moe_w_probe = [d](const ggml_tensor * w) { return tsr_moe_weight_ok(d, w); };
     e.scratch = [d](uint64_t bytes, tsr_tloc * l) { return tsr_scratch_window(d, bytes, l); };
     e.read_i32 = [d](const ggml_tensor * t, std::vector<int32_t> * v) { return tsr_read_i32(d, t, v); };
+    e.sink = [d](uint64_t bytes, tsr_tloc * l) {
+        if (bytes > d->sink_size) {
+            return false;
+        }
+        l->ch = d->sink_ch;
+        l->off = d->sink_off;
+        return true;
+    };
     static const char * cell_env = getenv("TSR_GDN_CELL");
     e.gdn_cell = cell_env == nullptr || strcmp(cell_env, "0") != 0;
     return e;
@@ -3505,8 +3544,9 @@ static void tsr_prof_finish_plan(tsr_gctx & g, const ggml_cgraph * cg, const std
     tsr_prof::write_plan(P);
 }
 
-static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key) {
+static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key, const std::vector<int32_t> & reps) {
     tsr_gctx g;
+    g.plan.rep = reps;
     g.env = tsr_env_of(d);
     g.fusion = tsr_build_fusion(g.env, cgraph);
     d->build_dynamic = false;
@@ -3531,6 +3571,10 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
         }
     }
     for (int i = 0; i < cgraph->n_nodes; i++) {          // the state CPY and the SILU of an SSM_CONV group; its CONCAT fills the window
+        if (g.fusion.conv_cont[i] >= 0 && g.fusion.conv_silu[i] >= 0) {      // SW-113: the replay form folds in the SILU only
+            absorbed[g.fusion.conv_silu[i]] = 1;
+            host_of[g.fusion.conv_silu[i]] = i;
+        }
         if (g.fusion.conv_concat[i] >= 0) {
             window_of[g.fusion.conv_concat[i]] = i;
             for (int32_t k : g.fusion.conv_cpys[(size_t) i]) {
@@ -3544,6 +3588,52 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
         }
     }
     tsr_segment seg(d->cfg.num_ch, &g);
+    // SW-113: the CONT of a replay conv window holds the device's window layout, not the transposed values: only the SSM_CONV
+    // record of its group may read it
+    std::vector<char> cont_grouped(cgraph->n_nodes, 0);
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        if (g.fusion.conv_cont[i] >= 0) {
+            cont_grouped[(size_t) g.fusion.conv_cont[i]] = 1;
+        }
+    }
+    // SW-112: the replay records of the GATED_DELTA_NET groups run after the last gather of the pending rows (or at the node):
+    // (node, GATED_DELTA_NET) in node order; their B record waits for its node
+    std::vector<std::pair<int, int>> a_pending;
+    std::map<int, tsr_gdn_replay_recs> rep_recs;
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const tsr_gdn_cell & c = g.fusion.gdn_cell[(size_t) i];
+        if (c.replay && c.absorb_cpy && c.emit_at >= 0 && c.emit_at < i) {
+            a_pending.push_back({ c.emit_at, i });
+        }
+    }
+    std::sort(a_pending.begin(), a_pending.end());
+    size_t a_next = 0;
+    const auto lower_replay = [&](int gi) {
+        const tsr_gdn_cell & gc = g.fusion.gdn_cell[(size_t) gi];
+        tsr_gdn_replay_recs rr;
+        std::string why;
+        if (!tsr_lower_gdn_replay(g.env, false, cgraph->nodes[gi], cgraph->nodes[gc.cpy], gc.slot, &rr, &why)) {
+            GGML_ABORT("tesseract: GATED_DELTA_NET '%s' (replay of pending tokens) with its state cache group cannot run on the device: %s",
+                       cgraph->nodes[gi]->name, why.c_str());
+        }
+        rep_recs[gi] = std::move(rr);
+    };
+    const auto emit_replay_a = [&](int gi) {
+        const tsr_gdn_cell & gc = g.fusion.gdn_cell[(size_t) gi];
+        const ggml_tensor * node = cgraph->nodes[gi];
+        lower_replay(gi);
+        const std::string rname = std::string(node->name) + " (replay)";
+        for (tsr_rec & a : rep_recs[gi].a) {
+            tsr_seg_add_rec(d, seg, a, rname, nullptr, false);
+            g.plan.n_replay_a++;
+            g.plan.replay_tokens += a.args[tsr::opl::gdn::N_TOKENS];
+        }
+        if (tsr_buffer_ctx * sb = tsr_written_buf(d, cgraph->nodes[gc.cpy])) {
+            seg.written.insert(sb);
+        }
+        TSR_DBG(1, "%-11s %-32s (replay of %zu token(s), after node %d)\n", "GATED_DELTA", node->name,
+                rep_recs[gi].a.empty() ? (size_t) 0 : (size_t) rep_recs[gi].a[0].args[tsr::opl::gdn::N_TOKENS], gc.emit_at);
+    };
     // SW §9.3 "Deferred MUL_MAT": needs both kinds (and JOIN) in the booted image
     seg.ops.set_defer(tsr_mm_defer() && tsr_kind_in_image(d->kind_mask, tsr::opl::K_MUL_MAT_BEGIN) &&
                       tsr_kind_in_image(d->kind_mask, tsr::opl::K_MUL_MAT_END));
@@ -3560,6 +3650,11 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
     }
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
+        while (a_next < a_pending.size() && a_pending[a_next].first < i) {      // the replay records after the last gather
+            seg.cur_node = a_pending[a_next].first;
+            emit_replay_a(a_pending[a_next].second);
+            a_next++;
+        }
         seg.cur_node = i;
         if (window_of[i] >= 0 && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
             tsr_rec recs[2];
@@ -3591,9 +3686,10 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
             for (int32_t k : g.fusion.conv_cpys[(size_t) i]) {
                 slots.push_back(cgraph->nodes[(size_t) k]);
             }
-            if (cpy == nullptr || !tsr_lower_conv_group(g.env, false, node, silu, cpy, &r, &why, &slots)) {
+            const bool rep_conv = g.fusion.conv_cont[i] >= 0;          // SW-113: the replay form has no state CPY in the group
+            if ((cpy == nullptr && !rep_conv) || !tsr_lower_conv_group(g.env, false, node, silu, cpy, &r, &why, &slots)) {
                 GGML_ABORT("tesseract: SSM_CONV '%s' reached graph_compute but cannot run on the device: %s", node->name,
-                           cpy == nullptr ? "its CONCAT / state CPY group was not found in the graph" : why.c_str());
+                           cpy == nullptr && !rep_conv ? "its CONCAT / state CPY group was not found in the graph" : why.c_str());
             }
             const std::string name = std::string(node->name) + (silu != nullptr ? " + SILU" : "");
             tsr_seg_add_rec(d, seg, r, name, tsr_written_buf(d, silu != nullptr ? silu : node), true);
@@ -3609,6 +3705,24 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
             }
             TSR_DBG(1, "%-11s %-32s\n", tsr_kind_name(r.kind), name.c_str());
             tsr_dump_node(d, seg, silu != nullptr ? silu : node);
+            continue;
+        }
+        if (node->op == GGML_OP_GATED_DELTA_NET && g.fusion.gdn_cell[(size_t) i].replay && g.fusion.gdn_cell[(size_t) i].absorb_cpy) {
+            // SW-112: the replay form on its cache cell: the replay record (if r > 0) already ran after the last gather of the
+            // pending rows, or runs now; then the record of the new tokens
+            const tsr_gdn_cell & gc = g.fusion.gdn_cell[(size_t) i];
+            if (rep_recs.find(i) == rep_recs.end()) {
+                emit_replay_a(i);
+            }
+            tsr_gdn_replay_recs & rr = rep_recs[i];
+            tsr_seg_add_rec(d, seg, rr.b, std::string(node->name) + " (state in place)", tsr_written_buf(d, node), true);
+            seg.n_gdn_cell += 1u + (uint32_t) rr.a.size();
+            if (tsr_buffer_ctx * sb = tsr_written_buf(d, cgraph->nodes[gc.cpy])) {
+                seg.written.insert(sb);
+            }
+            TSR_DBG(1, "%-11s %-32s (state in place, replay %s, keep %d)\n", tsr_kind_name(rr.b.kind), node->name,
+                    rr.a.empty() ? "none" : "of the pending tokens", gc.keep ? 1 : 0);
+            tsr_dump_node(d, seg, node);
             continue;
         }
         if (node->op == GGML_OP_GATED_DELTA_NET && g.fusion.gdn_cell[(size_t) i].absorb_cpy) {
@@ -3712,6 +3826,11 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
         const ggml_tensor * mul = node->op == GGML_OP_RMS_NORM && k >= 0 ? cgraph->nodes[k] : nullptr;
         tsr_rec r;
         std::string why;
+        if (node->op == GGML_OP_CONT && tsr_is_conv_window_cont(node) && !cont_grouped[(size_t) i]) {
+            GGML_ABORT("tesseract: CONT '%s' of a replay conv window reached graph_compute without the SSM_CONV that reads it in the same "
+                       "graph: the device holds its window as channel rows, not transposed", node->name);
+        }
+        g.env.gdn_slot = g.fusion.gdn_cell[(size_t) i].slot;       // SW-112: the sink slot of a replay GATED_DELTA_NET that has no group
         bool ok = tsr_lower_m7(g.env, false, node, mul, &r, &why);
         if (!ok && mul != nullptr) {
             TSR_DBG(1, "RMS_NORM %s + MUL %s not fused: %s\n", node->name, mul->name, why.c_str());
@@ -3733,6 +3852,19 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
         if (mul != nullptr) {
             absorbed[k] = 1;
             host_of[k] = i;
+        }
+        if (tsr_gdn_is_replay(node)) {           // SW-112, no state group: the records of the replay come before the node's own (the last GDN one)
+            std::vector<const tsr_rec *> gdn_recs;
+            for (const tsr_rec * x : { &r }) {
+                if (x->kind == tsr::opl::K_GATED_DELTA_NET) gdn_recs.push_back(x);
+            }
+            for (const tsr_rec & m : r.more) {
+                if (m.kind == tsr::opl::K_GATED_DELTA_NET) gdn_recs.push_back(&m);
+            }
+            for (size_t q = 0; q + 1 < gdn_recs.size(); ++q) {
+                g.plan.n_replay_a++;
+                g.plan.replay_tokens += gdn_recs[q]->args[tsr::opl::gdn::N_TOKENS];
+            }
         }
         if (r.kind == tsr::opl::K_FLASH_ATTN) {
             g.plan.fa_nodes.push_back(node);
@@ -3761,6 +3893,8 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
         tsr_dump_node(d, seg, mul != nullptr ? mul : node);
     }
     tsr_flush(d, seg);
+    d->st_replay_a += g.plan.n_replay_a;
+    d->st_replay_tokens += g.plan.replay_tokens;
     if (tsr_prof::on()) {
         if (d->build_dynamic) {
             g.prof.dynamic.push_back("a MUL_MAT is staged through host memory or a weight is converted at graph_compute: the plan is rebuilt for every launch");
@@ -3839,6 +3973,10 @@ static void tsr_backend_free(ggml_backend_t backend) {
         fprintf(stderr, "[tesseract] stats: records per kind: %s\n", kinds.empty() ? "none" : kinds.c_str());
         fprintf(stderr, "[tesseract] stats: GATED_DELTA_NET records on their state cache cell (no gather, no copy): %" PRIu64 " of %" PRIu64 "\n",
                 d->st_gdn_cell, d->st_kind[tsr::opl::K_GATED_DELTA_NET]);
+        if (d->st_replay_a != 0) {
+            fprintf(stderr, "[tesseract] stats: replay GATED_DELTA_NET records %" PRIu64 ", pending tokens replayed (summed over the layers) %"
+                    PRIu64 "\n", d->st_replay_a, d->st_replay_tokens);
+        }
         fprintf(stderr, "[tesseract] stats: PERF_CYCLES %" PRIu64 ", MVM %" PRIu64 ", RETIRED %" PRIu64 "\n",
                 p[TSR_PERF_CYCLES], p[TSR_PERF_MVM_CYCLES], p[TSR_PERF_RETIRED]);
         const size_t nch = (p.size() - 5) / 2;
@@ -3940,10 +4078,30 @@ static enum ggml_status tsr_backend_graph_compute(ggml_backend_t backend, ggml_c
     tsr_mon_note_graph(d, &bc->mon, cgraph);
     const uint64_t t_start = tsr_stats_on() ? tsr_now_ns() : 0;
     const uint64_t launches0 = d->odev.launches;
-    const uint64_t key = tsr_graph_key(cgraph, d->plan_epoch);
+    // SW-112: the counts of pending tokens of the replay GATED_DELTA_NET nodes (rs_rep_n) change the records, so they are part of
+    // the plan's identity (one plan per value); the sinks the replay records write exist before the graph is keyed
+    std::vector<int32_t> reps;
+    for (const ggml_tensor * t : tsr_replay_inputs(cgraph)) {
+        std::vector<int32_t> v;
+        if (!tsr_read_i32(d, t, &v)) {
+            GGML_ABORT("tesseract: the count of pending tokens '%s' of a replay GATED_DELTA_NET (llama.cpp's rs_rep_n) cannot be read; a "
+                       "plan for it is not defined", t->name);
+        }
+        reps.insert(reps.end(), v.begin(), v.end());
+    }
+    if (!reps.empty() && !tsr_sink_prepare(d, tsr_graph_sink_bytes(cgraph))) {
+        GGML_ABORT("tesseract: no device memory for the sinks of the replay GATED_DELTA_NET records (%.2f MiB)",
+                   tsr_mib(tsr_graph_sink_bytes(cgraph)));
+    }
+    uint64_t key = tsr_graph_key(cgraph, d->plan_epoch);
+    if (!reps.empty()) {
+        key = tsr_graph_key_values(key, reps);
+    }
     auto it = d->plans.find(key);
-    if (it != d->plans.end() && tsr_plan_masks_hold(d, it->second) && tsr_plan_state_holds(d, it->second)) {
+    if (it != d->plans.end() && it->second.rep == reps && tsr_plan_masks_hold(d, it->second) && tsr_plan_state_holds(d, it->second)) {
         it->second.used = ++d->plan_stamp;
+        d->st_replay_a += it->second.n_replay_a;
+        d->st_replay_tokens += it->second.replay_tokens;
         TSR_DBG(1, "graph %p (%d nodes): cached plan, %zu list(s)\n", (void *) cgraph, cgraph->n_nodes, it->second.lists.size());
         for (const tsr_plan_list & L : it->second.lists) {
             tsr_run_list(d, L);
@@ -3954,7 +4112,7 @@ static enum ggml_status tsr_backend_graph_compute(ggml_backend_t backend, ggml_c
             d->plans.erase(it);              // a mask summary moved or a state gather changed its mind: build again
         }
         d->st_plan_misses++;
-        tsr_build_and_run(d, cgraph, key);
+        tsr_build_and_run(d, cgraph, key, reps);
     }
     if (tsr_stats_on()) {
         d->st_launch_hist[std::min<uint64_t>(d->odev.launches - launches0, 3)]++;
@@ -4435,8 +4593,30 @@ static bool tsr_hook_counters(ggml_backend_dev_t dev, uint64_t * out, size_t n) 
     return true;
 }
 
+// Test hook "ggml_backend_tesseract_gdn_counters" (tests/test-tsr-mtp.cpp, SW-112): out[0] GATED_DELTA_NET records launched, [1] of them on
+// their state cache cell, [2] replay records (the pending tokens) launched, [3] the tokens they replayed, summed over the layers. [0] and
+// [1] count with TSR_STATS=1 only. n words are filled (at most 4); false if the device is not open.
+static bool tsr_hook_gdn_counters(ggml_backend_dev_t dev, uint64_t * out, size_t n) {
+    if (dev == nullptr || out == nullptr) {
+        return false;
+    }
+    tsr_device * d = (tsr_device *) dev->context;
+    std::lock_guard<std::mutex> lock(d->mtx);
+    if (d->tp == nullptr) {
+        return false;
+    }
+    const uint64_t v[4] = { d->st_kind[tsr::opl::K_GATED_DELTA_NET], d->st_gdn_cell, d->st_replay_a, d->st_replay_tokens };
+    for (size_t i = 0; i < n && i < 4; ++i) {
+        out[i] = v[i];
+    }
+    return true;
+}
+
 static void * tsr_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (name != nullptr && strcmp(name, "ggml_backend_tesseract_gdn_counters") == 0) {
+        return (void *) tsr_hook_gdn_counters;
+    }
     if (name != nullptr && strcmp(name, "ggml_backend_tesseract_counters") == 0) {
         return (void *) tsr_hook_counters;
     }

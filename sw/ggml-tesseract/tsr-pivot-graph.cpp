@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <unordered_map>
 #include <unordered_set>
@@ -38,14 +39,15 @@ bool is_plumbing(const ggml_tensor * n) {
            n->view_src->op == GGML_OP_NONE;
 }
 
-// The gather of build_rs: GET_ROWS of the cells of a recurrent-state cache (a RESHAPE of the leaf) by a view of the index input
+// The gather of build_rs: GET_ROWS of the cells of a recurrent-state cache (a RESHAPE of the leaf) by the index input or a view of it
 // (llama.cpp's s_copy_rows, which has no rows while every sequence keeps its cell). The CPYs that move its rows are plumbing above;
 // the gather is the same, with or without rows.
 bool is_state_gather(const ggml_tensor * n) {
     const ggml_tensor * s = n->src[0], * ids = n->src[1];
+    // the index input itself (the gathers of the pending rows of a replay layer take all of rs_s_copy) or a view of it
     return n->op == GGML_OP_GET_ROWS && s != nullptr && ids != nullptr && s->op == GGML_OP_RESHAPE && s->view_src != nullptr &&
-           s->view_src->op == GGML_OP_NONE && s->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 && ids->view_src != nullptr &&
-           ids->view_src->op == GGML_OP_NONE;
+           s->view_src->op == GGML_OP_NONE && s->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 &&
+           (ids->view_src != nullptr ? ids->view_src->op == GGML_OP_NONE : ids->op == GGML_OP_NONE);
 }
 
 const ggml_tensor * base_of(const ggml_tensor * t) {
@@ -59,6 +61,12 @@ int64_t row_elems(const ggml_tensor * n) {
         return n->ne[1];
     }
     return n->ne[0];
+}
+
+int64_t tsr_gdn_pend_count(const ggml_tensor * gdn) {
+    int32_t v;
+    memcpy(&v, (const char *) gdn->op_params + 4, 4);
+    return v;
 }
 
 int64_t ceil_div(int64_t a, int64_t b) {
@@ -206,6 +214,7 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
     std::vector<char> absorbed((size_t) n, 0);
     std::vector<char> epilogue((size_t) n, 0);                    // a MUL_MAT whose SCALE / softcap partner may fuse
     std::vector<int32_t> router_experts((size_t) n, 0);           // a SOFT_MAX that heads a router chain: its expert count
+    std::vector<int64_t> replay_body((size_t) n, 0);              // the first node of the gathers of a replay layer: the cost of its replay
     std::vector<std::pair<int, int>> spans;
     std::vector<std::pair<int, int>> before;                      // a before b, as the builder requires it
     for (int i = 0; i < n; ++i) {
@@ -281,6 +290,52 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
             if (!tsr_gdn_state_shape(cg, i, &sh)) break;
             if (sh.gather >= 0) absorbed[sh.gather] = 1;
             absorbed[sh.cpy] = 1;
+            if (sh.replay && sh.pend[0] >= 0 && sh.pend[1] >= 0 && sh.pend[2] >= 0) {
+                // SW-112, PV-17: the gathers of the pending rows of a replay layer (with the FILL that clears a new sequence's rows
+                // and the CPY of the extra states) are one unit that stands for the replay record: it needs the cell of the state and
+                // the pending rows, and no data of the layer's projections, so a movable BLOCK unit lets the search put it under an
+                // MVM unit's streaming
+                const ggml_tensor * g0 = nodes[sh.pend[0]];
+                int lo = n, hi = -1;
+                bool clean = true;
+                std::vector<const ggml_tensor *> caches;
+                for (int q = 0; q < 3; ++q) {
+                    const ggml_tensor * gt = nodes[sh.pend[q]];
+                    const ggml_tensor * cache = gt->src[0] != nullptr ? base_of(gt->src[0]) : nullptr;
+                    caches.push_back(cache);
+                    lo = std::min(lo, sh.pend[q]);
+                    hi = std::max(hi, sh.pend[q]);
+                    for (int j = sh.pend[q] - 1; j >= 0 && j >= sh.pend[q] - 3; --j) {
+                        if (comp[j] && is_plumbing(nodes[j]) && base_of(nodes[j]) == cache) lo = std::min(lo, j);
+                    }
+                    for (int j = sh.pend[q] + 1; j < n && j <= sh.pend[q] + 4; ++j) {
+                        if (comp[j] && is_plumbing(nodes[j]) && base_of(nodes[j]) == cache) hi = std::max(hi, j);
+                    }
+                }
+                GGML_UNUSED(g0);
+                for (int j = lo; j <= hi && clean; ++j) {
+                    if (!comp[j]) continue;
+                    bool member = false;
+                    for (const ggml_tensor * c : caches) member = member || (c != nullptr && (base_of(nodes[j]) == c || (nodes[j]->src[0] != nullptr && base_of(nodes[j]->src[0]) == c)));
+                    clean = member && (is_plumbing(nodes[j]) || is_state_gather(nodes[j]));
+                }
+                if (clean && lo < i && hi < i) {
+                    const ggml_tensor * state = base_of(nodes[sh.cpy]);        // the cache of the Gated DeltaNet state
+                    const int64_t Sv = node->src[2]->ne[0], Hv = node->src[2]->ne[1], n_pend = tsr_gdn_pend_count(node);
+                    replay_body[(size_t) lo] = C::GDN_BASE + n_pend * Hv * gdn_head_cycles(Sv);
+                    spans.push_back({ lo, hi });
+                    // the nodes that fill, gather or move the state's cells come first: the replay record reads the cell and writes
+                    // it in place (the builder emits it after the last gather only if they are all before it)
+                    for (int j = 0; j < lo; ++j) {
+                        if (!comp[j] || j == i) continue;
+                        bool touches = base_of(nodes[j]) == state;
+                        for (int q = 0; q < GGML_MAX_SRC && !touches; ++q) {
+                            touches = nodes[j]->src[q] != nullptr && base_of(nodes[j]->src[q]) == state;
+                        }
+                        if (touches) before.push_back({ j, lo });
+                    }
+                }
+            }
             break;
         }
         default:
@@ -382,7 +437,15 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
             }
         }
         int64_t beats = 0;
-        if (route != nullptr) {
+        int64_t replay = 0;
+        for (int i : g->unit_nodes[(size_t) u]) {
+            replay = std::max(replay, replay_body[(size_t) i]);
+        }
+        if (replay > 0) {
+            x.cls = TSR_PIVOT_BLOCK;
+            x.body = replay;
+            x.movable = true;
+        } else if (route != nullptr) {
             x.cls = TSR_PIVOT_BLOCK;
             x.body = C::ROUTER_BASE + C::ROUTER_PER_EXPERT * route->ne[0];
         } else if (gdn != nullptr && gdn->src[2] != nullptr) {

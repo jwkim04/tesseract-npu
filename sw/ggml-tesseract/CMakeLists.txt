@@ -61,6 +61,18 @@ if (TARGET ggml-base)
     add_test(NAME ggml_tesseract_pivot_graph COMMAND test-tsr-pivot-graph)
 endif()
 
+# The meaning of the replay node (SW-112): ggml_gated_delta_net_ext on the CPU backend against the plain recurrence run over the pending
+# tokens and then the new ones, bit for bit.
+if (TARGET ggml-base AND TARGET ggml-cpu)
+    add_executable(test-tsr-gdn-replay tests/test-tsr-gdn-replay.cpp)
+    target_link_libraries(test-tsr-gdn-replay PRIVATE ggml ggml-base ggml-cpu)
+    target_include_directories(test-tsr-gdn-replay PRIVATE ${TESSERACT_ROOT}/third_party/llama.cpp/ggml/include)
+    target_compile_features(test-tsr-gdn-replay PRIVATE cxx_std_17)
+    target_compile_options(test-tsr-gdn-replay PRIVATE -Wall -Wextra)
+    set_target_properties(test-tsr-gdn-replay PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME ggml_tesseract_gdn_replay_cpu COMMAND test-tsr-gdn-replay)
+endif()
+
 # The launcher on a device (TSR_DEVICE, default sim; the build's firmware image): a list with a JOIN
 # and an ACC_DST record against the spec model, an OPL cache hit, a TILE_ERR (DRAM_RANGE in op 1)
 # and a KERNEL_ERR (BAD_RECORD) answer mapped to their op and named, then a valid list again.
@@ -388,8 +400,9 @@ if (TARGET llama AND TARGET tsr_tiny_models AND TARGET ggml-tesseract)
     endforeach()
 endif()
 
-# The verification batch of multi-token prediction (tests/test-tsr-mtp.cpp, SW §7.11, SW-83): a context with rollback snapshots
-# decodes batches of up to K + 1 tokens with every row's logits and rolls the rejected tail back; the rows are compared with plain
+# The verification batch of multi-token prediction (tests/test-tsr-mtp.cpp, SW §7.11, SW-83, SW-112): a context with n_rs_seq = K
+# (llama.cpp's rs_replay) decodes batches of up to K + 1 tokens with every row's logits and rolls the rejected tail back; the next
+# decode replays the pending tokens that were kept. The rows are compared with plain
 # decoding on the same device and with the CPU. The models are the tiny Qwen3.5-style ones (S_v 32: the composed Gated DeltaNet
 # path, S_v 128: the fused path on the simulator's CAPS); the second run is the card configuration (T_MAX 4, no GDN op).
 if (TARGET llama AND TARGET tsr_tiny_models AND TARGET ggml-tesseract)
@@ -403,7 +416,11 @@ if (TARGET llama AND TARGET tsr_tiny_models AND TARGET ggml-tesseract)
         add_test(NAME ggml_tesseract_mtp_${_m} COMMAND test-tsr-mtp ${TSR_TINY_MODEL_DIR}/${_m}.gguf 3 12)
         set_tests_properties(ggml_tesseract_mtp_${_m} PROPERTIES TIMEOUT 600
             ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=4;LLAMA_ATTN_ROT_DISABLE=1")
-        # without the state group (SW-82, TSR_GDN_CELL=0): the chain writes the result tensor's slots and generic CPY records move them
+        # K = 1, the documented setting (the pending tokens are the last two)
+        add_test(NAME ggml_tesseract_mtp_k1_${_m} COMMAND test-tsr-mtp ${TSR_TINY_MODEL_DIR}/${_m}.gguf 1 14)
+        set_tests_properties(ggml_tesseract_mtp_k1_${_m} PROPERTIES TIMEOUT 600
+            ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=4;LLAMA_ATTN_ROT_DISABLE=1")
+        # without the state group (SW-82, TSR_GDN_CELL=0): the replay records work on the node's state rows and generic CPY records move them
         add_test(NAME ggml_tesseract_mtp_nocell_${_m} COMMAND test-tsr-mtp ${TSR_TINY_MODEL_DIR}/${_m}.gguf 3 8)
         set_tests_properties(ggml_tesseract_mtp_nocell_${_m} PROPERTIES TIMEOUT 600
             ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=4;TSR_GDN_CELL=0;LLAMA_ATTN_ROT_DISABLE=1")
@@ -411,7 +428,7 @@ if (TARGET llama AND TARGET tsr_tiny_models AND TARGET ggml-tesseract)
         set_tests_properties(ggml_tesseract_mtp_card_${_m} PROPERTIES TIMEOUT 600
             ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_CARD=k4full;LLAMA_ATTN_ROT_DISABLE=1")
     endforeach()
-    # a target without recurrent layers (tiny Gemma 4): no snapshots, the rejected tail is a KV removal; tsr-mtp accepts n_rs_seq 0
+    # a target without recurrent layers (tiny Gemma 4): nothing to replay, the rejected tail is a KV removal; tsr-mtp accepts n_rs_seq 0
     add_test(NAME ggml_tesseract_mtp_gemma4-tiny-q8_0 COMMAND test-tsr-mtp ${TSR_TINY_MODEL_DIR}/gemma4-tiny-q8_0.gguf 3 12)
     set_tests_properties(ggml_tesseract_mtp_gemma4-tiny-q8_0 PROPERTIES TIMEOUT 600
         ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=4;LLAMA_ATTN_ROT_DISABLE=1")

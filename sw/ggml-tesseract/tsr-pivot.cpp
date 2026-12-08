@@ -232,7 +232,7 @@ tsr_pivot_result tsr_pivot_run(const std::vector<tsr_pivot_unit> & units, const 
         bool any = false;
         for (uint32_t i = 1; i < n; i++) {
             const uint32_t u = order[i];
-            if (!has_mvm(units[u])) continue;
+            if (!has_mvm(units[u]) && !(units[u].cls == TSR_PIVOT_BLOCK && units[u].movable)) continue;
             const uint32_t lo = i > P.window ? i - P.window : 0;
             extend(i);
             const uint32_t e = (uint32_t) std::min<uint64_t>(n, (uint64_t) i + 1 + P.horizon);

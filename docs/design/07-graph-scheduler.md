@@ -53,6 +53,7 @@ The unit number is its place in the original order.
 | `issue_open` | MVM | control-core time when the unit stays open: a MUL_MAT_BEGIN record |
 | `issue_close` | MVM | control-core time of the record that closes it: a MUL_MAT_END |
 | `body` | GLUE, BLOCK | time of the unit |
+| `movable` | BLOCK | the search hoists the unit for itself (§5.3): work that needs none of the data of the units around it |
 | `ld`, `qact`, `mvm`, `back`, `defer` | MVM | LD of x on the glue pipeline, QACT unit, MVM unit, ST of the result, and whether the ST can wait for the first reader |
 | `ids`, `mvm`, `tail`, `back` | MVM_ID | LD of the ids and the join, all tiles on the MVM unit, how long before the MVM end the control core is free, ST |
 | `front`, `mvm`, `back` | ATTN | work before the MVM unit starts, time on the MVM unit, ST |
@@ -64,7 +65,7 @@ The unit number is its place in the original order.
 | GLUE | LD, VU and ST work: norms, RoPE, activations, copies, adds | the glue pipeline for `body` |
 | MVM | a matrix product with a weight | LD of x on the glue pipeline, QACT, the MVM unit; its ST may be deferred |
 | MVM_ID | a MUL_MAT_ID with its scale chain | the control core joins on the ids, then the MVM unit for all tiles |
-| BLOCK | the MoE router chain, the Gated DeltaNet recurrence | the control core and the glue pipeline for `body`; the MVM unit is free |
+| BLOCK | the MoE router chain, the Gated DeltaNet recurrence, the replay of the pending tokens of a Gated DeltaNet layer | the control core and the glue pipeline for `body`; the MVM unit is free |
 | ATTN | FLASH_ATTN_EXT | the MVM unit |
 
 A unit has MVM work when its class is MVM, MVM_ID or ATTN.
@@ -222,8 +223,8 @@ So no unit lands before a pred, and the move needs no validity check.
 ### 5.3 Passes
 
 The search starts from the original order, which must be valid. A pass visits the positions i = 1 … n − 1 in
-order. The unit u at position i is tried when it has MVM work. A unit without MVM work (GLUE, BLOCK) is never
-hoisted for itself; it moves only as an ancestor.
+order. The unit u at position i is tried when it has MVM work or is a BLOCK unit marked `movable`. Any other unit without
+MVM work (GLUE, BLOCK) is never hoisted for itself; it moves only as an ancestor.
 
 For u at position i:
 
@@ -312,6 +313,7 @@ larger one, as the core requires.
 | Router chain | `tsr_moe_route_match` | SOFT_MAX, ARGSORT, GET_ROWS, SUM_ROWS, CLAMP, DIV |
 | Expert scale chain (synthetic graphs; llama.cpp passes the scale as an operand of the MUL_MAT_ID, SW-110) | `tsr_moe_scale_match` | MUL_MAT_ID, the REPEAT and GET_ROWS of the scale table, the MUL |
 | SSM_CONV with its SILU | `tsr_conv_group_shape` | SSM_CONV and the SILU after it |
+| Replay gathers of a Gated DeltaNet layer | `tsr_gdn_state_shape` | the three gathers of the pending rows (`GET_ROWS` of `cache_spk_l`, `cache_spv_l`, `cache_spgb_l` by `rs_s_copy`), each with the `FILL` before it and the `CPY` of the extra states after it; one movable BLOCK unit (PV-17) |
 
 - When the members of a group are not contiguous, the whole span from the first to the last compute node is one
   unit.
@@ -321,6 +323,9 @@ larger one, as the core requires.
   the graph that has one), and the state CPYs of an SSM_CONV are separate units; their order is kept by the
   constraints of §6.3 (`tsr_gdn_state_shape` and `tsr_conv_group_shape` find the nodes). The state CPYs cost nothing:
   the builder folds them into the record of the node that uses the state.
+- The conv window of the replay form (`tsr_conv_group_shape`): the SSM_CONV and its SILU are one unit, as for the other form. The
+  `CONT` of the window before it is a record of its own and the `GET_ROWS`, the `CONCAT` and the commit `CPY` are
+  ordinary nodes; the order of the data dependencies and the constraints of §6.3 keep them in place.
 - State plumbing. An in-place FILL or SCALE, or a CPY, into a view of a leaf (the recurrent-state caches) costs nothing,
   with rows or without. So does the GET_ROWS of the cells of a recurrent-state cache by a view of the index input
   (`build_rs`: it has no rows while every sequence keeps its cell), and the GET_ROWS behind the state operand of a
@@ -347,6 +352,9 @@ conservative.
 Two more rules:
 
 - The state CPYs of an SSM_CONV group go before the SSM_CONV, as the builder requires (`tsr_conv_group_shape`).
+- The nodes of a replay layer that fill, gather or move the cells of the state (`cache_s_l`) go before the unit of the replay
+  gathers (`tsr_gdn_state_shape`, PV-17): the replay record reads the cell and writes it in place, and the builder
+  emits it at the last gather only when they are all before it.
 - A split whose first node is a MUL_MAT_ID keeps it first: every other unit gets unit 0 as a pred. llama.cpp's
   expert-copy callback (`sched_copy_experts`) reads the first node of a split and copies only the selected
   experts when it is the MUL_MAT_ID that reads host-resident weights.
@@ -355,6 +363,9 @@ Two more rules:
 
 The class of a unit is the first rule that matches one of its compute nodes:
 
+0. The replay gathers of a Gated DeltaNet layer: BLOCK and `movable`, `body` = the cost of the replay record for `n_pend` tokens
+   (`GDN_BASE` + `n_pend` · H_v · the per-head time of §4.2). Pivot reads no data, so it takes the worst count; the real count `r` is 0 to
+   `n_pend`.
 1. A router chain: BLOCK, `body` from the expert count (the first dimension of the SOFT_MAX).
 2. A GATED_DELTA_NET with a value input: BLOCK, `body` from the head size S_v and the head count H_v of the value
    input.
@@ -570,3 +581,4 @@ mapping from units to its objects: a move carries unit numbers only. The core is
 | PV-14 | The hook runs outside the device mutex and reads no tensor data of compute tensors | ggml calls it before allocation, before ggml-alloc has given the compute tensors their addresses |
 | PV-15 | The constants are one table with a source for each; they are coarse and only rank the alternatives | A cost that is wrong by a few percent changes no order; a cost that is wrong in kind shows in the tests' hand arithmetic and in the profile report |
 | PV-16 | One order per structure, remembered in the backend instance by a structure key; a later graph gets the first graph's order after a check, and a graph that refuses it stops the backend | ggml-alloc replays the plan by node index, so a different permutation of one structure corrupts silently; a property that the pass enforces does not depend on every cost staying independent of the batch |
+| PV-17 | The gathers of the pending rows of a replay layer are one BLOCK unit marked `movable`, after the nodes that fill, gather and move the state's cells; the search hoists a movable BLOCK unit for itself, like a unit with MVM work | The replay record needs the cell and the pending rows from the previous step and none of the layer's projections, so it can run while a matrix product streams. Hoisted as an ancestor only, it would never leave the place right before the recurrence, which is on the dependency chain (SW-112). Only a unit that the adapter marks moves for itself, so the order of every other graph is unchanged |

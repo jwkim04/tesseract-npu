@@ -403,6 +403,125 @@ static void build_qwen(qwen_graph & qg, int layers, int64_t T) {
     g.expand(lg);
 }
 
+// ---- a Gated DeltaNet layer of llama.cpp's rs_replay (b13085: build_conv_state_replay, build_recurrent_attn_replay), Qwen3.8 27B ----
+struct qwen_replay_nodes {
+    ggml_tensor *qkv, *conv_w, *cols, *cont, *conv, *silu, *gdn, *cpy_state, *tail_cpy, *z, *out, *l_out;
+    ggml_tensor *fill_s, *gather_s, *move_s;                  // the state's cell: clear, gather, move
+    ggml_tensor *fill[3], *pend[3], *extra[3], *store[4];      // the pending rows: clear, gather (k, v, gate / beta), extra states; the stores
+};
+
+static qwen_replay_nodes qwen_replay_layer(gctx & g, const qwen_dims & d, ggml_tensor * inp, int il, int64_t T, ggml_tensor * rs_idx,
+                                           ggml_tensor * rep_cols, ggml_tensor * rep_n, int64_t n_pend, bool keep) {
+    qwen_replay_nodes n = {};
+    ggml_context * c = g.ctx;
+    auto W = [&](int64_t K, int64_t N, const char * nm) { return g.w(GGML_TYPE_Q8_0, K, N, nm); };
+    auto F = [&](int64_t n0, const char * nm) { return g.f32(n0, 1, nm); };
+    ggml_tensor * an = norm_mul(g, inp, F(d.E, "attn_norm.w"), "attn_norm", il);
+    g.expand(an);
+    const int64_t C = d.C(), cells = 4, n_conv = d.DC - 1, n_hist = n_conv + n_pend, row = C * n_hist;
+    // build_conv_state_replay: the conv state's cell (build_rs, from the cache), the window by the column ids, the CONCAT, the commit
+    ggml_tensor * cache_r = g.f32(row, cells, "cache_r_l");
+    ggml_format_name(cache_r, "cache_r_l%d", il);
+    ggml_tensor * states_r = ggml_reshape_2d(c, cache_r, row, cells);
+    g.expand(ggml_fill_inplace(c, ggml_view_1d(c, states_r, row * d.zero_rows, 0), 0.0f));
+    ggml_tensor * gather_r = ggml_get_rows(c, states_r, ggml_view_1d(c, rs_idx, d.zero_rows, 0));
+    g.expand(ggml_cpy(c, ggml_view_2d(c, gather_r, row, d.zero_rows, gather_r->nb[1], 0), ggml_view_2d(c, states_r, row, d.zero_rows, states_r->nb[1], 0)));
+    ggml_tensor * hist_rows = ggml_view_2d(c, states_r, row, 1, states_r->nb[1], 0);
+    g.expand(hist_rows);
+    n.qkv = ggml_mul_mat(c, W(d.E, C, "attn_qkv.weight"), an);
+    g.named(n.qkv, "linear_attn_qkv_mixed", il);
+    ggml_tensor * hist = ggml_reshape_3d(c, hist_rows, C, n_hist, 1);
+    ggml_tensor * x = ggml_reshape_3d(c, n.qkv, C, T, 1);
+    n.cols = ggml_concat(c, ggml_get_rows(c, hist, rep_cols), x, 1);
+    g.named(n.cols, "conv_cols", il);
+    n.cont = ggml_cont(c, ggml_transpose(c, n.cols));
+    g.named(n.cont, "conv_input", il);
+    const int64_t n_dst = keep ? n_conv + T : n_conv;
+    ggml_tensor * tail = ggml_view_3d(c, n.cols, C, n_dst, 1, n.cols->nb[1], n.cols->nb[2], (size_t) (n_conv + T - n_dst) * n.cols->nb[1]);
+    ggml_tensor * hist_all = ggml_reshape_3d(c, cache_r, C, n_hist, cells);
+    ggml_tensor * hist_dst = ggml_view_3d(c, hist_all, C, n_dst, 1, hist_all->nb[1], hist_all->nb[2], 0);
+    n.tail_cpy = ggml_cpy(c, tail, hist_dst);
+    g.expand(n.tail_cpy);
+    // the recurrent state: clear, gather, move, the view of the cell
+    const int64_t SD = d.S * d.S * d.HV;
+    ggml_tensor * cache_s = g.f32(SD, cells, "cache_s_l");
+    ggml_format_name(cache_s, "cache_s_l%d", il);
+    ggml_tensor * states = ggml_reshape_2d(c, cache_s, SD, cells);
+    n.fill_s = ggml_fill_inplace(c, ggml_view_1d(c, states, SD * d.zero_rows, 0), 0.0f);
+    g.expand(n.fill_s);
+    n.gather_s = ggml_get_rows(c, states, ggml_view_1d(c, rs_idx, d.zero_rows, 0));
+    n.move_s = ggml_cpy(c, ggml_view_2d(c, n.gather_s, SD, d.zero_rows, n.gather_s->nb[1], 0), ggml_view_2d(c, states, SD, d.zero_rows, states->nb[1], 0));
+    g.expand(n.move_s);
+    ggml_tensor * out_states = ggml_view_2d(c, states, SD, 1, states->nb[1], 0);
+    g.expand(out_states);
+    n.conv_w = g.f32(d.DC, C, "ssm_conv1d.weight");
+    n.conv = ggml_ssm_conv(c, n.cont, n.conv_w);
+    g.named(n.conv, "conv_output_raw", il);
+    n.silu = ggml_silu(c, n.conv);
+    g.named(n.silu, "conv_output_silu", il);
+    ggml_tensor * qv = ggml_view_4d(c, n.silu, d.S, d.HK, T, 1, d.S * 4, C * 4, C * T * 4, 0);
+    ggml_tensor * kv = ggml_view_4d(c, n.silu, d.S, d.HK, T, 1, d.S * 4, C * 4, C * T * 4, (size_t) (d.S * d.HK * 4));
+    ggml_tensor * vv = ggml_view_4d(c, n.silu, d.S, d.HV, T, 1, d.S * 4, C * 4, C * T * 4, (size_t) (2 * d.S * d.HK * 4));
+    qv = ggml_scale(c, ggml_rms_norm(c, qv, 1e-6f), 1.0f / std::sqrt((float) d.S));
+    kv = ggml_scale(c, ggml_rms_norm(c, kv, 1e-6f), 1.0f);
+    ggml_tensor * alpha = ggml_mul_mat(c, W(d.E, d.HV, "ssm_alpha.weight"), an);
+    ggml_tensor * gate = ggml_mul(c, ggml_softplus(c, ggml_add(c, ggml_reshape_3d(c, alpha, d.HV, T, 1), g.f32(d.HV, 1, "ssm_dt.bias"))),
+                                  g.f32(d.HV, 1, "ssm_a"));
+    ggml_tensor * beta = ggml_mul_mat(c, W(d.E, d.HV, "ssm_beta.weight"), an);
+    ggml_tensor * bsig = ggml_sigmoid(c, ggml_reshape_3d(c, beta, d.HV, T, 1));
+    ggml_tensor * st4 = ggml_reshape_4d(c, out_states, d.S, d.S, d.HV, 1);
+    gate = ggml_reshape_4d(c, gate, 1, d.HV, T, 1);
+    bsig = ggml_reshape_4d(c, bsig, 1, d.HV, T, 1);
+    // build_recurrent_attn_replay: the pending rows of the cell by three gathers (build_rs with gathered = true), the node, its state, the stores
+    const int64_t len[3] = { d.S * d.HK * n_pend, d.S * d.HV * n_pend, d.HV * 2 * n_pend };
+    const int64_t ne0[3] = { d.S, d.S, 1 }, ne1[3] = { d.HK, d.HV, d.HV }, ne2[3] = { n_pend, n_pend, 2 * n_pend };
+    const char * cn[3] = { "cache_spk_l", "cache_spv_l", "cache_spgb_l" };
+    ggml_tensor * caches[3], * gathered[3];
+    for (int q = 0; q < 3; ++q) {
+        caches[q] = g.f32(len[q], cells, cn[q]);
+        ggml_format_name(caches[q], "%s%d", cn[q], il);
+        ggml_tensor * sts = ggml_reshape_2d(c, caches[q], len[q], cells);
+        n.fill[q] = ggml_fill_inplace(c, ggml_view_1d(c, sts, len[q] * d.zero_rows, 0), 0.0f);
+        g.expand(n.fill[q]);
+        n.pend[q] = ggml_get_rows(c, sts, rs_idx);
+        ggml_tensor * out = ggml_view_2d(c, n.pend[q], len[q], 1, n.pend[q]->nb[1], 0);
+        g.expand(out);
+        n.extra[q] = ggml_cpy(c, ggml_view_2d(c, n.pend[q], len[q], 0, n.pend[q]->nb[1], 0), ggml_view_2d(c, caches[q], len[q], 0, caches[q]->nb[1], cells * caches[q]->nb[1]));
+        g.expand(n.extra[q]);
+        gathered[q] = ggml_reshape_4d(c, out, ne0[q], ne1[q], ne2[q], 1);
+    }
+    n.gdn = ggml_gated_delta_net_ext(c, qv, kv, vv, gate, bsig, st4, gathered[0], gathered[1], gathered[2], rep_n, keep);
+    g.named(n.gdn, "gdn", il);
+    ggml_tensor * ns_view = ggml_view_4d(c, n.gdn, d.S, d.S, d.HV, 1, d.S * 4, d.S * d.S * 4, d.S * d.S * d.HV * 4, (size_t) (d.S * d.HV * T * 4));
+    n.cpy_state = ggml_cpy(c, ns_view, ggml_view_2d(c, cache_s, SD, 1, cache_s->nb[1], 0));
+    g.expand(n.cpy_state);
+    const int64_t n_st = std::min<int64_t>(T, n_pend);
+    ggml_tensor * srcs[4] = { kv, vv, gate, bsig };
+    for (int q = 0; q < 4; ++q) {
+        const int cq = q < 2 ? q : 2;
+        ggml_tensor * cc = ggml_reshape_4d(c, caches[cq], ne0[cq], ne1[cq], ne2[cq], cells);
+        ggml_tensor * xs = ggml_view_4d(c, srcs[q], srcs[q]->ne[0], srcs[q]->ne[1], n_st, 1, srcs[q]->nb[1], srcs[q]->nb[2], srcs[q]->nb[3], 0);
+        ggml_tensor * ds = ggml_view_4d(c, cc, srcs[q]->ne[0], srcs[q]->ne[1], n_st, 1, cc->nb[1], cc->nb[2], cc->nb[3], q == 3 ? (size_t) n_pend * cc->nb[2] : 0);
+        n.store[q] = ggml_cpy(c, xs, ds);
+        g.expand(n.store[q]);
+    }
+    ggml_tensor * att = ggml_view_4d(c, n.gdn, d.S, d.HV, T, 1, d.S * 4, d.S * d.HV * 4, d.S * d.HV * T * 4, 0);
+    ggml_tensor * nrm = norm_mul(g, att, F(d.S, "ssm_norm.w"), "attn_out_norm", il);
+    n.z = ggml_mul_mat(c, W(d.E, d.S * d.HV, "attn_gate.weight"), an);
+    g.named(n.z, "z", il);
+    ggml_tensor * gated = ggml_mul(c, nrm, ggml_silu(c, ggml_reshape_3d(c, n.z, d.S, d.HV, T)));
+    n.out = ggml_mul_mat(c, W(d.S * d.HV, d.E, "ssm_out.weight"), ggml_reshape_2d(c, gated, d.S * d.HV, T));
+    g.named(n.out, "linear_attn_out", il);
+    ggml_tensor * res = g.named(ggml_add(c, n.out, inp), "attn_residual", il);
+    ggml_tensor * pn = norm_mul(g, res, F(d.E, "post_attention_norm.w"), "attn_post_norm", il);
+    ggml_tensor * gl = ggml_mul_mat(c, W(d.E, d.FF, "ffn_gate.weight"), pn);
+    ggml_tensor * up = ggml_mul_mat(c, W(d.E, d.FF, "ffn_up.weight"), pn);
+    ggml_tensor * dn = ggml_mul_mat(c, W(d.FF, d.E, "ffn_down.weight"), ggml_swiglu_split(c, gl, up));
+    n.l_out = g.named(ggml_add(c, dn, res), "l_out", il);
+    g.expand(n.l_out);
+    return n;
+}
+
 // ---------------------------------------------------------------------------------------------
 // the builder's view of a graph: fake addresses, then tsr_build_fusion
 // ---------------------------------------------------------------------------------------------
@@ -738,6 +857,84 @@ static void test_moves_qwen(int64_t T) {
     }
     CHECK(fusion_of(qg.g.gf) == fused_before);
     CHECK(tsr_pivot_check_order(orig, rep.graph, rep.node_order));
+}
+
+// The replay layer (SW-112, PV-17): the gathers of the pending rows are one unit that stands for the replay record, movable, behind
+// the nodes that clear and move the state's cell and ahead of the recurrence; the search can put it under the streaming of a product.
+static void test_replay_layer(int64_t T, bool keep) {
+    gctx g;
+    qwen_dims d;
+    const int layers = 3;
+    ggml_tensor * inp = g.f32(d.E, T, "inp_embd");
+    ggml_set_input(inp);
+    ggml_tensor * rs_idx = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I32, 1);
+    ggml_set_name(rs_idx, "rs_s_copy");
+    ggml_tensor * rep_cols = ggml_new_tensor_2d(g.ctx, GGML_TYPE_I32, d.DC - 1, 1);
+    ggml_set_name(rep_cols, "rs_rep_cols");
+    ggml_tensor * rep_n = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I32, 1);
+    ggml_set_name(rep_n, "rs_rep_n");
+    ggml_tensor * cur = ggml_scale(g.ctx, inp, 1.0f);
+    g.expand(cur);
+    std::vector<qwen_replay_nodes> L;
+    for (int il = 0; il < layers; ++il) {
+        L.push_back(qwen_replay_layer(g, d, cur, il, T, rs_idx, rep_cols, rep_n, 2, keep));
+        cur = L.back().l_out;
+    }
+    g.expand(cur);
+    const std::vector<ggml_tensor *> orig = nodes_of(g.gf);
+    // the units: the gathers of the pending rows (with their FILL and extra-state CPY) are one movable block that costs the replay
+    {
+        tsr_pivot_graph pg;
+        CHECK(tsr_pivot_analyze(g.gf, card_dev(), &pg));
+        for (const qwen_replay_nodes & n : L) {
+            const int u = unit_of(pg, orig, n.pend[0]);
+            CHECK(u == unit_of(pg, orig, n.pend[1]) && u == unit_of(pg, orig, n.pend[2]) && u == unit_of(pg, orig, n.fill[0]) &&
+                  u == unit_of(pg, orig, n.extra[2]));
+            CHECK(u != unit_of(pg, orig, n.gdn) && has_pred(pg, unit_of(pg, orig, n.gdn), u));
+            const tsr_pivot_unit & x = pg.units[(size_t) u];
+            CHECK(x.cls == TSR_PIVOT_BLOCK && x.movable && x.body > 3000 + 2 * 48 * 2000);                 // n_pend tokens of 48 heads
+            // the nodes that fill, gather and move the state's cell are before it (an order edge for the builder)
+            bool ordered = false;
+            for (const auto & e : pg.before) {
+                if (e.first == (int) (std::find(orig.begin(), orig.end(), n.move_s) - orig.begin()) &&
+                    e.second == (int) (std::find(orig.begin(), orig.end(), n.fill[0]) - orig.begin())) ordered = true;
+            }
+            CHECK(ordered);
+            // the recurrence and the conv are not movable: only the replay is
+            CHECK(!pg.units[(size_t) unit_of(pg, orig, n.gdn)].movable);
+        }
+    }
+    // the search: valid, never slower in the model, the gathers stay behind the cell's nodes and ahead of the recurrence and the stores
+    tsr_pivot_report rep;
+    tsr_pivot_optimize(g.gf, card_dev(), tsr_pivot_params(), &rep);
+    CHECK(rep.ran && rep.applied && !rep.refused && rep.cycles_after <= rep.cycles_before);
+    CHECK(tsr_pivot_check_order(orig, rep.graph, rep.node_order));
+    if (g_verbose) { printf("replay layers, T %lld, keep %d:\n", (long long) T, (int) keep); print_moves(rep); }
+    const ggml_cgraph * cg = g.gf;
+    for (const qwen_replay_nodes & n : L) {
+        const int ip = std::max({ node_index(cg, n.pend[0]), node_index(cg, n.pend[1]), node_index(cg, n.pend[2]) });
+        CHECK(node_index(cg, n.fill_s) < node_index(cg, n.pend[0]) && node_index(cg, n.gather_s) < node_index(cg, n.pend[0]) &&
+              node_index(cg, n.move_s) < node_index(cg, n.pend[0]));
+        CHECK(ip < node_index(cg, n.gdn) && node_index(cg, n.gdn) < node_index(cg, n.cpy_state));
+        for (int q = 0; q < 4; ++q) {
+            CHECK(ip < node_index(cg, n.store[q]));
+        }
+        CHECK(node_index(cg, n.cols) < node_index(cg, n.tail_cpy) && node_index(cg, n.cont) < node_index(cg, n.conv));
+        CHECK(node_index(cg, n.conv) < node_index(cg, n.silu) && node_index(cg, n.silu) < node_index(cg, n.gdn));
+    }
+    // the fusion decisions do not move with the order
+    tsr_fusion f;
+    place_graph(g.gf);
+    f = tsr_build_fusion(fake_env(true), g.gf);
+    for (const qwen_replay_nodes & n : L) {
+        const int in = node_index(cg, n.gdn);
+        const tsr_gdn_cell & gc = f.gdn_cell[(size_t) in];
+        CHECK(gc.replay && gc.absorb_cpy && gc.in_place && gc.keep == keep);
+        CHECK(gc.emit_at == std::max({ node_index(cg, n.pend[0]), node_index(cg, n.pend[1]), node_index(cg, n.pend[2]) }));
+        const int icv = node_index(cg, n.conv);
+        CHECK(f.conv_cont[(size_t) icv] == node_index(cg, n.cont) && f.conv_silu[(size_t) icv] == node_index(cg, n.silu));
+    }
+    unplace_graph(g.gf);
 }
 
 // The node validator refuses orders the search never makes.
@@ -1457,6 +1654,8 @@ int main(int argc, char ** argv) {
     test_moves_gemma(64);
     test_moves_qwen(1);
     test_moves_qwen(64);
+    test_replay_layer(1, false);
+    test_replay_layer(2, true);
     test_validator();
     test_token_independence();
     test_gdn_state_cost_independent_of_batch();

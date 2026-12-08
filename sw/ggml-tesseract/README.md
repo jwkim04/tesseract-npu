@@ -25,8 +25,8 @@ planner (`plan.hpp`, SW-20), so the host refuses exactly what the firmware canno
   Buffers in host memory (LoRA adapters, control vectors, or `TSR_FORCE_HOST=1`) are staged for MUL_MAT only, and
   other ops on them run on the CPU.
 - Recurrent models and multi-token prediction. Gated DeltaNet layers (SW §7.10) keep their state caches as device
-  windows, and a `GATED_DELTA_NET` reads and writes its state on its cache cell (SW-82). Rollback
-  snapshots (`n_rs_seq` = K, SW-83 to SW-86) lower to chains of records. A router of more than 64 tokens writes its
+  windows, and a `GATED_DELTA_NET` reads and writes its state on its cache cell (SW-82). The replay of pending
+  tokens that llama.cpp uses to roll back (`n_rs_seq` = K, SW-112 to SW-114) lowers to two records per layer. A router of more than 64 tokens writes its
   ids and weights to a scratch window and two `CPY` records move them (SW-76).
 
 | File | Content |

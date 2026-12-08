@@ -6,7 +6,7 @@
 //   verify   one decode of the target on [id_last, d_0 .. d_{K-1}] with the logits of every position,
 //   process  the draft context catches up on the same K + 1 tokens (its KV cache and the hidden-state hand-over),
 //   accept   the target's greedy choices are compared with the draft; a rejected tail is removed with llama_memory_seq_rm, which
-//            the recurrent memory serves from the rollback snapshots (n_rs_seq = K).
+//            the recurrent memory serves by replay (llama.cpp's rs_replay, n_rs_seq = K: the next step replays the tokens it kept).
 // What this tool adds to the example:
 //   - the device counters of the backend (hook "ggml_backend_tesseract_counters") around each phase, so a step's core cycles are
 //     split into draft / verify / process, and the cycles per generated token come out of the same counters on the simulator and
@@ -20,6 +20,9 @@
 // the --mtp-* options below are removed from the command line before llama.cpp's parser sees it. The defaults are the M7
 // settings of klcheck (SW-22): flash attention, q8_0 KV for the target and the draft, every layer on the device, the Hadamard
 // rotation off.
+//
+// K, the draft length, is 1 unless --mtp-k-list or --spec-draft-n-max (or LLAMA_ARG_SPEC_DRAFT_N_MAX) gives another (llama.cpp's own default is 3); the K it runs is
+// printed.
 //
 //   tsr-mtp -m MODEL [-md MTP.gguf] [--spec-type draft-mtp --spec-draft-n-max K] [-n 64] [--mtp-device sim|mock|xrt]
 //           [--mtp-mode spec|plain] [--mtp-prompts FILE] [--mtp-n-prompts N] [--mtp-tokens-out FILE] [--mtp-json FILE]
@@ -206,7 +209,7 @@ void print_phase(const char * name, const phase & p, uint64_t tokens) {
 struct engine {
     common_params *  params = nullptr;
     llama_model *    model = nullptr;
-    llama_context *  ctx_spec = nullptr;      // the target with rollback snapshots (spec runs)
+    llama_context *  ctx_spec = nullptr;      // the target with pending tokens for replay (spec runs)
     llama_context *  ctx_plain = nullptr;     // a target without (plain runs), created when needed
     llama_context *  ctx_dft = nullptr;
     int              n_gen = 64;
@@ -365,7 +368,7 @@ result run_set(engine & e, bool spec, int K, const std::vector<std::string> & pr
                     break;
                 }
             }
-            {   // roll the target and the draft back to the accepted position: a recurrent memory moves to the snapshot, a KV cache is trimmed
+            {   // roll the target and the draft back to the accepted position: a recurrent memory drops the pending tokens it rolled back (the next step replays the rest), a KV cache is trimmed
                 const ctr c0 = read_ctr();
                 const double t0 = now_s();
                 llama_memory_seq_rm(mem_tgt, seq, n_past, -1);
@@ -515,11 +518,18 @@ int main(int argc, char ** argv) {
                 i = j + 1;
             }
         } else {
-            ks.push_back(params.speculative.draft.n_max);
+            // llama.cpp's default draft length is 3; the documented setting is K = 1 (a longer draft costs more verification than it
+            // gains on the card), so K is 1 unless the command line or LLAMA_ARG_SPEC_DRAFT_N_MAX names another length
+            ks.push_back((has_arg(ac, av.data(), "--spec-draft-n-max") || getenv("LLAMA_ARG_SPEC_DRAFT_N_MAX") != nullptr) ? params.speculative.draft.n_max : 1);
         }
         int kmax = 0;
         for (int k : ks) { if (k < 1) fail("--mtp-k-list: K >= 1"); kmax = std::max(kmax, k); }
-        params.speculative.draft.n_max = kmax;      // the target keeps kmax + 1 snapshots, every K <= kmax rolls back within them
+        params.speculative.draft.n_max = kmax;      // the target replays up to kmax + 1 tokens, every K <= kmax rolls back within them
+        {
+            std::string kl;
+            for (int k : ks) kl += (kl.empty() ? "" : ",") + std::to_string(k);
+            fprintf(stderr, "tsr-mtp: K = %s (draft length; the target keeps %d pending tokens)\n", kl.c_str(), kmax + 1);
+        }
     } else {
         params.speculative.types.clear();
     }
@@ -556,10 +566,10 @@ int main(int argc, char ** argv) {
         e.ctx_spec = ctx_tgt;
         e.ctx_dft = spec_init->context();
         if (e.ctx_dft == nullptr) fail("cannot create the MTP draft context (--spec-type draft-mtp with the MTP head in the model or -md)");
-        // only a recurrent or hybrid target rolls back through snapshots; a plain KV cache is trimmed by llama_memory_seq_rm
-        const bool needs_snapshots = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
-        if (needs_snapshots && llama_n_rs_seq(ctx_tgt) < (uint32_t) params.speculative.draft.n_max)
-            fail("the target keeps %u rollback snapshots, the draft is up to %d tokens", llama_n_rs_seq(ctx_tgt), params.speculative.draft.n_max);
+        // only a recurrent or hybrid target rolls back through the replay of its pending tokens; a plain KV cache is trimmed by llama_memory_seq_rm
+        const bool needs_replay = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
+        if (needs_replay && llama_n_rs_seq(ctx_tgt) < (uint32_t) params.speculative.draft.n_max)
+            fail("the target replays up to %u pending tokens (n_rs_seq %u), the draft is up to %d tokens", llama_n_rs_seq(ctx_tgt) + 1, llama_n_rs_seq(ctx_tgt), params.speculative.draft.n_max);
     }
     if (want_plain) e.ctx_plain = want_spec ? make_plain_context(e) : ctx_tgt;
 

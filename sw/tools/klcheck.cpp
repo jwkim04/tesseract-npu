@@ -183,8 +183,8 @@ static float embd_nudge(float x, uint64_t key, uint32_t j) {
 
 enum { KLC_MODE_GENERATE = 0, KLC_MODE_REPLAY = 1 };
 // KLC_REPLAY_VERIFY (SW-83): a device replay in verification windows of K + 1 tokens, as multi-token prediction decodes them (the
-// context keeps K rollback snapshots; a window with p accepted drafts has its tail replaced by wrong tokens and is rolled back
-// after its first p + 1 rows). K is in flags[15:8], KLC_FLAG_VERIFY_REJECT says that the accepted length cycles through 0 .. K.
+// context keeps K + 1 pending tokens for replay, n_rs_seq = K is the replay depth; a window with p accepted drafts has its tail
+// replaced by wrong tokens and is rolled back after its first p + 1 rows). K is in flags[15:8], KLC_FLAG_VERIFY_REJECT says that the accepted length cycles through 0 .. K.
 enum { KLC_REPLAY_BATCH = 0, KLC_REPLAY_STEP = 1, KLC_REPLAY_VERIFY = 2 };
 enum { KLC_INPUT_TOKENS = 0, KLC_INPUT_EMBD = 1, KLC_INPUT_EMBD_ULP = 2 };
 enum { KLC_FLAG_REPACK = 1u << 0, KLC_FLAG_CHAT = 1u << 1, KLC_FLAG_VERIFY_REJECT = 1u << 16 };
@@ -704,7 +704,7 @@ static void create_context(session & s, const run_opts & o, int n_ctx_needed, in
     cp.n_ubatch        = (uint32_t) std::min<int>(o.n_ubatch, cp.n_batch);
     cp.n_seq_max       = 1;
     cp.n_outputs_max   = (uint32_t) std::min<int>(std::max(1, n_outputs_max), cp.n_batch);
-    cp.n_rs_seq        = (uint32_t) o.verify_k;      // rollback snapshots of the recurrent state (0: none)
+    cp.n_rs_seq        = (uint32_t) o.verify_k;      // pending tokens of the recurrent state that a rollback replays (0: none)
     cp.n_threads       = o.threads;
     cp.n_threads_batch = o.threads;
     cp.flash_attn_type = o.fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
@@ -859,7 +859,7 @@ static void usage_run() {
         "                      CPU, step on a device, whose replay must repeat the generating run's graphs for\n"
         "                      compare --expect-identical, SW §10.4 M6 gate item 2)\n"
         "  --verify-k K        (replay, device) decode the recorded tokens in verification windows of up to K + 1 tokens, the\n"
-        "                      batches of multi-token prediction (SW-83): the context keeps K recurrent snapshots and every\n"
+        "                      batches of multi-token prediction (SW-83): the context replays up to K + 1 pending tokens of the recurrent state and every\n"
         "                      row is an output; the rows are those of plain decoding if the device's numerics do not\n"
         "                      depend on T\n"
         "  --verify-reject on|off  with --verify-k (default on): the accepted length of the windows cycles through 0 .. K,\n"
@@ -1159,7 +1159,7 @@ static int cmd_run(int argc, char ** argv) {
             // nd <= K drafts, every row flagged as an output, as the verification batch of multi-token prediction is. With
             // --verify-reject on the accepted length p cycles through 0 .. nd: the tokens after the first p + 1 are replaced by
             // wrong ones, only the rows of the first p + 1 positions are kept, and the window is rolled back to position i + p
-            // (llama_memory_seq_rm: the recurrent memory serves the next window from the snapshot of that position).
+            // (llama_memory_seq_rm: the recurrent memory drops the rolled-back tokens, the next window replays the rest).
             decode_span(s, p.index, p.toks, 0, (int) p.n_prompt, (int) p.row0, std::min(end, (int) p.n_prompt), (int) p.row0, rows.data());
             rec.t_prefill_s = now_s() - t0;
             t0 = now_s();

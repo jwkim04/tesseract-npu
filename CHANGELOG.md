@@ -21,6 +21,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versioning i
   scheduler stops with an error; the recurrent caches of the supported models are F32 with whole-line cells, so this does
   not happen with them. Tesseract Pivot counts a FILL of a view of a cache as state plumbing, as it did the in-place SCALE.
 
+- Multi-token prediction on the hybrid models with llama.cpp's replay rollback (`rs_replay`: Qwen3.5 and Qwen3.8; the replay conv window of Qwen4 runs on the CPU and is not checked). The
+  ggml backend runs the replay form of `GATED_DELTA_NET` (the pending tokens of a cell as operands) as two records of
+  the existing kind, one over the pending tokens and one over the new tokens. The result bits equal plain decoding on the
+  same device. The plan depends on the number of pending tokens, so the plan cache holds one plan per value. The replay
+  conv window runs as `GET_ROWS`, `CPY` and `SSM_CONV` records, with the `CONT` of the window as a `CPY`. A `CONCAT`
+  along dim 1 of one slice is two `CPY` records. A `CPY` of views with dense rows (the pending rows of a layer, a conv window of
+  several sequences) lowers when the earlier rules refuse it. No kind and no kind revision changed. SW-112 to SW-114.
+- `TSR_STATS` prints the replay records that ran and the tokens they replayed. `test-tsr-mtp` runs K = 1, a plain decode
+  between verifications, a prompt that continues a sequence with pending tokens and a sequence copy of one, and
+  asserts on the replay and cell counters. `test-tsr-gdn-logits` checks that the replay graph gives the logits of the graph
+  without rollback bit for bit and that two sequences run with the replay form on the CPU without a scheduler stop.
+  `test_fw_gdn_rv` has the suites `gdn_replay*`, which check a pair of records against one record over the same tokens.
+
+### Changed
+
+- Tesseract Pivot hoists a BLOCK unit marked `movable` for itself. The adapter marks the gathers of the pending rows of a replay
+  layer, so the replay record can run while a matrix product streams. PV-17.
+- `tsr-mtp` runs K = 1 unless `--mtp-k-list` or `--spec-draft-n-max` (or `LLAMA_ARG_SPEC_DRAFT_N_MAX`) gives another length (llama.cpp's own default is 3) and prints the
+  K it runs.
+
 ## [1.7.0] - 2026-11-25
 
 Basis ABI 1. Targets Tesseract Core capability 1.0. The op list has 23 kinds (kind table signature 0x249c).

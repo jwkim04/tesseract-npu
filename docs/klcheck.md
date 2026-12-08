@@ -152,12 +152,12 @@ phase streams one sequence at a time and `compare` streams rows, so neither depe
 ## Verification windows
 
 `klcheck run --device D --tokens FILE --verify-k K` replays the tokens of a file the way multi-token prediction
-decodes them. The context keeps `K` recurrent snapshots (`n_rs_seq` = K). After the prompt the recorded tokens are
+decodes them. The context keeps the inputs of the last `K + 1` tokens of the recurrent layers as pending (`n_rs_seq` = K). After the prompt the recorded tokens are
 decoded in windows `[i, i + nd]` of up to `K + 1` tokens, every row an output, as a verification batch is. With
 `--verify-reject on` (the default) the accepted length `p` of the windows cycles through `0 ... nd`: the tokens after
 the first `p + 1` are replaced by wrong ones, only the rows of the first `p + 1` positions are kept, and the window
-is rolled back with `llama_memory_seq_rm` to position `i + p`, so the next window reads the snapshot of that
-position. `--verify-reject off` accepts every draft. The file is a replay file (`klcheck info`: `verify K 3,
+is rolled back with `llama_memory_seq_rm` to position `i + p`, so the next window replays the pending tokens
+that are left. `--verify-reject off` accepts every draft. The file is a replay file (`klcheck info`: `verify K 3,
 rollbacks`). `klcheck all ... --verify-k K [--verify-identical]` adds a device phase that compares the windows with
 the CPU against the same floor (the criterion of "Pass") and with the plain device run's rows. `--verify-identical`
 makes the second comparison an `--expect-identical`: the device's numerics do not depend on `T`, so every row must
