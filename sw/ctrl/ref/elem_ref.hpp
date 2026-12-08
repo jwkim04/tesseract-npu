@@ -1,5 +1,5 @@
 // elem_ref.hpp — host C++ reference of the firmware's element-wise and row kinds: ADD 0x11, MUL 0x12,
-// SCALE 0x13, GLU 0x15, GET_ROWS 0x17, CPY 0x1A, UNARY 0x1B (docs/design/06-software-verification.md
+// SCALE 0x13, GLU 0x15, GET_ROWS 0x17, CPY 0x1A, UNARY 0x1B, FILL 0x22 (docs/design/06-software-verification.md
 // "SW" §7.2, §7.5 and its last paragraph): it composes the tsr_ref_vu calls the kernels' tile ops
 // execute, in the kernels' order, so the kernel tests compare the firmware against it bit for bit.
 //
@@ -13,6 +13,7 @@
 //   UNARY       y = VOP.TANH / GELU16 / SILU / EXP / GELU / SIGMOID (x_r) (func 0 .. 5)
 //   CPY         dst row r = the src row's rl lines, bit for bit
 //   GET_ROWS    dst row i = src row ids[i] (I32 in the preload area), bit for bit
+//   FILL        every word [0, n) of dst row r = the value word, bit for bit (VOP.SETC: nothing is read)
 // An f32 output row is L(n) = ceil(n/16) lines with words [n, 16 L) zero (the VOP tail rule; the ST
 // writes whole lines). Row tiles, period blocks and the c-vector / s-register forms of the scalar
 // never change a value (every element is computed on its own), so the reference runs one tsr_ref_vop

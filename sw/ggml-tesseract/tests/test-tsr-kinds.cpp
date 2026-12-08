@@ -469,6 +469,48 @@ static void test_cpy(uint32_t row_lines, uint32_t T, uint32_t pad) {
     CHECK(bad == 0, "%s: %zu values differ from the source", what, bad);
 }
 
+// FILL: the destination holds junk (0xA5 bytes, which as f32 are not zero); every word [0, n) of every row must become the value bits,
+// whatever they are (NaN with a payload, -0, a subnormal: a raw store), and the padding of each row's last line 0.
+static void test_fill(uint32_t n, uint32_t T, uint32_t pad, uint32_t value) {
+    char what[96];
+    snprintf(what, sizeof(what), "FILL n %u T %u pad %u value 0x%08x", n, T, pad, value);
+    const uint32_t L = tsr_k_lines(n), ds = L + pad;
+    tsr_kd_fill d{};
+    d.dst = new_out(T, ds);
+    d.n = n; d.rows = T; d.value = value;
+    tsr_opl_builder b = new_builder();
+    tsr_rec r;
+    ENC(tsr_k_fill(W->kenv, d, &r, &_why));
+    if (!emit(b, r, 0)) return;
+    run_list(b, what);
+    size_t bad = 0, pad_bad = 0, gap_bad = 0;
+    for (uint32_t row = 0; row < T; ++row) {
+        const std::vector<uint8_t> raw = W->dev_read(0, (uint64_t) (d.dst.h & 0x0FFFFFFFu) * 64 + (uint64_t) row * ds * 64, (size_t) ds * 64);
+        for (uint32_t i = 0; i < ds * 16u; ++i) {
+            uint32_t w;
+            memcpy(&w, raw.data() + 4u * i, 4);
+            if (i < n) bad += w != value;
+            else if (i < L * 16u) pad_bad += w != 0u;
+            else gap_bad += w != 0xA5A5A5A5u;       // the stride's gap is not written
+        }
+    }
+    CHECK(bad == 0, "%s: %zu words differ from the value", what, bad);
+    CHECK(pad_bad == 0, "%s: %zu padding words are not 0", what, pad_bad);
+    CHECK(gap_bad == 0, "%s: %zu words between the rows were written", what, gap_bad);
+}
+
+static void test_fill_kinds() {
+    printf("FILL\n");
+    for (uint32_t T : TS) {
+        for (uint32_t value : { 0x00000000u, 0x3F800000u, 0xBF800000u, 0x7FC00123u, 0xFF800000u, 0x80000000u, 0x00000001u }) {
+            test_fill(64, T, 0, value);
+            test_fill(100, T, 0, value);
+            test_fill(96, T, 3, value);
+        }
+    }
+    test_fill(16u * 4096u, 3, 0, 0x40490FDBu);      // 4,096 lines a row
+}
+
 static void test_scalar_kinds() {
     printf("ADD MUL SCALE GLU UNARY CPY\n");
     for (uint32_t T : TS) {
@@ -985,6 +1027,19 @@ static void test_refusals() {
     CHECK(r.n_args == 0, "a refused record is empty");
     u.func = 9;
     CHECK(!tsr_k_unary(W->kenv, u, &r, &why), "UNARY func 9");
+    tsr_kd_fill fl{};
+    fl.dst = { H0(W->alloc_io(256)), 1 };
+    fl.n = 64; fl.rows = 1; fl.value = 0x7FC00000u;
+    CHECK(tsr_k_fill(W->kenv, fl, &r, &why) && r.kind == opl::K_FILL && r.n_args == opl::fill::NARGS, "a valid FILL: %s", why.c_str());
+    tsr_kenv e3 = W->kenv;
+    e3.kinds &= ~(1ull << opl::K_FILL);
+    CHECK(!tsr_k_fill(e3, fl, &r, &why) && why.find("lacks the FILL") != std::string::npos, "FILL: a kind the image lacks: %s", why.c_str());
+    fl.n = 0;
+    CHECK(!tsr_k_fill(W->kenv, fl, &r, &why), "FILL n = 0");
+    fl.n = 48; fl.rows = 2; fl.dst.stride = 3;
+    CHECK(tsr_k_fill(W->kenv, fl, &r, &why), "FILL of two rows of 3 lines, 3 lines apart: %s", why.c_str());
+    fl.n = 64;
+    CHECK(!tsr_k_fill(W->kenv, fl, &r, &why), "FILL rows 3 lines apart for rows of 4 lines");
     tsr_kd_mm m{};
     m.x = { H0(W->alloc_io(256)), 4 }; m.y = { H0(W->alloc_io(256)), 4 }; m.N = 64; m.K = 100; m.T = 1;   // K not a multiple of 32
     CHECK(!tsr_k_mul_mat(W->kenv, m, &r, &why), "MUL_MAT K = 100");
@@ -1041,6 +1096,7 @@ int main() {
     auto want = [&](const char * n) { return only == nullptr || strstr(only, n) != nullptr; };
     if (want("mm")) test_mul_mats();
     if (want("ew")) test_scalar_kinds();
+    if (want("fill")) test_fill_kinds();
     if (want("rms")) test_rms_kinds();
     if (want("rope")) test_rope_kinds();
     if (want("fa")) test_fa_kinds();

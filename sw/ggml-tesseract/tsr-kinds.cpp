@@ -271,6 +271,24 @@ bool tsr_k_unary(const tsr_kenv & env, const tsr_kd_unary & d, tsr_rec * out, st
 }
 
 // ---------------------------------------------------------------------------------------------
+// FILL
+// ---------------------------------------------------------------------------------------------
+bool tsr_k_fill(const tsr_kenv & env, const tsr_kd_fill & d, tsr_rec * out, std::string * why) {
+    *out = tsr_rec();
+    if (d.n == 0 || d.rows == 0) {
+        return kfail(why, "FILL: n %u, rows %u", d.n, d.rows);
+    }
+    if (!rows_ok("dst", d.dst, d.rows, tsr_k_lines(d.n), why)) {
+        return false;
+    }
+    out->kind = opl::K_FILL;
+    out->n_args = opl::fill::NARGS;
+    const opl::fill_args w{ d.dst.h, d.dst.stride, d.n, d.rows, d.value };
+    opl::put_args(w, out->args);
+    return finish(env, out, why);
+}
+
+// ---------------------------------------------------------------------------------------------
 // ROPE
 // ---------------------------------------------------------------------------------------------
 bool tsr_k_rope(const tsr_kenv & env, const tsr_kd_rope & d, tsr_rec * out, std::string * why) {

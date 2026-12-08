@@ -526,8 +526,11 @@ static void t_split() {
     CHECK(opl::kind_rev(opl::K_MUL_MAT_BEGIN) == 1u && opl::kind_rev(opl::K_MUL_MAT_END) == 1u, "revisions");
     CHECK(!strcmp(opl::kind_name(opl::K_MUL_MAT_BEGIN), "MUL_MAT_BEGIN") && !strcmp(opl::kind_name(opl::K_MUL_MAT_END), "MUL_MAT_END"),
           "names");
-    for (uint32_t k : {0x1Fu, 0x22u, 0x2Cu}) CHECK(k == 0x1Fu || (opl::kind_nargs(k) == opl::NARGS_UNDEF && opl::kind_rev(k) == 0u),
-                                                    "0x22-0x2C stay free");
+    for (uint32_t k : {0x1Fu, 0x23u, 0x2Cu}) CHECK(k == 0x1Fu || (opl::kind_nargs(k) == opl::NARGS_UNDEF && opl::kind_rev(k) == 0u),
+                                                    "0x23-0x2C stay free");
+    CHECK(opl::K_FILL == 0x22u && opl::kind_nargs(opl::K_FILL) == opl::fill::NARGS && opl::fill::NARGS == 5u && opl::kind_rev(opl::K_FILL) == 1u &&
+              !strcmp(opl::kind_name(opl::K_FILL), "FILL"),
+          "FILL: number, argument count, revision, name");
     // the helpers write the kind with its words; a round trip through the reader
     opl::writer w(opl::F_STOP_ON_ERROR, 0x77u);
     const uint32_t b = w.mul_mat_begin(0x10000001u, 56u, 0x10000100u, 6u, 0x2000u, 0u, 96u, 896u, 3u, 0x10000200u, 6u, 0u);

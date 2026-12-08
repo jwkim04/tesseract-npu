@@ -120,6 +120,18 @@ int elem_ref(const dram_view & d, uint32_t kind, const uint32_t * a, uint32_t n_
         return EL_OK;
     }
 
+    if (kind == opl::K_FILL) {
+        // VOP.SETC (c = the value, raw) over n words of each row, the zero tail up to 16 L(n); no source is read.
+        namespace f = opl::fill;
+        const uint32_t n = a[f::N], rows = a[f::ROWS], L = lines_of(n);
+        for (uint32_t r = 0; r < rows; ++r) {
+            uint8_t * q = at(d, a[f::DST], uint64_t(r) * a[f::DST_STRIDE], uint64_t(L) * LINE);
+            if (q == nullptr) return EL_RANGE;
+            for (uint32_t j = 0; j < 16u * L; ++j) wr32(q + 4u * j, j < n ? a[f::VALUE] : 0u);
+        }
+        return EL_OK;
+    }
+
     // Element-wise kinds: (dst, dst stride, a, a stride, b, b stride, n, rows) in their word order.
     uint32_t dst, dsr, ha, as, hb = 0, bs = 0, n, rows, p = 1u, scalar = 0u, c = 0u, c2 = 0u;
     switch (kind) {

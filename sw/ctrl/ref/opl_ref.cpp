@@ -116,6 +116,7 @@ int opl_exec(const uint8_t * blob, size_t bytes, const dram_view & d, const opl_
             case opl::K_SCALE:
             case opl::K_GLU:
             case opl::K_UNARY:
+            case opl::K_FILL:
             case opl::K_CPY:
             case opl::K_GET_ROWS:
                 rc = elem_ref(d, r.kind, a, r.n_args, pre.data(), pre.size());

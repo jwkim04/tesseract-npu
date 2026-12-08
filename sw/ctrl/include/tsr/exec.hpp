@@ -171,6 +171,8 @@ ticket kind_set_rows_kv(const volatile uint32_t * args, uint32_t n_args, uint32_
 ticket kind_flash_attn(const volatile uint32_t * args, uint32_t n_args, uint32_t kflags, deps d, kind_ctx & ctx);
 ticket kind_cpy(const volatile uint32_t * args, uint32_t n_args, uint32_t kflags, deps d, kind_ctx & ctx);
 ticket kind_unary(const volatile uint32_t * args, uint32_t n_args, uint32_t kflags, deps d, kind_ctx & ctx);
+// 0x22 FILL (SW §7.5; sw/ctrl/kernels/k_elem.cpp; no fast path):
+ticket kind_fill(const volatile uint32_t * args, uint32_t n_args, uint32_t kflags, deps d, kind_ctx & ctx);
 // The MoE kinds (SW §7.5, SW-60 to SW-65; sw/ctrl/kernels/k_moe.cpp): 0x1E MOE_ROUTE, 0x1F MUL_MAT_ID. They read
 // device-computed data with the RISC-V and join inside the op stream (header comment of k_moe.cpp).
 ticket kind_moe_route(const volatile uint32_t * args, uint32_t n_args, uint32_t kflags, deps d, kind_ctx & ctx);

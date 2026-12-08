@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versioning i
 
 ## [Unreleased]
 
+### Added
+
+- The op list kind FILL (0x22), at kind revision 1. It stores one f32 word (raw bits: no rounding, no NaN
+  canonicalization) into every element of `rows` rows of `n` values and reads nothing, so a cell that holds NaN or
+  garbage ends as the value. The kind has no fast path: one `SOP.MOVI`, one `VOP.SETC` over a block of the scratch ring and
+  one store per tile. Its words are `dst`, `dst stride`, `n`, `rows` and `value`. The op list now has 24 kinds (kind table
+  signature 0xb995); the Basis ABI is unchanged. `tsr_k_fill` in `tsr-kinds` encodes it without ggml, and `opl_exec` and
+  `elem_ref` have its reference. SW §7.2, §7.5 and SW-109.
+- The ggml backend runs `GGML_OP_FILL` of a contiguous F32 tensor in a Tesseract buffer (a one-cell view of a
+  recurrent-state cache, or a tensor of its own) as FILL records. llama.cpp clears the state cell of a new sequence of a
+  Gated DeltaNet model with it. A destination that is F16, or a view that does not start and end on a 64-byte line, is
+  refused. A tensor of its own then runs on the CPU. A view of a cache in a Tesseract buffer cannot move, so the llama.cpp
+  scheduler stops with an error; the recurrent caches of the supported models are F32 with whole-line cells, so this does
+  not happen with them. Tesseract Pivot counts a FILL of a view of a cache as state plumbing, as it did the in-place SCALE.
+
 ## [1.7.0] - 2026-11-25
 
 Basis ABI 1. Targets Tesseract Core capability 1.0. The op list has 23 kinds (kind table signature 0x249c).

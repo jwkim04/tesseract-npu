@@ -71,8 +71,8 @@ constexpr uint32_t RET_CRC            = 0x80000007u;
 // ---------------------------------------------------------------------------------------------
 // Kinds (SW §7.2). M6 implements NOP, JOIN and MUL_MAT; M7 the rest; 0x1E and 0x1F are the MoE kinds (the
 // lowest free numbers); 0x20 and 0x21 are the split MUL_MAT (the lowest free numbers after those);
-// 0x2D-0x2F are the Gated DeltaNet kinds (numbered downward from the top of the free range);
-// 0x22-0x2C are free and 0x30-0x3F are test kinds.
+// 0x22 is FILL (the lowest free number after those); 0x2D-0x2F are the Gated DeltaNet kinds (numbered downward
+// from the top of the free range); 0x23-0x2C are free and 0x30-0x3F are test kinds.
 // ---------------------------------------------------------------------------------------------
 constexpr uint32_t K_NOP         = 0x00u;   // no tile ops; its ticket is "none"
 constexpr uint32_t K_JOIN        = 0x01u;   // SYNC NOP over dep0, dep1
@@ -94,6 +94,7 @@ constexpr uint32_t K_MOE_ROUTE   = 0x1Eu;   // MoE: softmax over the router logi
 constexpr uint32_t K_MUL_MAT_ID  = 0x1Fu;   // MoE: MUL_MAT with the weight chosen per (token, slot) by an expert id (SW §7.5)
 constexpr uint32_t K_MUL_MAT_BEGIN = 0x20u; // MUL_MAT up to the MVM, one T-tile: its ST comes with the MUL_MAT_END (SW §7.4)
 constexpr uint32_t K_MUL_MAT_END = 0x21u;   // the ST of a MUL_MAT_BEGIN's y rows
+constexpr uint32_t K_FILL        = 0x22u;   // rows of one constant f32 word: a store with no source (SW §7.5, SW-109)
 // Gated DeltaNet kinds (GDN software baseline; SW §7.10). Numbered from the top of the free range
 // downward: 0x30-0x3F stay the test kinds, 0x1E upward belongs to the next kinds of the other
 // extensions (MoE).
@@ -127,6 +128,7 @@ constexpr uint32_t kind_nargs(uint32_t kind) {
         case K_MUL_MAT_ID:  return 17u;
         case K_MUL_MAT_BEGIN: return 12u;
         case K_MUL_MAT_END: return 1u;
+        case K_FILL:        return 5u;
         case K_SOFTPLUS:    return 6u;
         case K_SSM_CONV:    return 12u;
         case K_GATED_DELTA_NET: return 22u;
@@ -166,6 +168,7 @@ constexpr uint32_t kind_rev(uint32_t kind) {
         case K_MUL_MAT_ID:  return 1u;
         case K_MUL_MAT_BEGIN: return 1u;
         case K_MUL_MAT_END: return 1u;
+        case K_FILL:        return 1u;
         case K_SOFTPLUS:    return 1u;
         case K_SSM_CONV:    return 1u;
         case K_GATED_DELTA_NET: return 2u;   // r2 (SW-78): with CAPS bit 8 (the VU's GDN op) and S_v >= 64 the fused path; else r1's bits
@@ -195,6 +198,7 @@ constexpr const char * kind_name(uint32_t kind) {
         case K_MUL_MAT_ID:  return "MUL_MAT_ID";
         case K_MUL_MAT_BEGIN: return "MUL_MAT_BEGIN";
         case K_MUL_MAT_END: return "MUL_MAT_END";
+        case K_FILL:        return "FILL";
         case K_SOFTPLUS:    return "SOFTPLUS";
         case K_SSM_CONV:    return "SSM_CONV";
         case K_GATED_DELTA_NET: return "GATED_DELTA_NET";
@@ -299,6 +303,13 @@ namespace unary {
 constexpr uint32_t DST = 0, DST_STRIDE = 1, SRC = 2, SRC_STRIDE = 3, N = 4, ROWS = 5, FUNC = 6, NARGS = 7;
 constexpr uint32_t TANH = 0u, GELU16 = 1u, SILU = 2u, EXP = 3u, GELU = 4u, SIGMOID = 5u, FUNC_MAX = SIGMOID;
 }  // namespace unary
+// FILL (0x22): every word of `rows` rows of n f32 is the 32 bits VALUE, copied raw (VOP.SETC: no rounding, no NaN
+// canonicalization, no read of the old content, so a cell that holds NaN or garbage becomes the value). A row is
+// L(n) lines; the words [n, 16 L) of each row are 0, as for every f32 store (VU §4.2). Rows are dst-stride lines
+// apart (stride at least L for more than one row).
+namespace fill {
+constexpr uint32_t DST = 0, DST_STRIDE = 1, N = 2, ROWS = 3, VALUE = 4, NARGS = 5;
+}  // namespace fill
 
 // MoE kinds (SW §7.5, SW-60 to SW-65; docs/spec.md §13). Both read device-computed data with the RISC-V (the
 // handler joins once per tile or ids chunk: the one place a kind waits inside the op stream).
@@ -562,6 +573,9 @@ struct cpy_args {        // CPY (0x1A)
 struct unary_args {      // UNARY (0x1B)
     uint32_t dst, dst_stride, src, src_stride, n, rows, func;
 };
+struct fill_args {       // FILL (0x22); value: f32 bits
+    uint32_t dst, dst_stride, n, rows, value;
+};
 struct moe_route_args {  // MOE_ROUTE (0x1E)
     uint32_t logits, logits_stride, ids, ids_stride, w, n_expert, n_used, t, flags;
 };
@@ -633,6 +647,11 @@ template <> struct args_of<unary_args> {
     static constexpr uint32_t unary_args::* F[NARGS] = {&unary_args::dst, &unary_args::dst_stride, &unary_args::src,
         &unary_args::src_stride, &unary_args::n, &unary_args::rows, &unary_args::func};
 };
+template <> struct args_of<fill_args> {
+    static constexpr uint32_t NARGS = fill::NARGS;
+    static constexpr uint32_t fill_args::* F[NARGS] = {&fill_args::dst, &fill_args::dst_stride, &fill_args::n,
+        &fill_args::rows, &fill_args::value};
+};
 template <> struct args_of<moe_route_args> {
     static constexpr uint32_t NARGS = moer::NARGS;
     static constexpr uint32_t moe_route_args::* F[NARGS] = {&moe_route_args::logits, &moe_route_args::logits_stride,
@@ -671,8 +690,8 @@ template <class A> constexpr bool args_layout_ok() {
 static_assert(args_layout_ok<ew_args>() && args_layout_ok<scale_args>() && args_layout_ok<rms_norm_args>() &&
                   args_layout_ok<glu_args>() && args_layout_ok<rope_args>() && args_layout_ok<get_rows_args>() &&
                   args_layout_ok<set_rows_kv_args>() && args_layout_ok<flash_attn_args>() &&
-                  args_layout_ok<cpy_args>() && args_layout_ok<unary_args>() && args_layout_ok<moe_route_args>() &&
-                  args_layout_ok<mul_mat_id_args>(),
+                  args_layout_ok<cpy_args>() && args_layout_ok<unary_args>() && args_layout_ok<fill_args>() &&
+                  args_layout_ok<moe_route_args>() && args_layout_ok<mul_mat_id_args>(),
               "opl.hpp: M7 argument structs: one field per word, each once");
 static_assert(args_of<ew_args>::F[ew::B_PERIOD] == &ew_args::b_period && args_of<scale_args>::F[scl::B] == &scale_args::b &&
                   args_of<rms_norm_args>::F[rms::W_PERIOD] == &rms_norm_args::w_period &&
@@ -687,6 +706,7 @@ static_assert(args_of<ew_args>::F[ew::B_PERIOD] == &ew_args::b_period && args_of
                   args_of<flash_attn_args>::F[fa::FLAGS] == &flash_attn_args::flags &&
                   args_of<cpy_args>::F[cpy::ROWS] == &cpy_args::rows &&
                   args_of<unary_args>::F[unary::FUNC] == &unary_args::func &&
+                  args_of<fill_args>::F[fill::VALUE] == &fill_args::value &&
                   args_of<moe_route_args>::F[moer::T] == &moe_route_args::t &&
                   args_of<moe_route_args>::F[moer::FLAGS] == &moe_route_args::flags &&
                   args_of<mul_mat_id_args>::F[mmid::EXP_STRIDE] == &mul_mat_id_args::exp_stride &&
@@ -700,7 +720,8 @@ static_assert(ew::NARGS == kind_nargs(K_ADD) && ew::NARGS == kind_nargs(K_MUL) &
                   cpy::NARGS == kind_nargs(K_CPY) && unary::NARGS == kind_nargs(K_UNARY) &&
                   moer::NARGS == kind_nargs(K_MOE_ROUTE) && mmid::NARGS == kind_nargs(K_MUL_MAT_ID) &&
                   mm::NARGS == kind_nargs(K_MUL_MAT) && mm::NARGS == kind_nargs(K_MUL_MAT_BEGIN) &&
-                  mmend::NARGS == kind_nargs(K_MUL_MAT_END) && softplus::NARGS == kind_nargs(K_SOFTPLUS) &&
+                  mmend::NARGS == kind_nargs(K_MUL_MAT_END) && fill::NARGS == kind_nargs(K_FILL) &&
+                  softplus::NARGS == kind_nargs(K_SOFTPLUS) &&
                   sconv::NARGS == kind_nargs(K_SSM_CONV) && gdn::NARGS == kind_nargs(K_GATED_DELTA_NET),
               "opl.hpp: argument counts = the SW §7.2 table");
 static_assert(slots_for_nargs(fa::NARGS) == 2u && slots_for_nargs(rope::NARGS) == 1u &&
@@ -1081,6 +1102,9 @@ public:
     uint32_t add_unary(const unary_args & a, const uint32_t * deps = nullptr, uint32_t n_deps = 0, uint32_t kflags = 0) {
         return add_kind(K_UNARY, a, deps, n_deps, kflags);
     }
+    uint32_t add_fill(const fill_args & a, const uint32_t * deps = nullptr, uint32_t n_deps = 0, uint32_t kflags = 0) {
+        return add_kind(K_FILL, a, deps, n_deps, kflags);
+    }
     uint32_t add_moe_route(const moe_route_args & a, const uint32_t * deps = nullptr, uint32_t n_deps = 0,
                            uint32_t kflags = 0) {
         return add_kind(K_MOE_ROUTE, a, deps, n_deps, kflags);
@@ -1122,6 +1146,9 @@ public:
     }
     uint32_t add_unary(const unary_args & a, std::initializer_list<uint32_t> deps, uint32_t kflags = 0) {
         return add_kind(K_UNARY, a, deps, kflags);
+    }
+    uint32_t add_fill(const fill_args & a, std::initializer_list<uint32_t> deps, uint32_t kflags = 0) {
+        return add_kind(K_FILL, a, deps, kflags);
     }
     uint32_t add_moe_route(const moe_route_args & a, std::initializer_list<uint32_t> deps, uint32_t kflags = 0) {
         return add_kind(K_MOE_ROUTE, a, deps, kflags);

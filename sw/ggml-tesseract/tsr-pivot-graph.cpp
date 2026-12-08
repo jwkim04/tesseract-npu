@@ -24,17 +24,18 @@ namespace {
 namespace C = tsr_pivot_costs;
 
 // A node that makes a record: not a no-op and with the COMPUTE flag. Emptiness is not looked at: whether a node has rows depends on
-// the batch, not on the graph's structure (llama.cpp's build_rs zeroes the cell of a new sequence with an in-place SCALE of a
+// the batch, not on the graph's structure (llama.cpp's build_rs clears the cell of a new sequence with an in-place FILL of a
 // view that has no rows when the sequence goes on), and the units, hence the permutation, must be the same for every batch.
 bool is_compute(const ggml_tensor * n) {
     return (n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && !tsr_node_is_noop(n);
 }
 
-// State plumbing: an in-place SCALE or a CPY into a view of a leaf (the recurrent-state caches: zero a cell, copy the gathered
-// extra states). The builder lowers them to no record at all or into the record of the node that uses the state, and they may have no
-// rows, so the model counts them as free, with or without rows.
+// State plumbing: an in-place FILL or SCALE, or a CPY, into a view of a leaf (the recurrent-state caches: clear a cell, copy the
+// gathered extra states). They have no rows unless a sequence starts or states move, so the model counts them as free, with or
+// without rows (the builder gives a FILL a record of its own when it has rows).
 bool is_plumbing(const ggml_tensor * n) {
-    return (n->op == GGML_OP_SCALE || n->op == GGML_OP_CPY) && n->view_src != nullptr && n->view_src->op == GGML_OP_NONE;
+    return (n->op == GGML_OP_FILL || n->op == GGML_OP_SCALE || n->op == GGML_OP_CPY) && n->view_src != nullptr &&
+           n->view_src->op == GGML_OP_NONE;
 }
 
 const ggml_tensor * base_of(const ggml_tensor * t) {

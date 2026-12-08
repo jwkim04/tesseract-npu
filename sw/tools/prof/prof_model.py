@@ -178,7 +178,7 @@ def shape_of(kind_name, a):
             return "N=%d K=%d T=%d used=%d of %d %s" % (a[10], a[11], a[12], a[13], a[14], "Q8_0" if a[9] == 0 else "Q4_K")
         if kind_name in ("ADD", "MUL"):
             return "%d x %d" % (a[6], a[7])
-        if kind_name in ("SCALE", "UNARY", "SOFTPLUS"):
+        if kind_name in ("SCALE", "UNARY", "SOFTPLUS", "FILL"):
             return "%d x %d" % (a[4], a[5])
         if kind_name == "RMS_NORM":
             return "%d x %d" % (a[4], a[5])

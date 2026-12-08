@@ -1,4 +1,4 @@
-// k_elem.cpp — the element-wise kinds ADD (0x11), MUL (0x12), SCALE (0x13) and UNARY (0x1B) of the
+// k_elem.cpp — the element-wise kinds ADD (0x11), MUL (0x12), SCALE (0x13), UNARY (0x1B) and FILL (0x22) of the
 // graph executor, and the element-wise tile engine they share with GLU (k_glu.cpp)
 // (docs/design/06-software-verification.md "SW" §7.2, §7.5; VU §5.2, §6.5, §9; handler interface
 // tsr/exec.hpp, SW §7.3; fast path SW §7.3 "Hot path", k_elem.hpp).
@@ -29,6 +29,14 @@
 // FA(FM(x, s), b); UNARY tsr_m_tanh / tsr_m_gelu16 / tsr_m_silu / tsr_m_exp / tsr_m_gelu_tanh; DAZ
 // inputs, FTZ, canonical NaN (VU §4.1). Rows and tiles never change a value.
 //
+// FILL (0x22) has no source rows: SOP.MOVI s12 <- value (through the launch's s-register shadow), one VOP.SETC
+// (c = s12, raw: no rounding, no NaN canonicalization, and nothing of the old content is read) over one ring block
+// of t rows, then one ST per tile from that block (the rows are the same bits in every row, so the VOP runs once).
+// The VOP waits for the block's ring deps, the first ST for the VOP and the op's deps (without DMA tickets, the
+// DMA queue's order implies them); the returned ticket is the last ST. The VOP tail rule zeroes the words
+// [n, 16 L) of each row (VU §4.2). It has no fast path: a FILL is a rare record (the clearing of a recurrent
+// state cell when a sequence starts).
+//
 // The record's kind flags (word0 [23:16]) must be 0 (none is defined): BAD_RECORD otherwise, as
 // every argument the planner refuses. A shape whose one aligned tile does not fit the ring budget
 // is RET_SCRATCH.
@@ -39,6 +47,7 @@ TSR_KIND(ADD);
 TSR_KIND(MUL);
 TSR_KIND(SCALE);
 TSR_KIND(UNARY);
+TSR_KIND(FILL);
 
 namespace tsr {
 
@@ -225,6 +234,40 @@ uint32_t tile_lines(const ew_op & e, const ew_tile & t) {
 
 // Both the op's deps and ring deps (without DMA tickets): fold to <= 2 with group (SYNC NOPs).
 deps first_deps_slow(deps dd, deps rr) { return kf::fold_deps(dd, rr); }
+
+namespace {
+
+// ---------------------------------------------------------------------------------------------
+// FILL
+// ---------------------------------------------------------------------------------------------
+namespace fl = opl::fill;
+
+[[gnu::noinline, gnu::cold]] ticket fill_run(const uint32_t * w, const kind_plan & kp, deps d, kind_ctx & ctx) {
+    const uint32_t pf = ctx.push_flags;
+    const dram dst = from_handle(w[fl::DST]);
+    const uint32_t ds = w[fl::DST_STRIDE], n = w[fl::N], rows = w[fl::ROWS];
+    const uint32_t L = kp.row_lines, t = kp.tile_rows;
+    deps rd{};
+    const spm B = alloc_g(*ctx.ring, kp.scratch_lines, &rd);
+    if (!valid(B)) return ctx.fail(opl::RET_SCRATCH);
+    sreg_set(true, ctx, S_A, w[fl::VALUE], pf);
+    vop_f f{};
+    f.cmode = VOP_CMODE_SREG;
+    f.func = VOP_FUNC_SETC;
+    f.si = S_A;
+    f.d = B.line;
+    f.m = n;
+    f.rows = t;
+    f.d_stride = L;
+    const ticket v = push_g(kf::vop_fast(f), rd, pf);
+    ticket last{};
+    for (uint32_t r0 = 0; r0 < rows; r0 += t)
+        last = store_rows(B, dst, ds, L, r0, min_u(t, rows - r0), r0 == 0u ? first_deps(d, deps{v}) : deps{}, pf);
+    ctx.ring->release(B, last);
+    return last;
+}
+
+}  // namespace
 
 namespace {
 
@@ -484,6 +527,15 @@ ticket kind_scale(const volatile uint32_t * a, uint32_t n_args, uint32_t kflags,
     const uint32_t t = kind_scale_fast(a, kflags, d, ctx);
     if (t != ek::NOT_FAST) return ticket{t};
     return ek::scale_general(a, n_args, kflags, d, ctx);
+}
+
+ticket kind_fill(const volatile uint32_t * a, uint32_t n_args, uint32_t kflags, deps d, kind_ctx & ctx) {
+    uint32_t w[opl::fill::NARGS];
+    for (uint32_t i = 0; i < opl::fill::NARGS; ++i) w[i] = a[i];
+    if (kflags != 0u) return ctx.fail(opl::RET_BAD_RECORD);
+    kind_plan kp{};
+    if (!plan_fill(w, n_args, ctx.pl, &kp)) return ctx.fail(kp.status);
+    return ek::fill_run(w, kp, d, ctx);
 }
 
 ticket kind_unary(const volatile uint32_t * a, uint32_t n_args, uint32_t kflags, deps d, kind_ctx & ctx) {

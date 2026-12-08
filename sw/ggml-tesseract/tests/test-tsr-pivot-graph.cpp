@@ -273,12 +273,12 @@ static void build_gemma(gemma_graph & gg, int layers, int64_t T) {
 // ---- Qwen3.8 27B ---------------------------------------------------------------------------------------------------
 struct qwen_dims {
     int64_t E = 5120, S = 128, HK = 16, HV = 48, DC = 4, FF = 17408, HQ = 24, HKV = 4, D = 256, KV = 512;
-    int64_t zero_rows = 1;       // the cells build_rs zeroes: 1 for a new sequence, 0 (an empty view) when the sequence goes on
+    int64_t zero_rows = 1;       // the cells build_rs clears: 1 for a new sequence, 0 (an empty view) when the sequence goes on
     int64_t C() const { return 2 * S * HK + S * HV; }       // the conv channels: q, k and v of the recurrence
 };
 
 struct qwen_gdn_nodes {
-    ggml_tensor *qkv, *alpha, *beta, *z, *conv, *silu, *gdn, *gather, *cpy_state, *cpy_conv, *scale_zero_s, *scale_zero_r, *out, *attn_res,
+    ggml_tensor *qkv, *alpha, *beta, *z, *conv, *silu, *gdn, *gather, *cpy_state, *cpy_conv, *fill_zero_s, *fill_zero_r, *out, *attn_res,
                 *ffn_gate, *ffn_up, *ffn_down, *l_out;
 };
 
@@ -289,13 +289,13 @@ static qwen_gdn_nodes qwen_gdn_layer(gctx & g, const qwen_dims & d, ggml_tensor 
     auto F = [&](int64_t n0, const char * nm) { return g.f32(n0, 1, nm); };
     ggml_tensor * an = norm_mul(g, inp, F(d.E, "attn_norm.w"), "attn_norm", il);
     g.expand(an);
-    // the conv state: zero the cell, gather it
+    // the conv state: clear the cell, gather it
     const int64_t C = d.C(), cells = 4, conv_size = (d.DC - 1) * C;
     ggml_tensor * cache_r = g.f32(conv_size, cells, "cache_r_l");
     ggml_format_name(cache_r, "cache_r_l%d", il);
-    ggml_tensor * cell_r = ggml_view_2d(c, cache_r, conv_size, d.zero_rows, cache_r->nb[1], 0);
-    n.scale_zero_r = ggml_scale_inplace(c, cell_r, 0.0f);
-    g.expand(n.scale_zero_r);
+    ggml_tensor * cell_r = ggml_view_1d(c, cache_r, conv_size * d.zero_rows, 0);       // llama.cpp's build_rs: a one-dimensional view, empty when no cell is cleared
+    n.fill_zero_r = ggml_fill_inplace(c, cell_r, 0.0f);
+    g.expand(n.fill_zero_r);
     ggml_tensor * gr = ggml_get_rows(c, ggml_reshape_2d(c, cache_r, conv_size, cells), rs_idx);
     ggml_tensor * conv_states = ggml_reshape_3d(c, ggml_view_2d(c, gr, conv_size, 1, gr->nb[1], 0), d.DC - 1, C, 1);
     n.qkv = ggml_mul_mat(c, W(d.E, C, "attn_qkv.weight"), an);
@@ -307,13 +307,13 @@ static qwen_gdn_nodes qwen_gdn_layer(gctx & g, const qwen_dims & d, ggml_tensor 
     ggml_tensor * cell_r2 = ggml_view_1d(c, cache_r, conv_size, 0);
     n.cpy_conv = ggml_cpy(c, last, cell_r2);
     g.expand(n.cpy_conv);
-    // the recurrent state: zero, gather
+    // the recurrent state: clear, gather
     const int64_t SD = d.S * d.S * d.HV;
     ggml_tensor * cache_s = g.f32(SD, cells, "cache_s_l");
     ggml_format_name(cache_s, "cache_s_l%d", il);
-    ggml_tensor * cell_s = ggml_view_2d(c, cache_s, SD, d.zero_rows, cache_s->nb[1], 0);
-    n.scale_zero_s = ggml_scale_inplace(c, cell_s, 0.0f);
-    g.expand(n.scale_zero_s);
+    ggml_tensor * cell_s = ggml_view_1d(c, cache_s, SD * d.zero_rows, 0);
+    n.fill_zero_s = ggml_fill_inplace(c, cell_s, 0.0f);
+    g.expand(n.fill_zero_s);
     n.gather = ggml_get_rows(c, ggml_reshape_2d(c, cache_s, SD, cells), rs_idx);
     ggml_tensor * taps = F(d.DC, "ssm_conv1d.w");
     taps = g.f32(d.DC, C, "ssm_conv1d.weight");
@@ -571,12 +571,12 @@ static void test_units() {
         // the state gather and the state CPY are absorbed by the record: units of no cost
         const int u_g = unit_of(h, qorig, n.gather), u_c = unit_of(h, qorig, n.cpy_state);
         CHECK(h.units[(size_t) u_g].body == 0 && h.units[(size_t) u_g].issue == 0 && h.units[(size_t) u_c].body == 0 && h.units[(size_t) u_c].issue == 0);
-        for (const ggml_tensor * z : { n.scale_zero_s, n.scale_zero_r }) {              // zeroing a cell: free, rows or no rows
+        for (const ggml_tensor * z : { n.fill_zero_s, n.fill_zero_r }) {              // clearing a cell: free, rows or no rows
             const tsr_pivot_unit & zu = h.units[(size_t) unit_of(h, qorig, z)];
             CHECK(zu.cls == TSR_PIVOT_GLUE && zu.body == 0 && zu.issue == 0);
         }
-        // the state caches keep their order: zero the cell, gather, the recurrence, the copy back
-        CHECK(has_pred(h, u_g, unit_of(h, qorig, n.scale_zero_s)) && has_pred(h, u_gdn, u_g) && has_pred(h, u_c, u_gdn));
+        // the state caches keep their order: clear the cell, gather, the recurrence, the copy back
+        CHECK(has_pred(h, u_g, unit_of(h, qorig, n.fill_zero_s)) && has_pred(h, u_gdn, u_g) && has_pred(h, u_c, u_gdn));
         // the SSM_CONV's state CPY comes first, no source says so
         CHECK(has_pred(h, u_conv, unit_of(h, qorig, n.cpy_conv)));
         CHECK(h.units[(size_t) unit_of(h, qorig, n.z)].cls == TSR_PIVOT_MVM);
@@ -709,9 +709,9 @@ static void test_moves_qwen(int64_t T) {
     const ggml_cgraph * cg = qg.g.gf;
     for (const qwen_gdn_nodes & n : qg.L) {
         CHECK(node_index(cg, n.z) < node_index(cg, n.gdn));                         // the z product runs under the recurrence
-        CHECK(node_index(cg, n.scale_zero_s) < node_index(cg, n.gather) && node_index(cg, n.gather) < node_index(cg, n.gdn) &&
+        CHECK(node_index(cg, n.fill_zero_s) < node_index(cg, n.gather) && node_index(cg, n.gather) < node_index(cg, n.gdn) &&
               node_index(cg, n.gdn) < node_index(cg, n.cpy_state));
-        CHECK(node_index(cg, n.scale_zero_r) < node_index(cg, n.cpy_conv) && node_index(cg, n.cpy_conv) < node_index(cg, n.conv));
+        CHECK(node_index(cg, n.fill_zero_r) < node_index(cg, n.cpy_conv) && node_index(cg, n.cpy_conv) < node_index(cg, n.conv));
         CHECK(node_index(cg, n.conv) + 1 == node_index(cg, n.silu) ||
               (node_index(cg, n.conv) < node_index(cg, n.silu) && node_index(cg, n.silu) - node_index(cg, n.conv) <= 1));
         CHECK(node_index(cg, n.alpha) < node_index(cg, n.gdn) && node_index(cg, n.beta) < node_index(cg, n.gdn));
@@ -838,7 +838,7 @@ static void gdn_state_graph(gctx & g, int64_t T, int64_t ns, int64_t K, int64_t 
     ggml_tensor * dst = ggml_view_3d(c, cache, D, ns, nw, cache->nb[1], (size_t) mem * cache->nb[1], 0);
     ggml_tensor * cpy = ggml_cpy(c, src, dst);
     ggml_tensor * out = ggml_scale(c, ggml_view_2d(c, gdn, S * H, T * ns, gdn->nb[1], 0), 1.0f);
-    g.expand(ggml_scale_inplace(c, ggml_view_2d(c, cache, D, 0, cache->nb[1], 0), 0.0f));
+    g.expand(ggml_fill_inplace(c, ggml_view_1d(c, cache, 0, 0), 0.0f));
     g.expand(gather);
     g.expand(cpy_extra);
     g.expand(cpy);
@@ -945,7 +945,7 @@ static void test_token_independence() {
             if (ref_qu.empty()) ref_qu = rep.graph.units; else CHECK(units_equal(rep.graph.units, ref_qu));
         }
     }
-    // whether the zeroing SCALEs of the state caches have rows depends on the batch, not on the graph: the same permutation
+    // whether the clearing FILLs of the state caches have rows depends on the batch, not on the graph: the same permutation
     {
         std::vector<int> ref;
         std::vector<std::string> ref_moves;
@@ -958,7 +958,7 @@ static void test_token_independence() {
                 tsr_pivot_report rep;
                 tsr_pivot_optimize(qg.g.gf, card_dev(), tsr_pivot_params(), &rep);
                 CHECK(rep.applied);
-                const bool is_empty = ggml_is_empty(qg.L[0].scale_zero_s);
+                const bool is_empty = ggml_is_empty(qg.L[0].fill_zero_s);
                 CHECK(is_empty == (zero == 0));
                 if (ref.empty()) {
                     ref = rep.node_order;

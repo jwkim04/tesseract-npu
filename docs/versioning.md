@@ -229,12 +229,13 @@ The argument words of each kind are in [SW](design/06-software-verification.md) 
 | 0x1F | MUL_MAT_ID | 1 | `k_moe.cpp` | Matrix product against the experts that the ids of each token select, with an optional per-expert scale (SW-62). |
 | 0x20 | MUL_MAT_BEGIN | 1 | `k_mulmat.cpp` | A MUL_MAT of one T-tile up to its MVM. Its ST is the one of its MUL_MAT_END, so the records between them run under the MVM (SW-90). |
 | 0x21 | MUL_MAT_END | 1 | `k_mulmat.cpp` | The ST of the y rows of a MUL_MAT_BEGIN, after its MVM. |
+| 0x22 | FILL | 1 | `k_elem.cpp` | Stores one f32 word into every element of f32 rows, without reading them (SW-109). |
 | 0x2D | SOFTPLUS | 1 | `gdn_kinds.cpp` | log(1 + exp(x)) of the gate tensors of a Gated DeltaNet layer (SW §7.10, SW-69). |
 | 0x2E | SSM_CONV | 1 | `gdn_kinds.cpp` | The causal convolution of a Gated DeltaNet layer with its rolling state, optionally followed by SILU (SW-68). |
 | 0x2F | GATED_DELTA_NET | 2 | `gdn_kinds.cpp` | The delta-rule recurrence of a Gated DeltaNet layer (SW-67). On a device with `CAPS` bit 8 it uses the fused path (SW-78). |
 
-Kind numbers 0x22 to 0x2C are unassigned and 0x30 to 0x3F are test kinds. The signature of this
-table (23 kinds) is `0x249c`.
+Kind numbers 0x23 to 0x2C are unassigned and 0x30 to 0x3F are test kinds. The signature of this
+table (24 kinds) is `0xb995`.
 
 ## Releases
 
@@ -246,7 +247,8 @@ For a Basis release:
 
 1. Set `TSR_BASIS_VERSION_MAJOR`, `_MINOR` and `_PATCH` in `sw/ctrl/include/tsr/version.h`.
 2. In `CHANGELOG.md`, move the entries under "Unreleased" to a section for the new version.
-3. Build, run `ctest -LE slow`, and run `tsr-selftest --device sim`.
+3. Build, run `ctest -LE slow`, and run `tsr-selftest --device sim`. Update the example output at the top of this
+   page (image id, Basis version, kind count and signature) from the `tsr-elf` output of the release image.
 4. Commit, then `git tag -a basis-vX.Y.Z -m "Tesseract Basis X.Y.Z"` and push the tag.
 
 The ABI and the kind revisions are not part of this step. Their authors change them in the commit

@@ -250,6 +250,12 @@ void tsr_opl_builder::kind_ranges(uint32_t kind, const uint32_t * a, uint64_t au
             wr.push_back(tsr_rows_of(a[u::DST], a[u::ROWS], a[u::DST_STRIDE], L));
             return;
         }
+        case opl::K_FILL: {
+            // no source: the store is the whole of the record's hazard (a WAR / WAW with the records before it)
+            namespace f = opl::fill;
+            wr.push_back(tsr_rows_of(a[f::DST], a[f::ROWS], a[f::DST_STRIDE], tsr_f32_lines(a[f::N])));
+            return;
+        }
         case opl::K_MOE_ROUTE: {
             // reads the logits rows; writes the first line of each ids row and the packed weights (SW §7.5)
             namespace r = opl::moer;

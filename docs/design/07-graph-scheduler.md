@@ -293,7 +293,7 @@ refuses (§6.1 to §6.5). A later graph of the same structure takes the order of
 ### 6.1 Nodes and units
 
 A compute node is a node with the COMPUTE flag that is not a no-op (NONE, VIEW, RESHAPE, PERMUTE, TRANSPOSE).
-Emptiness is not looked at. Whether a node has rows depends on the batch: the in-place SCALE that zeroes the
+Emptiness is not looked at. Whether a node has rows depends on the batch: the in-place FILL that clears the
 recurrent-state cell of a new sequence has no rows when the sequence goes on. The units, and so the order, must
 not depend on the batch (§7.2).
 
@@ -321,7 +321,7 @@ larger one, as the core requires.
   state CPYs of an SSM_CONV are separate units; their order is kept by the constraints of §6.3 (`tsr_gdn_state_shape`
   and `tsr_conv_group_shape` find the nodes). The gather and the state CPYs cost nothing: the builder folds them
   into the record of the node that uses the state.
-- State plumbing. An in-place SCALE or a CPY into a view of a leaf (the recurrent-state caches) costs nothing,
+- State plumbing. An in-place FILL or SCALE, or a CPY, into a view of a leaf (the recurrent-state caches) costs nothing,
   with rows or without. So does the GET_ROWS behind the state operand of a GATED_DELTA_NET, whether or not the
   builder absorbs it: that depends on the batch (the number of sequences, the snapshot slots, extra states).
 
@@ -338,7 +338,7 @@ ggml orders some nodes only through a buffer, not through a source. For every ba
 writes through a view or in place, all compute nodes that read it (through a source, or through a view) or write
 it keep their original relative order. That covers the KV cache planes (SET_ROWS writes a view, FLASH_ATTN reads
 a view; the builder gives the FLASH_ATTN its FA_NEW word only when the SET_ROWS_KV came first, AT §6.6 rule 7), the
-recurrent state caches (SCALE of a cell, GET_ROWS, GATED_DELTA_NET, CPY) and in-place ops. Each chain gives an edge
+recurrent state caches (FILL of a cell, GET_ROWS, GATED_DELTA_NET, CPY) and in-place ops. Each chain gives an edge
 from each node to the next one in the chain. Two reads of one written buffer keep their order too; the rule is
 conservative.
 

@@ -13,7 +13,7 @@
 //     first and the last is one unit.
 //   - no-op nodes (VIEW, RESHAPE, PERMUTE, TRANSPOSE, NONE, nodes without the COMPUTE flag) join the unit of the next compute node
 //     in the original order; the last run joins the unit before it. A node with no rows is a compute node like any other: whether
-//     it has rows depends on the batch (build_rs zeroes the cell of a new sequence with an in-place SCALE that has no rows when the
+//     it has rows depends on the batch (build_rs clears the cell of a new sequence with an in-place FILL that has no rows when the
 //     sequence goes on), and the units must not.
 // Because every unit is an interval of the original order, an edge between nodes (the producer comes first) is an edge from a
 // smaller unit to a larger one, as the core requires.
@@ -22,7 +22,7 @@
 // orders some nodes only through a buffer, not through a source. All nodes that read or write views of one base tensor which a
 // compute node writes through a view or in place keep their original relative order: the KV cache planes (SET_ROWS writes a
 // view, FLASH_ATTN reads a view; the builder gives the FLASH_ATTN its FA_NEW word only when the SET_ROWS_KV came first), the
-// recurrent state caches (SCALE of a cell, GET_ROWS, GATED_DELTA_NET, CPY), the in-place ops. The state CPYs of an
+// recurrent state caches (FILL of a cell, GET_ROWS, GATED_DELTA_NET, CPY), the in-place ops. The state CPYs of an
 // SSM_CONV group also stay in front of it, as the builder requires (tsr_conv_group_shape).
 // A split whose first node is a MUL_MAT_ID keeps it there: llama.cpp's expert-copy callback reads the first node of a split.
 //

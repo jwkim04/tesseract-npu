@@ -28,6 +28,8 @@
 //                       ACC_DST, per-token addend rows, dense and strided y rows); the outputs are MUL_MAT's
 //         MUL_MAT_ID    the gate-up form (x shared by the slots, Q4_K) and the down form (x per slot, Q8_0, scale table)
 //         SOFTPLUS, SSM_CONV, GATED_DELTA_NET   small fixed records (SW §7.10)
+//         FILL          a state cell row, a decode row, one word, strided rows, a two-tile op; values 0, 1.0, -0, a NaN with a
+//                       payload and an infinity (a raw store)
 //       GATED_DELTA_NET has two paths (SW-78), chosen from CAPS, so its table has two rows. The default row is the run
 //       on the simulator's CAPS (bit 8, the fused GDN op: S_v 64 and above take the fused path); the row marked
 //       "composed" is a second run on a simulator whose CAPS lacks bit 8, which takes the composition for every S_v.
@@ -132,6 +134,8 @@ const char * const WATCH[] = {
     "get_rows_general(", "cpy_general(", "set_rows_any(", "mulmat_any(", "route_general(", "mmid_general(",
     // the Gated DeltaNet kinds (one general function each: they have no fast entry)
     "softplus_run(", "sconv_run(", "gdn_run(",
+    // FILL: one general function, no fast entry
+    "fill_run(",
     // GATED_DELTA_NET's token block pipeline (the fused path, SW-70) and the two token steps of the head by head
     // pipeline (SW-78): the composition and the fused GDN op
     "gdn_run_tok(", "gdn_step_composed(", "gdn_step_fused(",
@@ -969,6 +973,28 @@ void corpus_moe(launch_ctx & c) {
     }
 }
 
+// FILL (SW §7.5): the dst rows hold 0xA5 bytes before the launch (run()), so a store that read the old content or skipped a word
+// would show in the digest. One general function (no fast entry).
+void corpus_fill(launch_ctx & c) {
+    struct fc { const char * what; uint32_t n, rows, pad, value; };
+    static const fc fills[] = {
+        { "FILL 24576 (a conv state cell), 0", 24576, 1, 0, 0x00000000u },
+        { "FILL 896, 1.0", 896, 1, 0, 0x3F800000u },
+        { "FILL 1 word, -0", 1, 1, 0, 0x80000000u },
+        { "FILL 100 x 5, strided, NaN with a payload", 100, 5, 2, 0x7FC00123u },
+        { "FILL 3200 x 200, two tiles, -inf", 3200, 200, 0, 0xFF800000u },
+    };
+    for (const fc & q : fills) {
+        const uint32_t l = L16(q.n), ds = l + q.pad;
+        const uint32_t dst = c.take(uint64_t(q.rows) * ds);
+        opl::writer w(opl::F_STOP_ON_ERROR, 0x4649u);
+        w.add_fill(opl::fill_args{ dst, ds, q.n, q.rows, q.value });
+        std::vector<region> out;
+        rows_region(out, dst, q.rows, ds, l);
+        run(c, opl::K_FILL, q.what, w, out, true, general_path("fill_run("));
+    }
+}
+
 // The Gated DeltaNet kinds (SW §7.10): small fixed records; inputs are integers times powers of two, so
 // the digests do not depend on libm either (the kinds use the VU's own functions).
 void corpus_gdn(launch_ctx & c, bool fused_dev, bool extras) {
@@ -1403,6 +1429,8 @@ int main(int argc, char ** argv) {
         corpus_gdn(c, true, true);
         c.r = corpus_base;
         corpus_mulmat_split(c);
+        c.r = corpus_base;
+        corpus_fill(c);
     });
     // The composed path of GATED_DELTA_NET (SW-78): a simulator without CAPS bit 8, the same PRNG state, the corpus of
     // revision 1. Its softplus / ssm_conv digests are the default run's and are not recorded.

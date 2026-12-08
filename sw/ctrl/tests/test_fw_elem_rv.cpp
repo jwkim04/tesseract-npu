@@ -1,5 +1,5 @@
 // test_fw_elem_rv.cpp — fw_elem_rv*: the element-wise and row kinds ADD, MUL, SCALE, GLU, UNARY,
-// CPY, GET_ROWS (sw/ctrl/kernels/k_elem.cpp, k_glu.cpp, k_rows.cpp; docs/design/06-software-
+// FILL, CPY, GET_ROWS (sw/ctrl/kernels/k_elem.cpp, k_glu.cpp, k_rows.cpp; docs/design/06-software-
 // verification.md "SW" §7.2, §7.5) in the RISC-V image on tsr_rv, launched through the `graph`
 // executor with op lists (SW §10.2 "fw_kernels_rv": per kind, 8 schedules, race fatal, outputs
 // bit-exact against the references).
@@ -18,6 +18,8 @@
 //                  fallback (no room beside a live tile);
 //         special  NaN (payloads, signs), +-inf, +-0, subnormals, FLT_MAX, the GELU16 clamps and
 //                  the TANH small path in every element-wise kind (VU §4.1 rules).
+//       FILL (0x22) is in every suite: state-cell shapes, value forms (NaN payloads, -0, subnormals: a raw store), strided
+//       rows, tiles, a RAW and a WAW neighbour; its dst rows hold random data before the op, which it must not read.
 //       Every dst row is compared bit for bit with sw/ctrl/ref/elem_ref.cpp applied to the same DRAM
 //       in list order; DONE must be OK / RET 0; the SW §4.7 observables (per-unit op streams, the
 //       RISC-V SPM store stream, the final written DRAM and SPM state, DONE r0-r6) must be equal
@@ -216,6 +218,20 @@ int unary(suite & s, uint32_t func, uint32_t n, uint32_t rows, uint32_t pad = 0,
     const uint32_t hd = output(s, L16(n), rows, pad, &ds);
     return add_op(s, opl::K_UNARY, {hd, ds, hs, ss, n, rows, func}, region{hd, rows, ds, L16(n)}, deps, what);
 }
+// FILL: rows x n words of `value` (bits). The dst rows hold data before the op, as an old state cell does (random, specials in the
+// special suite, and raw bits beyond n): the store must not read them. onto >= 0: the dst is that op's dst rows (WAW, dep).
+int fill_op(suite & s, uint32_t n, uint32_t rows, uint32_t value, uint32_t pad = 0, int onto = -1, const char * what = "") {
+    uint32_t ds, hd;
+    std::vector<uint32_t> deps;
+    if (onto >= 0) {
+        hd = s.ops[size_t(onto)].out.h;
+        ds = s.ops[size_t(onto)].out.stride;
+        deps.push_back(uint32_t(onto));
+    } else {
+        hd = input(s, n, rows, pad, &ds);
+    }
+    return add_op(s, opl::K_FILL, {hd, ds, n, rows, value}, region{hd, rows, ds, L16(n)}, deps, what);
+}
 int cpy(suite & s, uint32_t rl, uint32_t rows, uint32_t s_pad = 0, uint32_t d_pad = 0, int from = -1, const char * what = "") {
     uint32_t ss, ds, hs;
     std::vector<uint32_t> deps;
@@ -333,6 +349,7 @@ const char * kind_name(uint32_t k) {
         case opl::K_GET_ROWS: return "GET_ROWS";
         case opl::K_CPY: return "CPY";
         case opl::K_UNARY: return "UNARY";
+        case opl::K_FILL: return "FILL";
         default: return "?";
     }
 }
@@ -468,6 +485,17 @@ suite suite_decode() {
     for (uint32_t f = 0; f <= un::FUNC_MAX; ++f) unary(s, f, 896 + 16u * f + f, 1, 0, -1, "unary");
     cpy(s, 56, 1, 0, 0, -1, "CPY 0.5B row");
     cpy(s, 240, 1, 0, 0, q05 >= 0 ? -1 : -1, "CPY 12B row");
+    // FILL: the state cell of a Gated DeltaNet layer (Qwen3.5 9B: conv state 3 x 8192, state 32 heads x 128 x 128), the value
+    // forms, and the order against the neighbours (a reader after it, a writer before it).
+    fill_op(s, 24576, 1, 0u, 0, -1, "FILL conv state cell, 0");
+    fill_op(s, 524288, 1, 0u, 0, -1, "FILL GDN state cell, 0 (32,768 lines)");
+    fill_op(s, 896, 1, 0x3F800000u, 0, -1, "FILL 1.0");
+    fill_op(s, 896, 1, 0x7FC00123u, 0, -1, "FILL NaN with a payload");
+    const int fl = fill_op(s, 1000, 1, 0xC0490FDBu, 0, -1, "FILL -pi, chain head");
+    const int fa = ew(s, K_ADD, 1000, 1, 1, false, 0, 0, 0, false, fl, "ADD after a FILL (RAW)");
+    fill_op(s, 1000, 1, 0u, 0, fa, "FILL after an ADD (WAW)");
+    fill_op(s, 16, 1, 0x80000000u, 0, -1, "FILL -0, one line");
+    fill_op(s, 1, 1, 0x3F800000u, 0, -1, "FILL one word (tail zeroed)");
     get_rows(s, 56, 7, {5}, 0, 0, "GET_ROWS 0.5B inp_out_ids");
     get_rows(s, 320, 3, {0}, 0, 0, "GET_ROWS 32B");
     get_rows(s, 240, 4, {3}, 2, 0, "GET_ROWS 12B (src stride 242)");
@@ -506,6 +534,10 @@ suite suite_prefill() {
     glu(s, gl::GEGLU16, 15360, 8, 0, "12B GEGLU16 T = 8");
     glu(s, gl::GEGLU, 100, 50, 2, "GEGLU strided");
     for (uint32_t f = 0; f <= un::FUNC_MAX; ++f) unary(s, f, 33 + 50u * f, 40 + f, f & 1u, -1, "unary rows");
+    fill_op(s, 56 * 16, 512, 0x3F800000u, 0, -1, "FILL dense 512 rows");
+    fill_op(s, 300, 33, 0xBF800000u, 3, -1, "FILL strided rows");
+    fill_op(s, 17, 70, 0x00000001u, 1, -1, "FILL n = 17 strided, a subnormal");
+    fill_op(s, 3000 * 16, 40, 0x7F800000u, 0, -1, "FILL 40 rows of 3,000 lines: tiles");
     cpy(s, 56, 512, 0, 0, -1, "CPY dense 512 rows (merged)");
     cpy(s, 13, 40, 3, 1, -1, "CPY strided");
     cpy(s, 7, 9, 0, 2, -1, "CPY dst strided");
@@ -535,6 +567,11 @@ suite suite_small() {
     scale(s, 896, 70, 3.0f, 1.0f, 0, -1, "SCALE 3 tiles");
     glu(s, gl::GEGLU16, 896, 40, 0, "GLU 3 tiles");
     unary(s, un::SILU, 896, 70, 1, -1, "UNARY strided, 3 tiles");
+    fill_op(s, 896, 100, 0x40000000u, 0, -1, "FILL rows form, tiles of the half budget");
+    fill_op(s, 16000, 7, 0x3F000000u, 0, -1, "FILL 7 rows of 1,000 lines");
+    fill_op(s, 16u * 1625u, 1, 0xFF800000u, 0, -1, "FILL one row of 1,625 lines (fits half)");
+    fill_op(s, 16u * 2000u, 3, 0x7FC00000u, 1, -1, "FILL rows of 2,000 lines (single buffer), strided");
+    fill_op(s, 896, 70, 0u, 1, -1, "FILL strided, 3 tiles");
     cpy(s, 1000, 7, 0, 0, -1, "CPY merged 7,000 lines: chunks of 1,688");
     cpy(s, 3000, 2, 1, 1, -1, "CPY strided rows of 3,000 lines: chunked");
     cpy(s, 500, 9, 1, 0, -1, "CPY strided 3 rows per tile");
@@ -560,6 +597,9 @@ suite suite_special() {
     for (uint32_t v = 0; v <= gl::VARIANT_MAX; ++v) glu(s, v, 1000, 3, 0, "GLU specials");
     for (uint32_t f = 0; f <= un::FUNC_MAX; ++f) unary(s, f, 1000, 3, 0, -1, "UNARY specials");
     cpy(s, 63, 3, 0, 0, -1, "CPY specials (bits)");
+    for (uint32_t v : {0x7FC00000u, 0xFFC00001u, 0x7F800001u, 0x7FFFFFFFu, 0xFFFFFFFFu, 0x80000000u, 0x00000001u, 0x807FFFFFu,
+                       0x7F800000u, 0xFF800000u, 0x7F7FFFFFu})
+        fill_op(s, 1000, 3, v, 0, -1, "FILL specials (raw bits)");
     return s;
 }
 
@@ -682,6 +722,12 @@ int errors_main() {
         {"SCALE kind flags (fast shape)", [&](suite & s) { good(s); scale(s, 64, 1, 2.0f, 0.0f); s.ops.back().kflags = 0x80; }, BAD, 0},
         {"GLU variant 3", [&](suite & s) { good(s); glu(s, 0, 64, 1); patch(s, gl::VARIANT, 3); }, BAD, 0},
         {"UNARY func 6", [&](suite & s) { good(s); unary(s, 0, 64, 1); patch(s, un::FUNC, 6); }, BAD, 0},
+        {"FILL n = 0", [&](suite & s) { good(s); fill_op(s, 64, 1, 0u); patch(s, opl::fill::N, 0); }, BAD, 0},
+        {"FILL rows = 0", [&](suite & s) { good(s); fill_op(s, 64, 1, 0u); patch(s, opl::fill::ROWS, 0); }, BAD, 0},
+        {"FILL kind flags", [&](suite & s) { good(s); fill_op(s, 64, 1, 0u); s.ops.back().kflags = 1; }, BAD, 0},
+        {"FILL overlapping dst rows", [&](suite & s) { good(s); fill_op(s, 64, 2, 0u); patch(s, opl::fill::DST_STRIDE, 3); }, BAD, 0},
+        {"FILL n > 1,048,560", [&](suite & s) { good(s); fill_op(s, 64, 1, 0u); patch(s, opl::fill::N, 0x100000u); }, BAD, 0},
+        {"FILL row larger than the ring (SCRATCH)", [&](suite & s) { good(s); fill_op(s, 16u * 3900u, 1, 0u); }, SCR, 0},
         {"CPY row lines 0", [&](suite & s) { good(s); cpy(s, 4, 1); patch(s, opl::cpy::ROW_LINES, 0); }, BAD, 0},
         {"CPY merged beyond beat[27:0]", [&](suite & s) { good(s); cpy(s, 4, 1); patch(s, opl::cpy::ROWS, 0x08000000u); patch(s, opl::cpy::ROW_LINES, 4); }, BAD, 0},
         {"GET_ROWS ids misaligned", [&](suite & s) { good(s); get_rows(s, 4, 4, {1}); patch(s, opl::getrows::IDS, 2); }, BAD, 0},

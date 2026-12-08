@@ -133,6 +133,7 @@ const std::vector<kind_spec> & kind_specs() {
         { opl::K_MOE_ROUTE, { "LOGITS:h", "LOGITS_STRIDE:s", "IDS:h", "IDS_STRIDE:s", "W:h", "N_EXPERT:n", "N_USED:n", "T:n", "FLAGS:x" } },
         { opl::K_MUL_MAT_BEGIN, { "X:h", "X_STRIDE:s", "Y:h", "Y_STRIDE:s", "W_OFF:b", "FMT:n", "N:n", "K:n", "T:n", "ADD:h", "ADD_STRIDE:s", "FLAGS:x" } },
         { opl::K_MUL_MAT_END, { "BEGIN:n" } },
+        { opl::K_FILL, { "DST:h", "DST_STRIDE:s", "N:n", "ROWS:n", "VALUE:f" } },
         { opl::K_MUL_MAT_ID, { "DST:h", "DST_STRIDE:s", "X:h", "X_SLOT_STRIDE:s", "X_TOK_STRIDE:s", "IDS:h", "IDS_STRIDE:n", "W_OFF:b", "EXP_STRIDE:b", "FMT:n", "N:n", "K:n", "T:n", "N_USED:n", "N_EXPERT:n", "SCALE:h", "FLAGS:x" } },
         { opl::K_SOFTPLUS, { "DST:h", "DST_STRIDE:s", "SRC:h", "SRC_STRIDE:s", "N:n", "ROWS:n" } },
         { opl::K_SSM_CONV, { "DST:h", "DST_TOKEN_STRIDE:s", "X:h", "X_TOKEN_STRIDE:s", "STATE_IN:h", "STATE_OUT:h", "W:h", "N_CH:n", "D_CONV:n", "N_TOKENS:n", "N_SEQS:n", "FLAGS:x" } },

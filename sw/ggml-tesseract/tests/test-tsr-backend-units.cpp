@@ -1016,6 +1016,11 @@ static void test_kind_ranges() {
     CHECK(rd[0].ch == 1 && rd[0].lo == a0 && rd[0].hi == a0 + 8 * 7 * 64 && rd[0].row == 0);
     CHECK(rd[1].ch == 1 && rd[1].lo == b0 && rd[1].hi == b0 + 7 * 64);
     CHECK(wr[0].ch == 2 && wr[0].lo == d0 && wr[0].hi == d0 + 8 * 7 * 64);
+    // FILL: no source, the rows of the destination (n = 100: 7 lines, 3 rows at a stride of 9 lines) are the only range
+    opl::put_args(opl::fill_args{ D, 9, 100, 3, 0 }, w);
+    b.kind_ranges(opl::K_FILL, w, 0, rd, wr);
+    CHECK(rd.empty() && wr.size() == 1);
+    if (wr.size() == 1) CHECK(wr[0].ch == 2 && wr[0].lo == d0 && wr[0].hi == d0 + 2 * 9 * 64 + 7 * 64 && wr[0].row == 7 * 64 && wr[0].stride == 9 * 64);
     // MUL by per-row scalars (FLAG_B_SCALAR, period 40 >= 20 rows: words 0..19 = 2 lines)
     opl::put_args(opl::ew_args{ D, 7, A, 7, B, 0, 100, 20, 40, opl::ew::FLAG_B_SCALAR }, w);
     b.kind_ranges(opl::K_MUL, w, 0, rd, wr);
@@ -2279,7 +2284,7 @@ static void test_gdn_state_cell() {
             ggml_build_forward_expand(graph, sc);
         }
         if (ex.clash) {                                   // a node writing the cell between the gather and the copy
-            ggml_tensor * w = ggml_scale_inplace(c->ctx, ggml_view_1d(c->ctx, cache, D, (size_t) sh.head * cache->nb[1]), 0.0f);
+            ggml_tensor * w = ggml_fill_inplace(c->ctx, ggml_view_1d(c->ctx, cache, D, (size_t) sh.head * cache->nb[1]), 0.0f);
             ggml_build_forward_expand(graph, w);
         }
         ggml_build_forward_expand(graph, cpy);
@@ -2377,6 +2382,100 @@ static void test_gdn_state_cell() {
 //   slots, a 3D view of the cache with one group (mem_size cells) between slots, behind the gather of the sequence's state;
 //   SSM_CONV: K CPYs, slot s a view of the CONCAT's window that starts at column T - s (clamped to 0).
 // The record of a node with several slots is a chain of min(T, K) records, each the K = 1 record of its tokens.
+// FILL (SW-109): llama.cpp's build_rs clears the cell of a new sequence with an in-place FILL of a one-cell view of the cache (zero
+// rows when the sequence goes on). The record is a raw store of the value into the cell's lines; an empty view makes no record
+// and is supported; what the kind cannot store (F16, a view that ends inside a line, a tensor with no device address) is
+// refused with a reason. A cell larger than 4,096 lines is rows of 4,096 lines and a record for the rest.
+static void test_fill_lowering() {
+    fake_kv kv;
+    const tsr_build_env env = fake_env(&kv);
+    std::string why;
+    tsr_rec r;
+    namespace fl = opl::fill;
+    auto bits = [](float f) { uint32_t u; memcpy(&u, &f, 4); return u; };
+    {
+        // the conv state cell of a Qwen3.5 9B layer (3 x 8192 values) and a small one, the cell number as the view's offset
+        for (int64_t D : { 4096, 24576 }) {
+            for (int64_t head : { 0, 3 }) {
+                for (float v : { 0.0f, 1.5f, -0.0f, std::nanf("0x123") }) {
+                    gctx c;
+                    ggml_tensor * cache = c.f32(D, 8, 0x4000000, "cache_r_l0");
+                    ggml_tensor * states = ggml_reshape_2d(c.ctx, cache, D, cache->ne[1]);
+                    ggml_tensor * cell = ggml_view_1d(c.ctx, states, D, (size_t) head * states->nb[1]);
+                    ggml_tensor * f = ggml_fill_inplace(c.ctx, cell, v);
+                    CHECK(f->view_src == cache && f->op == GGML_OP_FILL);
+                    CHECK(tsr_build_supports(env, f, &why));
+                    CHECK(tsr_lower_m7(env, false, f, nullptr, &r, &why) && r.more.empty());
+                    CHECK(r.kind == opl::K_FILL && r.n_args == fl::NARGS && r.args[fl::VALUE] == bits(v));
+                    CHECK(r.args[fl::DST] == tsr_dram_handle(1, 0x4000000 + (uint64_t) head * D * 4) &&
+                          r.args[fl::N] == (uint32_t) D && r.args[fl::ROWS] == 1u && r.args[fl::DST_STRIDE] == (uint32_t) (D / 16));
+                    // the words the planner and the writer accept; the same record through the framework-free encoder
+                    tsr_kd_fill d{};
+                    d.dst = { r.args[fl::DST], r.args[fl::DST_STRIDE] };
+                    d.n = (uint32_t) D;
+                    d.rows = 1;
+                    d.value = bits(v);
+                    tsr_kenv ke;
+                    ke.cfg = env.cfg;
+                    ke.pl = env.pl;
+                    ke.num_ch = 4;
+                    tsr_rec e2;
+                    CHECK(tsr_k_fill(ke, d, &e2, &why) && e2.kind == r.kind && memcmp(e2.args, r.args, 4 * fl::NARGS) == 0);
+                }
+            }
+        }
+    }
+    {
+        // zero rows (the sequence goes on): an empty view is supported and makes no record
+        gctx c;
+        ggml_tensor * cache = c.f32(4096, 8, 0x4000000, "cache_r_l0");
+        ggml_tensor * f = ggml_fill_inplace(c.ctx, ggml_view_1d(c.ctx, cache, 0, 0), 0.0f);
+        CHECK(ggml_is_empty(f) && tsr_build_supports(env, f, &why));
+    }
+    {
+        // a recurrent state of S x S x H values (Qwen3.5 9B: 524,288, 32,768 lines): rows of 4,096 lines
+        gctx c;
+        const int64_t D = 128 * 128 * 32;
+        ggml_tensor * cache = c.f32(D, 4, 0x8000000, "cache_s_l0");
+        ggml_tensor * f = ggml_fill_inplace(c.ctx, ggml_view_1d(c.ctx, cache, D, (size_t) cache->nb[1]), 0.0f);
+        CHECK(tsr_lower_m7(env, false, f, nullptr, &r, &why) && r.more.empty());
+        CHECK(r.args[fl::N] == 65536u && r.args[fl::ROWS] == 8u && r.args[fl::DST_STRIDE] == 4096u &&
+              r.args[fl::DST] == tsr_dram_handle(1, 0x8000000 + (uint64_t) D * 4));
+        // 5 rows and a rest (an own tensor: no line rule): the rest is one more record after the rows
+        ggml_tensor * own = c.f32(5 * 65536 + 1000, 1, 0x20000000, "own");
+        ggml_tensor * g = ggml_fill(c.ctx, own, 2.0f);
+        g->data = fake_at(0x30000000);
+        CHECK(tsr_lower_m7(env, false, g, nullptr, &r, &why) && r.more.size() == 1);
+        if (r.more.size() == 1) CHECK(r.args[fl::ROWS] == 5u && r.args[fl::N] == 65536u && r.more[0].kind == opl::K_FILL &&
+              r.more[0].args[fl::N] == 1000u && r.more[0].args[fl::ROWS] == 1u &&
+              r.more[0].args[fl::DST] == r.args[fl::DST] + 5u * 4096u && r.more[0].args[fl::VALUE] == bits(2.0f));
+        CHECK(tsr_build_supports(env, g, &why));
+    }
+    {
+        // a tensor of its own (ggml_fill): any length, the allocator pads to a line
+        gctx c;
+        ggml_tensor * own = c.f32(100, 1, 0x1000, "own");
+        ggml_tensor * f = ggml_fill(c.ctx, own, -3.0f);
+        f->data = fake_at(0x2000);
+        CHECK(tsr_lower_m7(env, false, f, nullptr, &r, &why) && r.args[fl::N] == 100u && r.args[fl::ROWS] == 1u);
+        CHECK(tsr_build_supports(env, f, &why));
+    }
+    {
+        // what is refused: F16, a view that ends inside a line, a view that does not start on a line
+        gctx c;
+        ggml_tensor * h16 = ggml_new_tensor_1d(c.ctx, GGML_TYPE_F16, 64);
+        h16->data = fake_at(0x1000);
+        ggml_tensor * f16 = ggml_fill(c.ctx, h16, 1.0f);
+        f16->data = fake_at(0x2000);
+        CHECK(!tsr_build_supports(env, f16, &why) && why.find("F32") != std::string::npos);
+        ggml_tensor * cache = c.f32(1000, 8, 0x4000000, "cache_r_l0");
+        ggml_tensor * f = ggml_fill_inplace(c.ctx, ggml_view_1d(c.ctx, cache, 1000, 0), 0.0f);
+        CHECK(!tsr_build_supports(env, f, &why) && why.find("ends inside a line") != std::string::npos);
+        ggml_tensor * odd = ggml_fill_inplace(c.ctx, ggml_view_1d(c.ctx, cache, 64, 16), 0.0f);     // 16 bytes in: not a line
+        CHECK(!tsr_build_supports(env, odd, &why) && why.find("64-byte") != std::string::npos);
+    }
+}
+
 static void test_gdn_snapshots() {
     fake_kv kv;
     tsr_build_env env = fake_env(&kv);
@@ -2881,6 +2980,7 @@ int main() {
     test_supports_refusals();
     test_gdn_lowering();
     test_gdn_state_cell();
+    test_fill_lowering();
     test_gdn_snapshots();
     test_encoders_agree();
     test_kinds_parse();

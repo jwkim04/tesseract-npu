@@ -131,6 +131,14 @@ struct tsr_kd_unary {
     uint32_t func = tsr::opl::unary::SILU;
 };
 
+// FILL: `rows` rows of n f32, every word the bits `value` (a raw store: the old content is not read, so a NaN or garbage there is
+// replaced). A row is L(n) lines, the words after the n-th are 0.
+struct tsr_kd_fill {
+    tsr_k_rows dst;
+    uint32_t n = 0, rows = 0;
+    uint32_t value = 0;                   // the f32 bit pattern
+};
+
 // ROPE of T tokens, each row of n_heads heads of head_dim values (heads contiguous): the first n_dims values of every head are
 // rotated, the rest is copied.
 //   pos_src  handle of T I32 positions, line-aligned. A preload source: written before the launch, read at the start of it.
@@ -232,6 +240,7 @@ bool tsr_k_scale(const tsr_kenv & env, const tsr_kd_scale & d, tsr_rec * out, st
 bool tsr_k_rms_norm(const tsr_kenv & env, const tsr_kd_rms & d, tsr_rec * out, std::string * why);
 bool tsr_k_glu(const tsr_kenv & env, const tsr_kd_glu & d, tsr_rec * out, std::string * why);
 bool tsr_k_unary(const tsr_kenv & env, const tsr_kd_unary & d, tsr_rec * out, std::string * why);
+bool tsr_k_fill(const tsr_kenv & env, const tsr_kd_fill & d, tsr_rec * out, std::string * why);
 bool tsr_k_rope(const tsr_kenv & env, const tsr_kd_rope & d, tsr_rec * out, std::string * why);
 bool tsr_k_cpy(const tsr_kenv & env, const tsr_kd_cpy & d, tsr_rec * out, std::string * why);
 bool tsr_k_set_rows_kv(const tsr_kenv & env, const tsr_kd_set_rows & d, tsr_rec * out, std::string * why);

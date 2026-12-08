@@ -455,6 +455,7 @@ TSR_PLAN_HOT constexpr bool plan_set_rows_kv(const uint32_t * args, uint32_t n_a
 TSR_PLAN_HOT constexpr bool plan_flash_attn(const uint32_t * args, uint32_t n_args, const plan_limits & l, kind_plan * out);
 TSR_PLAN_HOT constexpr bool plan_cpy(const uint32_t * args, uint32_t n_args, const plan_limits & l, kind_plan * out);
 TSR_PLAN_HOT constexpr bool plan_unary(const uint32_t * args, uint32_t n_args, const plan_limits & l, kind_plan * out);
+TSR_PLAN_HOT constexpr bool plan_fill(const uint32_t * args, uint32_t n_args, const plan_limits & l, kind_plan * out);
 TSR_PLAN_HOT constexpr bool plan_moe_route(const uint32_t * args, uint32_t n_args, const plan_limits & l, kind_plan * out);
 TSR_PLAN_HOT constexpr bool plan_mul_mat_id(const uint32_t * args, uint32_t n_args, const plan_limits & l, kind_plan * out);
 // The Gated DeltaNet kinds (SW §7.10; defined in tsr/plan_gdn.hpp).
@@ -532,6 +533,7 @@ constexpr bool plan_kind(const plan_limits & l, uint32_t kind, const uint32_t * 
         case opl::K_FLASH_ATTN:  return plan_flash_attn(args, n_args, l, out);
         case opl::K_CPY:         return plan_cpy(args, n_args, l, out);
         case opl::K_UNARY:       return plan_unary(args, n_args, l, out);
+        case opl::K_FILL:        return plan_fill(args, n_args, l, out);
         case opl::K_MOE_ROUTE:   return plan_moe_route(args, n_args, l, out);
         case opl::K_MUL_MAT_ID:  return plan_mul_mat_id(args, n_args, l, out);
         case opl::K_MUL_MAT_BEGIN: return plan::plan_mul_mat_begin(args, n_args, l, out);

@@ -822,6 +822,59 @@ static bool tsr_lower_cpy(const tsr_build_env & env, bool probe, const ggml_tens
     return true;
 }
 
+// FILL (ggml_fill, ggml_fill_inplace): every element of a contiguous F32 tensor becomes the f32 in op_params[0]. llama.cpp's
+// build_rs clears the recurrent-state cell of a new sequence with an in-place FILL of a view of the cache. The record is a raw
+// store (FILL, SW-109): it reads nothing, so a cell that holds NaN or garbage ends as the value, which a SCALE by 0 would not
+// give. The destination is the tensor itself (a view of a Tesseract buffer, or a tensor of its own); the source operand of
+// ggml_fill gives the shape only and is not read. A view must start and end on a line: the stores write whole lines, and the
+// bytes beside a view belong to the tensor it views. A destination larger than a ring block is written as rows of at most
+// 4,096 lines (the half budget bounds them) and a record for the rest.
+static bool tsr_lower_fill(const tsr_build_env & env, bool probe, const ggml_tensor * node, tsr_rec * r, std::string * why) {
+    if (node->type != GGML_TYPE_F32) {
+        return tsr_fail(why, "FILL: F32 only (this one is %s)", ggml_type_name(node->type));
+    }
+    if (!ggml_is_contiguous(node) || ggml_nelements(node) <= 0) {
+        return tsr_fail(why, "FILL '%s' is not a non-empty contiguous tensor", node->name);
+    }
+    if (node->view_src != nullptr && tsr_foreign_buffer(env, node)) {
+        return tsr_fail(why, "FILL writes '%s', which is in another backend's memory", tsr_base(node)->name);
+    }
+    const uint64_t n = (uint64_t) ggml_nelements(node);
+    if (node->view_src != nullptr && (n * 4) % TSR_LINE_BYTES != 0) {
+        return tsr_fail(why, "FILL: the destination view '%s' ends inside a line: the device's whole-line stores would overwrite the "
+                        "viewed tensor's bytes after it", node->name);
+    }
+    uint32_t dh = 0;
+    if (!tsr_addr(env, probe, node, "destination", &dh, why)) {
+        return false;
+    }
+    const uint32_t value = tsr_bits(tsr_param_f32(node, 0));
+    const uint64_t lines = (n + 15u) / 16u;
+    const uint64_t row_lines = std::max<uint64_t>(1, std::min<uint64_t>(4096, env.pl.budget / 2));
+    r->kind = opl::K_FILL;
+    r->n_args = opl::fill::NARGS;
+    if (lines <= row_lines) {
+        const opl::fill_args w{ dh, tsr_l16(n), (uint32_t) n, 1u, value };
+        opl::put_args(w, r->args);
+        return true;
+    }
+    const uint64_t row_elems = row_lines * 16u, full = n / row_elems, rest = n - full * row_elems;
+    if (full > UINT32_MAX || (uint64_t) (dh & 0x0FFFFFFFu) + lines > 0x0FFFFFFFull) {
+        return tsr_fail(why, "FILL '%s': too many rows", node->name);
+    }
+    const opl::fill_args w{ dh, (uint32_t) row_lines, (uint32_t) row_elems, (uint32_t) full, value };
+    opl::put_args(w, r->args);
+    if (rest != 0 && !probe) {
+        tsr_rec q;
+        q.kind = opl::K_FILL;
+        q.n_args = opl::fill::NARGS;
+        const opl::fill_args w2{ dh + (uint32_t) (full * row_lines), tsr_l16(rest), (uint32_t) rest, 1u, value };
+        opl::put_args(w2, q.args);
+        r->more.push_back(q);
+    }
+    return true;
+}
+
 // CONCAT of two F32 matrices along the row (dim 0): the MTP head's concat(e_norm, h_norm) in front of eh_proj (SW-83). Every row
 // of the result is a row of the first operand followed by the row of the second, so two CPY records do it: the first operand's
 // rows into the result's rows at line 0, the second's after them. Rows are whole lines (ne0 a multiple of 16) so the stores
@@ -1734,6 +1787,7 @@ bool tsr_lower_m7(const tsr_build_env & env, bool probe, const ggml_tensor * nod
         case GGML_OP_CPY:
         case GGML_OP_CONT:           ok = tsr_lower_cpy(env, probe, node, out, why); break;
         case GGML_OP_UNARY:          ok = tsr_lower_unary(env, probe, node, out, why); break;
+        case GGML_OP_FILL:           ok = tsr_lower_fill(env, probe, node, out, why); break;
         case GGML_OP_MUL_MAT_ID:
             return tsr_fail(why, "MUL_MAT_ID is lowered with its weights by the backend (tsr_lower_mul_mat_id)");
         case GGML_OP_SOFT_MAX:

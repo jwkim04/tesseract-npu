@@ -1,4 +1,4 @@
-// tsr/plan_elem.hpp — planners of the element-wise kinds: ADD, MUL, SCALE, GLU, UNARY, CPY, GET_ROWS
+// tsr/plan_elem.hpp — planners of the element-wise kinds: ADD, MUL, SCALE, GLU, UNARY, FILL, CPY, GET_ROWS
 // (docs/design/06-software-verification.md "SW" §7.2, §7.5). Freestanding, C++17-compatible,
 // constexpr-friendly: the firmware's kind handlers (sw/ctrl/kernels/k_elem.cpp, k_glu.cpp,
 // k_rows.cpp) and the host's supports_op call the same functions (SW-20).
@@ -43,6 +43,8 @@
 // L(n) > 65,535 (the VOP's 16-bit strides; n <= 1,048,560); rows = 0; dst rows that overlap (rows > 1
 // with dst stride < L); ADD / MUL: b period 0 or an unknown flag; GLU variant > 2; UNARY func > 4.
 // (Empty ops: llama.cpp emits none; the backend does not either.)
+// FILL (0x22) has no source: its block is t rows of L lines that one VOP.SETC writes and the ST of every tile
+// stores again (a row is the same bits in every row), so it plans as EB_NONE (the same tiles as UNARY).
 //
 // Row copies (CPY 0x1A, GET_ROWS 0x17; SW §7.5: LD rows -> ST rows through one ring block per tile;
 // bit copies, no VU op). A row is rl = "row lines" lines. A CPY whose rows are dense on both sides
@@ -210,6 +212,12 @@ TSR_PLAN_HOT constexpr bool plan_unary(const uint32_t * args, uint32_t n_args, c
     if (n_args != u::NARGS || !plan::ew_shape_ok(args[u::N], args[u::ROWS]) || args[u::FUNC] > u::FUNC_MAX)
         return plan::plan_fail(out, opl::RET_BAD_RECORD);
     return plan::ew_finish(plan::EB_NONE, args[u::N], args[u::ROWS], args[u::DST_STRIDE], 1u, l, out);
+}
+// FILL (0x22): opl::fill words (the value word has no rule).
+TSR_PLAN_HOT constexpr bool plan_fill(const uint32_t * args, uint32_t n_args, const plan_limits & l, kind_plan * out) {
+    namespace f = opl::fill;
+    if (n_args != f::NARGS || !plan::ew_shape_ok(args[f::N], args[f::ROWS])) return plan::plan_fail(out, opl::RET_BAD_RECORD);
+    return plan::ew_finish(plan::EB_NONE, args[f::N], args[f::ROWS], args[f::DST_STRIDE], 1u, l, out);
 }
 // CPY (0x1A): opl::cpy words.
 TSR_PLAN_HOT constexpr bool plan_cpy(const uint32_t * args, uint32_t n_args, const plan_limits & l, kind_plan * out) {

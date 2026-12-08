@@ -369,6 +369,25 @@ if (TARGET llama AND TARGET tsr_tiny_models AND TARGET ggml-tesseract)
     endforeach()
 endif()
 
+# FILL on the device (SW-109): the clearing of a recurrent-state cell that llama.cpp's build_rs does with an in-place FILL. A cell
+# holding NaN is cleared by the start of a new sequence (tests/test-tsr-fill-cell.cpp, poison), and two sequences with a restart on a
+# used cell agree with the CPU and with a fresh context (two). The second model has the real models' S_v = 128.
+if (TARGET llama AND TARGET tsr_tiny_models AND TARGET ggml-tesseract)
+    add_executable(test-tsr-fill-cell tests/test-tsr-fill-cell.cpp)
+    target_link_libraries(test-tsr-fill-cell PRIVATE llama ggml)
+    target_compile_features(test-tsr-fill-cell PRIVATE cxx_std_17)
+    target_compile_options(test-tsr-fill-cell PRIVATE -Wall -Wextra)
+    target_include_directories(test-tsr-fill-cell PRIVATE ${TESSERACT_ROOT}/third_party/llama.cpp/ggml/include)
+    set_target_properties(test-tsr-fill-cell PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    foreach (_m qwen35-tiny-q8_0 qwen35-tiny-s128-q8_0)
+        foreach (_mode poison two)
+            add_test(NAME ggml_tesseract_fill_cell_${_mode}_${_m} COMMAND test-tsr-fill-cell ${TSR_TINY_MODEL_DIR}/${_m}.gguf ${_mode})
+            set_tests_properties(ggml_tesseract_fill_cell_${_mode}_${_m} PROPERTIES TIMEOUT 600
+                ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;LLAMA_ATTN_ROT_DISABLE=1")
+        endforeach()
+    endforeach()
+endif()
+
 # The verification batch of multi-token prediction (tests/test-tsr-mtp.cpp, SW §7.11, SW-83): a context with rollback snapshots
 # decodes batches of up to K + 1 tokens with every row's logits and rolls the rejected tail back; the rows are compared with plain
 # decoding on the same device and with the CPU. The models are the tiny Qwen3.5-style ones (S_v 32: the composed Gated DeltaNet

@@ -1549,7 +1549,7 @@ static void tsr_window_release(tsr_device * d, tsr_buffer_ctx * b) {
 // (tsr_buf_decide); supports_op asks it ahead of the decision (tsr_probe_raw_ok).
 // llama.cpp's recurrent memory (llama-memory-recurrent.cpp) names the per-layer state tensors cache_r_l<N> (the
 // convolution state) and cache_s_l<N> (the Gated DeltaNet state). The graph reads and writes them in place
-// (GET_ROWS of a cell, SCALE of a cell to zero it, CPY of the new state into a cell, the SSM_CONV and
+// (GET_ROWS of a cell, FILL of a cell to clear it, CPY of the new state into a cell, the SSM_CONV and
 // GATED_DELTA_NET records), so a buffer that holds them is a device window, not leaf data (SW §7.10).
 static bool tsr_is_state_name(const std::string & n) {
     return (n.compare(0, 9, "cache_r_l") == 0 || n.compare(0, 9, "cache_s_l") == 0) && n.size() > 9 && n[9] >= '0' && n[9] <= '9';
