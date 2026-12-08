@@ -487,7 +487,7 @@ static void run_memset_clear() {
 static void check_supports_op() {
     g_cases++;
     const int fail0 = g_fail;
-    ggml_init_params ip = { ggml_tensor_overhead() * 32 + ggml_graph_overhead(), nullptr, true };
+    ggml_init_params ip = { ggml_tensor_overhead() * 56 + ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx = ggml_init(ip);
     auto mm = [&](ggml_tensor * a, ggml_tensor * b) { return ggml_mul_mat(ctx, a, b); };
     ggml_tensor * w  = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 256, 64);
@@ -509,6 +509,25 @@ static void check_supports_op() {
     CHECK(!ggml_backend_supports_op(g_tsr, mm(w, xt)), "non-contiguous src1 must be rejected");
     CHECK(!ggml_backend_supports_op(g_tsr, ggml_add(ctx, x, x)), "ADD must be rejected");
     (void) wi;
+
+    // operands and hints of llama.cpp b13085 the record cannot carry: a scale for src0 (src[2]) or src1 (src[3]),
+    // and the Hadamard hint of the KV rotation (the rotation matrix is no weight); the plain node stays accepted
+    ggml_tensor * sa = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    ggml_tensor * sb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    ggml_tensor * sv = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64);
+    CHECK(!ggml_backend_supports_op(g_tsr, ggml_mul_mat_ext(ctx, w, x, sa, nullptr)), "MUL_MAT with a scale for src0 must be rejected");
+    CHECK(!ggml_backend_supports_op(g_tsr, ggml_mul_mat_ext(ctx, w, x, sv, nullptr)), "MUL_MAT with a per-row scale for src0 must be rejected");
+    CHECK(!ggml_backend_supports_op(g_tsr, ggml_mul_mat_ext(ctx, w, x, nullptr, sb)), "MUL_MAT with a scale for src1 must be rejected");
+    ggml_tensor * hd = mm(w, x);
+    CHECK(ggml_backend_supports_op(g_tsr, hd), "plain Q4_K before the hint");
+    ggml_mul_mat_set_hint(hd, GGML_HINT_SRC0_IS_HADAMARD);
+    CHECK(!ggml_backend_supports_op(g_tsr, hd), "MUL_MAT with the Hadamard hint must be rejected");
+    CHECK(ggml_backend_supports_op(g_tsr, mm(w, x)), "plain Q4_K after the hint");
+    // the precision of src1 (ggml_prec_set_src): the device's 8-bit activations meet a Q8 request, not an F32 one
+    ggml_tensor * pq = mm(w, x);
+    CHECK(ggml_prec_set_src(pq, GGML_PREC_Q8, 1) && ggml_backend_supports_op(g_tsr, pq), "MUL_MAT with a Q8 src1 precision must be accepted");
+    ggml_tensor * pf = mm(w, x);
+    CHECK(ggml_prec_set_src(pf, GGML_PREC_F32, 1) && !ggml_backend_supports_op(g_tsr, pf), "MUL_MAT with an F32 src1 precision must be rejected");
 
     // src0 in a CPU buffer: rejected (weights must live on the device)
     ggml_context * cctx = ggml_init(ip);

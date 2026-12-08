@@ -46,6 +46,7 @@
 #include "ggml.h"
 #include "tsr-build.h"
 #include "tsr-kinds.h"
+#include "tsr-weights.h"
 #include "tsr/plan.hpp"
 #endif
 
@@ -1842,6 +1843,212 @@ static void test_supports_rules() {
     }
 }
 
+// The operands and flags of llama.cpp b13085 that the records do not carry are refused (docs/llama-pin.md): each
+// case is first built in the accepted form, so the refusal names its own cause.
+static void test_supports_refusals() {
+    fake_kv kv;
+    const tsr_build_env env = fake_env(&kv);
+    std::string why;
+    // `why` is cleared before every call: a path that returns false without a reason must not show the last one
+    const auto supported = [&](const tsr_build_env & e, const ggml_tensor * t) {
+        why.clear();
+        return tsr_build_supports(e, t, &why);
+    };
+    const auto refused = [&](const ggml_tensor * t, const char * what) {
+        const bool ok = supported(env, t);
+        if (ok || why.find(what) == std::string::npos) {
+            fprintf(stderr, "refusal '%s': supported %d, reason '%s'\n", what, (int) ok, why.c_str());
+            g_fail++;
+        }
+    };
+    {
+        // FLASH_ATTN_EXT: kv_rows (src[5]), bias (src[6]) and its indices (src[7])
+        const int64_t D = 128, nkv = 2, G = 2, cells = 256, T = 1, E = D * nkv;
+        const auto make = [&](gctx & c, ggml_tensor ** kv_rows) {
+            ggml_tensor * ck = ggml_new_tensor_3d(c.ctx, GGML_TYPE_Q8_0, E, cells, 1);
+            ggml_set_name(ck, "cache_k_l0");
+            ggml_tensor * cv = ggml_new_tensor_3d(c.ctx, GGML_TYPE_Q8_0, E, cells, 1);
+            ggml_set_name(cv, "cache_v_l0");
+            ggml_tensor * q = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F32, D, G * nkv, T);
+            const size_t rs = ggml_row_size(GGML_TYPE_Q8_0, D), es = ggml_row_size(GGML_TYPE_Q8_0, E);
+            ggml_tensor * k = ggml_view_4d(c.ctx, ck, D, nkv, cells, 1, rs, es, es * cells, 0);
+            ggml_tensor * v = ggml_view_4d(c.ctx, cv, D, nkv, cells, 1, rs, es, es * cells, 0);
+            ggml_tensor * m = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F16, cells, T);
+            ggml_tensor * rows = kv_rows != nullptr ? ggml_new_tensor_2d(c.ctx, GGML_TYPE_I32, cells, 1) : nullptr;
+            if (kv_rows != nullptr) *kv_rows = rows;
+            return ggml_flash_attn_ext_rows(c.ctx, ggml_permute(c.ctx, q, 0, 2, 1, 3), ggml_permute(c.ctx, k, 0, 2, 1, 3),
+                                            ggml_permute(c.ctx, v, 0, 2, 1, 3), m, rows, 0.125f, 0.0f, 0.0f);
+        };
+        {
+            gctx c;
+            CHECK(supported(env, make(c, nullptr)));                       // the accepted form
+        }
+        {
+            gctx c;
+            ggml_tensor * rows = nullptr;
+            ggml_tensor * fa = make(c, &rows);
+            CHECK(fa->src[5] == rows);
+            refused(fa, "kv_rows");
+        }
+        for (int which : { 6, 7 }) {                                                        // set directly: the validator needs a DSA bias layout
+            gctx c;
+            ggml_tensor * fa = make(c, nullptr);
+            fa->src[which] = ggml_new_tensor_2d(c.ctx, which == 6 ? GGML_TYPE_F32 : GGML_TYPE_I32, 16, 16);
+            refused(fa, "bias");
+        }
+    }
+    {
+        // GATED_DELTA_NET: the replay form (ggml_gated_delta_net_ext with pending rows: src[6..9], op param 1)
+        const int64_t S = 128, hk = 16, hv = 16, T = 1, n_pend = 2;
+        gctx c;
+        ggml_tensor * q = c.f32(S, hk, 0x100000, "q", T), * k = c.f32(S, hk, 0x200000, "k", T);
+        ggml_tensor * v = c.f32(S, hv, 0x300000, "v", T);
+        ggml_tensor * g = c.f32(1, hv, 0x400000, "g", T), * b = c.f32(1, hv, 0x410000, "beta", T);
+        ggml_tensor * st = ggml_new_tensor_4d(c.ctx, GGML_TYPE_F32, S, S, hv, 1);
+        st->data = fake_at(0x1000000);
+        ggml_tensor * plain = ggml_gated_delta_net_ext(c.ctx, q, k, v, g, b, st, nullptr, nullptr, nullptr, nullptr, false);
+        plain->data = fake_at(0x8000000);
+        CHECK(plain->src[6] == nullptr && ((const int32_t *) plain->op_params)[1] == 0);
+        CHECK(supported(env, plain));                                       // the accepted form
+        ggml_tensor * pk = c.f32(S, hk, 0x500000, "pend_k", n_pend), * pv = c.f32(S, hv, 0x600000, "pend_v", n_pend);
+        ggml_tensor * pgb = c.f32(1, hv, 0x700000, "pend_gb", 2 * n_pend);
+        ggml_tensor * nrep = ggml_new_tensor_1d(c.ctx, GGML_TYPE_I32, 1);
+        nrep->data = fake_at(0x800000);
+        for (bool keep : { false, true }) {
+            ggml_tensor * rep = ggml_gated_delta_net_ext(c.ctx, q, k, v, g, b, st, pk, pv, pgb, nrep, keep);
+            rep->data = fake_at(0x8000000);
+            CHECK(rep->src[6] == pk && rep->src[9] == nrep && ((const int32_t *) rep->op_params)[1] == (int32_t) n_pend);
+            refused(rep, "replay");
+        }
+        // each part alone, and the pending count alone (op param 1), is enough
+        for (int which = 6; which <= 9; ++which) {
+            ggml_tensor * one = ggml_gated_delta_net_ext(c.ctx, q, k, v, g, b, st, nullptr, nullptr, nullptr, nullptr, false);
+            one->data = fake_at(0x8000000);
+            one->src[which] = nrep;
+            refused(one, "replay");
+        }
+        ggml_tensor * cnt = ggml_gated_delta_net_ext(c.ctx, q, k, v, g, b, st, nullptr, nullptr, nullptr, nullptr, false);
+        cnt->data = fake_at(0x8000000);
+        const int32_t one = 1;
+        memcpy((char *) cnt->op_params + 4, &one, 4);
+        refused(cnt, "replay");
+    }
+    {
+        // MUL_MAT_ID: a scale for the weights (src[3]: scalar, per expert, per channel and expert) and for x (src[4])
+        const int64_t K = 64, N = 64, NE = 8, NU = 2;
+        gctx c;
+        ggml_tensor * W = ggml_new_tensor_3d(c.ctx, GGML_TYPE_Q8_0, K, N, NE);
+        W->data = fake_at(0x1000000);
+        ggml_tensor * x = c.f32(K, NU, 0x100000, "x");
+        ggml_tensor * ids = ggml_new_tensor_2d(c.ctx, GGML_TYPE_I32, NU, 1);
+        ids->data = fake_at(0x200000);
+        ggml_tensor * ok = ggml_mul_mat_id(c.ctx, W, x, ids);
+        ok->data = fake_at(0x300000);
+        CHECK(supported(env, ok));                                           // the accepted form
+        ggml_tensor * sc1 = ggml_new_tensor_1d(c.ctx, GGML_TYPE_F32, 1);
+        ggml_tensor * sce = ggml_new_tensor_1d(c.ctx, GGML_TYPE_F32, NE);
+        ggml_tensor * scc = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, N, NE);
+        for (ggml_tensor * s : { sc1, sce, scc }) {
+            ggml_tensor * t = ggml_mul_mat_id_ext(c.ctx, W, x, ids, s, nullptr);
+            t->data = fake_at(0x300000);
+            CHECK(t->src[3] == s && t->src[4] == nullptr);
+            refused(t, "weight scale operand");
+        }
+        // the precision request for x: Q8 is what the device does, F32 is not met
+        ggml_tensor * pq = ggml_mul_mat_id(c.ctx, W, x, ids);
+        pq->data = fake_at(0x300000);
+        CHECK(ggml_prec_set_src(pq, GGML_PREC_Q8, 1) && supported(env, pq));
+        ggml_tensor * pf = ggml_mul_mat_id(c.ctx, W, x, ids);
+        pf->data = fake_at(0x300000);
+        CHECK(ggml_prec_set_src(pf, GGML_PREC_F32, 1));
+        refused(pf, "precision above Q8");
+        ggml_tensor * sb = ggml_new_tensor_1d(c.ctx, GGML_TYPE_F32, 1);
+        ggml_tensor * tb = ggml_mul_mat_id_ext(c.ctx, W, x, ids, nullptr, sb);
+        tb->data = fake_at(0x300000);
+        CHECK(tb->src[4] == sb);
+        refused(tb, "scale for x");
+    }
+    {
+        // ROPE: op param 3 (ggml_rope_set_truncate(false)) only changes the YaRN correction dims, which ext_factor = 0 never
+        // reads, so it stays on the device; with a YaRN factor the node is refused whatever the flag says
+        const int64_t hd = 128, nh = 4, T = 1;
+        for (bool truncate : { true, false }) {
+            gctx c;
+            ggml_tensor * x = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F32, hd, nh, T);
+            ggml_tensor * pos = ggml_new_tensor_1d(c.ctx, GGML_TYPE_I32, T);
+            ggml_tensor * plain = ggml_rope_ext(c.ctx, x, pos, nullptr, (int) hd, GGML_ROPE_TYPE_NEOX, 4096, 1e6f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            ggml_rope_set_truncate(plain, truncate);
+            CHECK(((const int32_t *) plain->op_params)[3] == (truncate ? 0 : 1));
+            CHECK(supported(env, plain));
+            ggml_tensor * yarn = ggml_rope_ext(c.ctx, x, pos, nullptr, (int) hd, GGML_ROPE_TYPE_NEOX, 4096, 1e6f, 1.0f, 0.5f, 1.0f, 32.0f, 1.0f);
+            ggml_rope_set_truncate(yarn, truncate);
+            refused(yarn, "YaRN");
+        }
+    }
+    {
+        // the types that need a scale operand (NVFP4, F8_E4M3) are not loadable as device weights; the others keep their answer
+        CHECK(ggml_needs_scale(GGML_TYPE_NVFP4) && ggml_needs_scale(GGML_TYPE_F8_E4M3));
+        CHECK(!tsr_type_loadable(GGML_TYPE_NVFP4) && !tsr_type_loadable(GGML_TYPE_F8_E4M3));
+        for (enum ggml_type t : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q6_K }) {
+            CHECK(tsr_type_loadable(t));
+        }
+    }
+    {
+        // the replay buffers of the recurrent cache end in k / v like a KV cache but are not one
+        CHECK(tsr_kv_parse_name("cache_k_l3", nullptr, nullptr) && tsr_kv_parse_name("cache_v_l12", nullptr, nullptr));
+        CHECK(tsr_kv_parse_name("cache_idx_k_l3", nullptr, nullptr));
+        CHECK(!tsr_kv_parse_name("cache_spk_l3", nullptr, nullptr) && !tsr_kv_parse_name("cache_spv_l3", nullptr, nullptr));
+        CHECK(!tsr_kv_parse_name("cache_spgb_l3", nullptr, nullptr) && !tsr_kv_parse_name("cache_r_l3", nullptr, nullptr));
+    }
+    {
+        // SSM_CONV whose conv state is a view of the cache (b13085's build_rs reads it in place): the cache must be in a
+        // Tesseract buffer. The group is built as llama.cpp does: reshape(view(reshape(cache))) -> CONCAT -> SSM_CONV
+        const int64_t C = 6144, dc = 4, T = 1;
+        for (bool in_device : { true, false }) {
+            gctx c;
+            ggml_tensor * cache = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, (dc - 1) * C, 4);
+            cache->data = fake_at(0x700000);
+            ggml_set_name(cache, "cache_r_l0");
+            ggml_tensor * states = ggml_reshape_2d(c.ctx, cache, (dc - 1) * C, cache->ne[1]);
+            ggml_tensor * out = ggml_view_2d(c.ctx, states, (dc - 1) * C, 1, states->nb[1], 1 * states->nb[1]);
+            ggml_tensor * state = ggml_reshape_3d(c.ctx, out, dc - 1, C, 1);
+            ggml_tensor * x = c.f32(C, T, 0x200000, "qkv");
+            ggml_tensor * cat = ggml_concat(c.ctx, state, ggml_transpose(c.ctx, x), 0);
+            cat->data = fake_at(0x300000);
+            ggml_tensor * w = c.f32(dc, C, 0x400000, "taps");
+            ggml_tensor * conv = ggml_ssm_conv(c.ctx, cat, w);
+            conv->data = fake_at(0x500000);
+            tsr_build_env e = env;
+            e.on_device = [in_device](const ggml_tensor * t) { return in_device || strncmp(t->name, "cache_", 6) != 0; };
+            cache->buffer = (decltype(cache->buffer)) (uintptr_t) 0x1000;    // allocated; the hook decides where
+            const bool ok = supported(e, conv);
+            if (ok != in_device) {
+                fprintf(stderr, "SSM_CONV on a cache %s a Tesseract buffer: supported %d (%s)\n", in_device ? "in" : "not in", (int) ok, why.c_str());
+                g_fail++;
+            }
+            cache->buffer = nullptr;                                         // not allocated yet: judged later, accepted
+            CHECK(supported(e, conv));
+        }
+        // the CONCAT alone (llama.cpp's own test-backend-ops cases, no SSM_CONV after it): the conv window only on a
+        // recurrent state cache, any other leaf takes the generic CONCAT, which refuses rows of 12 bytes
+        for (const char * name : { "cache_r_l0", "a" }) {
+            gctx c;
+            ggml_tensor * state = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F32, dc - 1, C, 1);
+            state->data = fake_at(0x700000);
+            ggml_set_name(state, name);
+            ggml_tensor * x = c.f32(C, T, 0x200000, "qkv");
+            ggml_tensor * cat = ggml_concat(c.ctx, state, ggml_transpose(c.ctx, x), 0);
+            cat->data = fake_at(0x300000);
+            const bool want = strcmp(name, "a") != 0;
+            if (supported(env, cat) != want) {
+                fprintf(stderr, "CONCAT of a '%s' leaf and tokens: supported %d (%s)\n", name, (int) !want, why.c_str());
+                g_fail++;
+            }
+        }
+    }
+}
+
+
 // Gated DeltaNet (SW §7.10): SOFTPLUS / SIGMOID on gate vectors (flat rows), GATED_DELTA_NET at the 2B and 27B shapes,
 // the SSM_CONV group (the CONCAT fills a window, the SSM_CONV record reads it, the state CPY is absorbed) and the
 // regrouped CPY of the new state into a cache cell.
@@ -1929,7 +2136,7 @@ static void test_gdn_lowering() {
         gctx c;
         const int64_t C = 6144, dc = 4;
         for (int64_t T : { 1, 5 }) {
-            ggml_tensor * state = c.f32(dc - 1, C, 0x100000, "conv_states");
+            ggml_tensor * state = c.f32(dc - 1, C, 0x100000, "cache_r_l0");
             ggml_tensor * x = c.f32(C, T, 0x200000, "qkv");
             ggml_tensor * cat = ggml_concat(c.ctx, state, ggml_transpose(c.ctx, x), 0);
             cat->data = fake_at(0x300000);
@@ -2283,7 +2490,7 @@ static void test_gdn_snapshots() {
         for (const cfg_t & cf : { cfg_t{ 4, 4 }, cfg_t{ 1, 4 }, cfg_t{ 2, 4 }, cfg_t{ 6, 3 }, cfg_t{ 3, 4 } }) {
             const int64_t T = cf.T, K = cf.K, nw = std::min(T, K);
             gctx c;
-            ggml_tensor * state = c.f32(dc - 1, C, 0x100000, "conv_states");
+            ggml_tensor * state = c.f32(dc - 1, C, 0x100000, "cache_r_l0");
             ggml_tensor * x = c.f32(C, T, 0x200000, "qkv");
             ggml_tensor * cat = ggml_concat(c.ctx, state, ggml_transpose(c.ctx, x), 0);
             cat->data = fake_at(0x300000);
@@ -2671,6 +2878,7 @@ int main() {
     test_build_key();
     test_supports_sweep();
     test_supports_rules();
+    test_supports_refusals();
     test_gdn_lowering();
     test_gdn_state_cell();
     test_gdn_snapshots();

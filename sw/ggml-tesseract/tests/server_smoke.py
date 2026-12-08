@@ -2,7 +2,8 @@
 """llama-server on the Tesseract backend against the CPU backend (ctest ggml_tesseract_server_tiny).
 
 Two llama-server processes run the same model with the M7 settings (-ngl 99 -fa on -ctk q8_0 -ctv q8_0,
-LLAMA_ATTN_ROT_DISABLE=1) and the same slots (default -np 2 --kv-unified): one on the device
+LLAMA_ATTN_ROT_DISABLE=1) and the same slots (default -np 2 --kv-unified; --np 1 --kvu is the one-slot case of
+ctest ggml_tesseract_server_tiny_kvu): one on the device
 (TSR_DEVICE=sim unless --device says otherwise, TSR_STATS=1), one on the CPU (TSR_DEVICE=none). Each
 gets a free localhost port. The script then:
 
@@ -16,7 +17,9 @@ gets a free localhost port. The script then:
    back); the response reports how many prompt tokens came from the cache;
 3. checks that every device text equals the CPU's, that the streamed text equals the non-streamed
    one and that the last request was served from the prompt cache;
-4. stops both with SIGINT and requires exit status 0, then reads the device's TSR_STATS summary
+4. with a unified cache, checks that the device log says llama.cpp turned the attention over K / V rows off ("Flash
+   Attention over K/V rows not supported, set to disabled"): the device refuses that node;
+5. stops both with SIGINT and requires exit status 0, then reads the device's TSR_STATS summary
    (printed when the backend is freed): at least one launch per generated token, exactly one launch
    in every graph_compute (the M7 one-launch decode), and no "tesseract:" error line in the log.
 
@@ -75,6 +78,10 @@ class Server:
         self.port = 0
         self.rc: int | None = None
 
+    @property
+    def kv_unified(self) -> bool:
+        return self.a.np > 1 or self.a.kvu
+
     def start(self) -> None:
         env = dict(os.environ)
         env["TSR_DEVICE"] = self.device
@@ -84,7 +91,7 @@ class Server:
         cmd = [self.a.server, "-m", self.a.model, "-ngl", "99", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
                "-np", str(self.a.np), "-c", str(self.a.ctx), "-t", str(self.a.threads),
                "--host", "127.0.0.1", "--port", str(self.port)]
-        if self.a.np > 1:
+        if self.kv_unified:
             cmd.append("--kv-unified")     # M7 keeps one KV stream (SW §8 R10)
         print(f"server_smoke: [{self.name}] TSR_DEVICE={self.device} $ {' '.join(cmd)}", flush=True)
         self.fh = open(self.log, "w")
@@ -261,6 +268,7 @@ def main() -> int:
     ap.add_argument("--out-dir", default=None, help="logs and report.json (default: the current directory)")
     ap.add_argument("--device", default="sim", help="TSR_DEVICE of the device server (default sim)")
     ap.add_argument("--np", type=int, default=2, help="server slots; > 1 adds --kv-unified and a concurrent round")
+    ap.add_argument("--kvu", action="store_true", help="--kv-unified also with one slot (always with --np > 1)")
     ap.add_argument("-c", "--ctx", type=int, default=1024, help="context size")
     ap.add_argument("-t", "--threads", type=int, default=2)
     ap.add_argument("--max-tokens", type=int, default=16)
@@ -332,6 +340,13 @@ def main() -> int:
             print(f"server_smoke: concurrent {i}  device {x['text']!r} ({x['finish']})")
             if x["text"] != y["text"]:
                 fails.append(f"concurrent request {i}: device {x['text']!r} != cpu {y['text']!r}")
+
+    # llama.cpp b13085 attends over the K / V rows of a unified cache (FLASH_ATTN_EXT src[5]); the record reads the cells
+    # 0 .. n_kv - 1 only, so the device must refuse the node and llama.cpp must fall back to the dense mask
+    if dev.kv_unified and dev.log.exists():
+        if "Flash Attention over K/V rows not supported, set to disabled" not in dev.log.read_text(errors="replace"):
+            fails.append(f"the device log has no 'Flash Attention over K/V rows not supported, set to disabled' ({dev.log}): "
+                         "the kv_rows attention was not refused with a unified KV cache")
 
     st = device_stats(dev.log) if dev.log.exists() else None
     if st is None:

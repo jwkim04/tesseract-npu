@@ -681,9 +681,14 @@ static bool tsr_lower_fa(const tsr_build_env & env, bool probe, const ggml_tenso
     if (node->src[4] != nullptr) {
         return tsr_fail(why, "FLASH_ATTN_EXT with attention sinks");
     }
+    if (node->src[5] != nullptr || node->src[6] != nullptr || node->src[7] != nullptr) {
+        // ggml_flash_attn_ext_rows (src[5], the cells of the K / V rows: llama.cpp's -kvu with one sequence) and
+        // ggml_flash_attn_ext_set_bias (src[6], src[7], the DSA bias): the record reads K / V cells 0..n_kv - 1 and no bias
+        return tsr_fail(why, "FLASH_ATTN_EXT with a kv_rows (src[5]) or bias (src[6], src[7]) operand");
+    }
     const float scale = tsr_param_f32(node, 0), max_bias = tsr_param_f32(node, 1), softcap = tsr_param_f32(node, 2);
     const int32_t prec = tsr_param_i32(node, 3), n_kv_max = tsr_param_i32(node, 4);
-    if (max_bias != 0.0f || softcap != 0.0f || n_kv_max != 0 || (prec != GGML_PREC_DEFAULT && prec != GGML_PREC_F32)) {
+    if (max_bias != 0.0f || softcap != 0.0f || n_kv_max != 0 || (prec != GGML_PREC_UNDEFINED && prec != GGML_PREC_F32)) {
         return tsr_fail(why, "FLASH_ATTN_EXT with ALiBi, a softcap, n_kv_max or a precision other than F32 (AT §2.6)");
     }
     const uint32_t D = (uint32_t) q->ne[0], T = (uint32_t) q->ne[1], n_head = (uint32_t) q->ne[2];
@@ -1054,6 +1059,19 @@ bool tsr_lower_mul_mat_id(const tsr_build_env & env, bool probe, const ggml_tens
     if (W == nullptr || X == nullptr || IDS == nullptr) {
         return tsr_fail(why, "MUL_MAT_ID: a missing source");
     }
+    if (node->src[4] != nullptr) {
+        return tsr_fail(why, "MUL_MAT_ID with a scale for x (ggml_mul_mat_id_ext, src[4])");
+    }
+    if (const int32_t p1 = tsr_param_i32(node, 3); p1 > 0 && p1 < GGML_PREC_Q8) {
+        // ggml_prec_set_src(node, prec, 1): the device quantizes x to 8 bits, so a request for more is not met
+        return tsr_fail(why, "MUL_MAT_ID: src1 precision above Q8 requested (ggml_prec_set_src)");
+    }
+    if (node->src[3] != nullptr) {
+        // ggml_mul_mat_id_ext's scale for the weights: a scalar, one per expert or one per output channel and expert
+        // (llama.cpp's ffn_down_exps.scale of Gemma 4 26B-A4B). The record does not read it, so the node stays on the
+        // CPU, and so does the expert weight: llama.cpp's load-time probe carries the scale
+        return tsr_fail(why, "MUL_MAT_ID with a weight scale operand (ggml_mul_mat_id_ext, src[3]) is not on the device yet");
+    }
     if (!tsr_kind_in_image(env.kinds, opl::K_MUL_MAT_ID)) {
         return tsr_fail(why, "kind MUL_MAT_ID is not in the booted image (%s)", env.image.c_str());
     }
@@ -1248,6 +1266,12 @@ static bool tsr_lower_gdn(const tsr_build_env & env, bool probe, const ggml_tens
     if (!q || !k || !v || !g || !b || !s) {
         return tsr_fail(why, "GATED_DELTA_NET without all six operands");
     }
+    if (node->src[6] != nullptr || node->src[7] != nullptr || node->src[8] != nullptr || node->src[9] != nullptr ||
+        tsr_param_i32(node, 1) != 0) {
+        // ggml_gated_delta_net_ext, llama.cpp's rs_replay form (MTP drafts on the hybrid models): src[6..9] are the
+        // pending K / V / g·beta rows and their count, op param 1 the pending token count; the record has no replay
+        return tsr_fail(why, "GATED_DELTA_NET with a replay of pending tokens (src[6..9], op param 1)");
+    }
     if (node->type != GGML_TYPE_F32 || g->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || s->type != GGML_TYPE_F32) {
         return tsr_fail(why, "GATED_DELTA_NET: operands are not F32");
     }
@@ -1402,17 +1426,35 @@ struct tsr_conv_parts {
     uint32_t dc = 0, C = 0, T = 0, ns = 0;
 };
 
-// Where the CONCAT's conv state comes from: the GET_ROWS of a state cache (through the reshape and view of
-// build_rs). The cache must be in a Tesseract buffer; a CPU cache (-nkvo) keeps the whole group on the CPU.
+// Where the CONCAT's conv state comes from: the cache itself (the build_rs of a cache that holds no snapshots reads a
+// view of it in place) or the GET_ROWS gather of it (the snapshot form), through the reshapes and views of build_rs.
+// The cache must be in a Tesseract buffer; a CPU cache (-nkvo) keeps the whole group on the CPU.
+// Whether the conv state of the CONCAT is not a plain leaf: a recurrent cache of llama.cpp (cache_r_l<N>) or something
+// computed. llama.cpp's own test-backend-ops builds the CONCAT of a conv window on a plain leaf with no SSM_CONV after
+// it; the group's records would not exist there, so supports_op leaves such a CONCAT to the generic CONCAT.
+static bool tsr_conv_state_is_cache(const ggml_tensor * concat) {
+    const ggml_tensor * t = concat->src[0];
+    while (t != nullptr && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->src[0] != nullptr) {
+        t = t->src[0];
+    }
+    return t == nullptr || t->op != GGML_OP_NONE || strncmp(t->name, "cache_r_l", 9) == 0;
+}
+
 static bool tsr_conv_state_in_device(const tsr_build_env & env, const ggml_tensor * concat) {
     const ggml_tensor * t = concat->src[0];
     while (t != nullptr && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->src[0] != nullptr) {
         t = t->src[0];
     }
-    if (t == nullptr || t->op != GGML_OP_GET_ROWS || t->src[0] == nullptr) {
-        return true;       // not the build_rs form: the later checks decide
+    if (t == nullptr) {
+        return true;
     }
-    return !tsr_foreign_buffer(env, t->src[0]);
+    if (t->op == GGML_OP_GET_ROWS && t->src[0] != nullptr) {
+        return !tsr_foreign_buffer(env, t->src[0]);
+    }
+    if (t->op == GGML_OP_NONE) {                  // the cache leaf the views end in
+        return !tsr_foreign_buffer(env, t);
+    }
+    return true;       // not the build_rs form: the later checks decide
 }
 
 static bool tsr_conv_concat_ok(const ggml_tensor * concat, tsr_conv_parts * p, std::string * why) {
@@ -1729,7 +1771,7 @@ bool tsr_build_supports(const tsr_build_env & env, const ggml_tensor * op, std::
     }
     // The two nodes of an SSM_CONV group that have no record of their own (the group is the SSM_CONV's):
     // the CONCAT of the conv state with the tokens and the CPY of its last columns into the state cache.
-    if (op->op == GGML_OP_CONCAT && tsr_conv_concat_ok(op, nullptr, nullptr)) {
+    if (op->op == GGML_OP_CONCAT && tsr_conv_concat_ok(op, nullptr, nullptr) && tsr_conv_state_is_cache(op)) {
         tsr_rec recs[2];
         uint32_t nr = 0;
         return tsr_lower_conv_window(env, true, op, recs, &nr, why);

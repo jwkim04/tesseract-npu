@@ -2035,6 +2035,9 @@ static const ggml_backend_buffer_i tsr_buffer_iface = {
     /* .cpy_tensor      = */ nullptr,
     /* .clear           = */ tsr_buffer_clear,
     /* .reset           = */ tsr_buffer_reset,
+    /* .set_tensor_n    = */ nullptr,
+    /* .get_tensor_n    = */ nullptr,
+    /* .cpy_tensor_n    = */ nullptr,
 };
 
 // ---------------------------------------------------------------------------
@@ -4073,6 +4076,7 @@ static void tsr_dev_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props * p
         /* .buffer_from_host_ptr = */ false,
         /* .events               = */ false,
         /* .mmap_support         = */ true,
+        /* .fast_async_host_input = */ false,
     };
 }
 
@@ -4116,6 +4120,15 @@ static bool tsr_is_our_buffer(const tsr_device * d, const ggml_backend_buffer * 
 // SW §6.9: only the kinds the booted image declares are routed (the device's kind mask, which
 // TSR_KINDS narrows, e.g. m6 to M6's MUL_MAT, SW-14): a subset image leaves the others on the CPU.
 // supports_op said no: with TSR_DUMP_PLAN the node and the reason go to cpu_fallback.json (the node runs on the CPU).
+static void tsr_warn_hadamard_once() {
+    static std::once_flag warned;
+    std::call_once(warned, [] {
+        GGML_LOG_WARN("tesseract: the graph rotates Q/K/V with a Hadamard matrix (quantized KV cache): those MUL_MATs stay "
+                      "on the CPU; set LLAMA_ATTN_ROT_DISABLE=1 (or call llama_model_set_attn_rot(model, false)) for device "
+                      "runs and their baselines (docs/design/06-software-verification.md §8 R4)\n");
+    });
+}
+
 static bool tsr_refuse(const ggml_tensor * op, const char * why) {
     if (tsr_prof::on()) {
         tsr_prof::note_refusal(op->name, ggml_op_desc(op), op->ne, ggml_type_name(op->type), why);
@@ -4201,6 +4214,24 @@ static bool tsr_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) 
     if (src0 == nullptr || src1 == nullptr) {
         return tsr_refuse(op, "MUL_MAT without both sources");
     }
+    if (op->src[2] != nullptr || op->src[3] != nullptr) {
+        // ggml_mul_mat_ext's scale for src0 (src[2]) or src1 (src[3]): the record would drop it
+        return tsr_refuse(op, "MUL_MAT with a scale operand (ggml_mul_mat_ext, src[2] / src[3])");
+    }
+    if (tsr_param_i32_of(op, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+        // llama.cpp's KV rotation (llama_mul_mat_hadamard): src0 is a cache_*_rot_l<N> matrix in the KV buffer,
+        // a constant but not a weight the loader placed
+        tsr_warn_hadamard_once();
+        return tsr_refuse(op, "MUL_MAT by a Hadamard rotation matrix (op hint GGML_HINT_SRC0_IS_HADAMARD): not a weight");
+    }
+    {
+        // ggml_prec_set_src(op, prec, 1): the precision src1 enters the product with. The device quantizes it to 8 bits
+        // (llama.cpp's GGUF policy asks for exactly that, GGML_PREC_Q8); a request for more is not met
+        const int32_t p1 = tsr_param_i32_of(op, 3);
+        if (p1 > 0 && p1 < GGML_PREC_Q8) {
+            return tsr_refuse(op, "MUL_MAT: src1 precision above Q8 requested (ggml_prec_set_src)");
+        }
+    }
     if (op->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32) {
         return tsr_refuse(op, "MUL_MAT: the result and src1 must be f32");
     }
@@ -4257,13 +4288,8 @@ static bool tsr_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) 
         // SW §8 R4: a graph input, not a weight (rejected either way); device runs and their
         // baselines turn llama.cpp's Hadamard KV rotation off. (In M6 the scheduler assigns these
         // MUL_MATs to the CPU by their input's buffer without asking, so this fires only when a
-        // caller offers one.)
-        static std::once_flag warned;
-        std::call_once(warned, [] {
-            GGML_LOG_WARN("tesseract: the graph rotates Q/K/V with a Hadamard matrix (attn_inp_k_rot / attn_inp_v_rot, "
-                          "quantized KV cache): those MUL_MATs stay on the CPU; set LLAMA_ATTN_ROT_DISABLE=1 for "
-                          "device runs and their baselines (docs/design/06-software-verification.md §8 R4)\n");
-        });
+        // caller offers one.) Graphs of llama.cpp b13085 and later carry the hint instead (above).
+        tsr_warn_hadamard_once();
         return tsr_refuse(op, "MUL_MAT by the Hadamard rotation of the KV cache (attn_inp_k_rot / attn_inp_v_rot): a graph input, not a weight");
     }
     const ggml_backend_buffer * buf0 = base0->buffer;

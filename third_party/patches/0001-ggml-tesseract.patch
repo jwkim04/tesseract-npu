@@ -1,8 +1,8 @@
 diff --git a/ggml/CMakeLists.txt b/ggml/CMakeLists.txt
-index 35252a83a..2568cd33d 100644
+index 199044080..f63b9861d 100644
 --- a/ggml/CMakeLists.txt
 +++ b/ggml/CMakeLists.txt
-@@ -271,6 +271,7 @@ set   (GGML_OPENCL_TARGET_VERSION "300" CACHE STRING
+@@ -277,6 +277,7 @@ set   (GGML_OPENCL_TARGET_VERSION "300" CACHE STRING
                                              "ggml: OpenCL API version to target")
  
  option(GGML_HEXAGON                         "ggml: enable Hexagon backend"                    OFF)
@@ -10,7 +10,7 @@ index 35252a83a..2568cd33d 100644
  
  # toolchain for vulkan-shaders-gen
  set   (GGML_VULKAN_SHADERS_GEN_TOOLCHAIN "" CACHE FILEPATH "ggml: toolchain file for vulkan-shaders-gen")
-@@ -342,6 +343,7 @@ set(GGML_PUBLIC_HEADERS
+@@ -348,6 +349,7 @@ set(GGML_PUBLIC_HEADERS
      include/ggml-webgpu.h
      include/ggml-zendnn.h
      include/ggml-openvino.h
@@ -55,10 +55,10 @@ index 000000000..01a36c40c
 +}
 +#endif
 diff --git a/ggml/src/CMakeLists.txt b/ggml/src/CMakeLists.txt
-index fe001a042..7386caa8f 100644
+index 20de5a864..56b11c535 100644
 --- a/ggml/src/CMakeLists.txt
 +++ b/ggml/src/CMakeLists.txt
-@@ -613,6 +613,7 @@ ggml_add_backend(OpenCL)
+@@ -614,6 +614,7 @@ ggml_add_backend(OpenCL)
  ggml_add_backend(Hexagon)
  ggml_add_backend(ZenDNN)
  ggml_add_backend(OPENVINO)
@@ -67,10 +67,10 @@ index fe001a042..7386caa8f 100644
  foreach (target ggml-base ggml)
      target_include_directories(${target} PUBLIC    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include> $<INSTALL_INTERFACE:include>)
 diff --git a/ggml/src/ggml-backend-reg.cpp b/ggml/src/ggml-backend-reg.cpp
-index 4e9681c9f..db056d704 100644
+index 680463cfa..fd0dd5feb 100644
 --- a/ggml/src/ggml-backend-reg.cpp
 +++ b/ggml/src/ggml-backend-reg.cpp
-@@ -90,6 +90,10 @@
+@@ -94,6 +94,10 @@
  #include "ggml-et.h"
  #endif
  
@@ -81,7 +81,7 @@ index 4e9681c9f..db056d704 100644
  namespace fs = std::filesystem;
  
  static std::string path_str(const fs::path & path) {
-@@ -168,6 +172,9 @@ struct ggml_backend_registry {
+@@ -175,6 +179,9 @@ struct ggml_backend_registry {
  #ifdef GGML_USE_ET
          register_backend(ggml_backend_et_reg());
  #endif
@@ -91,12 +91,12 @@ index 4e9681c9f..db056d704 100644
  #ifdef GGML_USE_CPU
          register_backend(ggml_backend_cpu_reg());
  #endif
-@@ -589,6 +596,7 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
-     ggml_backend_load_best("hexagon", silent, dir_path);
-     ggml_backend_load_best("musa", silent, dir_path);
+@@ -598,6 +605,7 @@ void ggml_backend_load_all_from_path(const char * dir_path) {
+     ggml_backend_load_best("hexagon",  silent, dir_path);
+     ggml_backend_load_best("musa",     silent, dir_path);
      ggml_backend_load_best("openvino", silent, dir_path);
 +    ggml_backend_load_best("tesseract", silent, dir_path);
-     ggml_backend_load_best("cpu", silent, dir_path);
+     ggml_backend_load_best("cpu",      silent, dir_path);
      // check the environment variable GGML_BACKEND_PATH to load an out-of-tree backend
      const char * backend_path = std::getenv("GGML_BACKEND_PATH");
 diff --git a/ggml/src/ggml-tesseract/CMakeLists.txt b/ggml/src/ggml-tesseract/CMakeLists.txt

@@ -12,7 +12,7 @@
 #   git -C third_party/llama.cpp reset -q -- <new files>
 set -euo pipefail
 
-PIN=e3797b184d428c7a019362612b76971f60af6670
+PIN=aa16847d7c49c1094d076dc8e1cdd2413b485a98
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo="$here/llama.cpp"

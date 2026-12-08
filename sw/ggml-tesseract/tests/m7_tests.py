@@ -629,7 +629,11 @@ def cmd_ops(a: argparse.Namespace) -> int:
     print(f"m7_tests: {a.op} on {a.backend}: {run_n} supported cases run ({len(ok)} OK, {len(fail) + len(other)} failed), "
           f"{len(unsup)} not supported, {len(skipped)} skipped (large); test-backend-ops exit {p.returncode}")
     fails = []
-    if p.returncode != 0:
+    # test-backend-ops of llama.cpp b13085 exits 1 when a backend named with -b ran no case ("no test case ran: the
+    # selected test cases are not supported"); the ops of the device that keep MIN_RUN 0 (KV-cache views only) end so.
+    # The floor below decides whether that is acceptable.
+    nothing_ran = run_n == 0 and "no test case ran: the selected test cases are not supported" in text
+    if p.returncode != 0 and not nothing_ran:
         # an abort inside a case: its message ("file.cpp:N: ...", GGML_ASSERT) and the cases around it
         lines = text.splitlines()
         hits = [k for k, l in enumerate(lines) if re.search(r"\.(c|cc|cpp|h|hpp):\d+: |GGML_ASSERT|Segmentation|Aborted", l)]

@@ -29,6 +29,11 @@ bool tsr_kv_parse_name(const char * name, uint32_t * which, int * layer) {
     if (name == nullptr || strncmp(name, prefix, np) != 0) {
         return false;
     }
+    // the recurrent-state replay buffers (cache_spk_l<N>, cache_spv_l<N>, cache_spgb_l<N>) end in 'k' / 'v' / 'b'
+    // like a cache but are not one
+    if (strncmp(name, "cache_sp", 8) == 0) {
+        return false;
+    }
     const size_t n = strlen(name);
     size_t d = n;                                   // first digit of the trailing number
     while (d > 0 && name[d - 1] >= '0' && name[d - 1] <= '9') {

@@ -43,6 +43,8 @@ if (TSR_WITH_LLAMA)
     set(LLAMA_BUILD_TOOLS ON CACHE BOOL "" FORCE)
     set(LLAMA_BUILD_SERVER ON CACHE BOOL "" FORCE)
     set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
+    # llama.cpp would download the prebuilt web UI at configure time; the server UI is not used here.
+    set(LLAMA_USE_PREBUILT_UI OFF CACHE BOOL "" FORCE)
     add_subdirectory(third_party/llama.cpp)
     add_subdirectory(sw/ggml-tesseract)   # backend tests; the library is built inside ggml (patch 0001)
     add_subdirectory(sw/rt)               # tsr_rt: ggml-free runtime (weights + linear); uses ggml-base

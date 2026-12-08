@@ -26,6 +26,9 @@ bool tsr_type_loadable(enum ggml_type type) {
     if (tsr_type_is_native(type) || type == GGML_TYPE_F32) {
         return true;
     }
+    if (ggml_needs_scale(type)) {
+        return false;     // NVFP4, F8_E4M3: the value needs the tensor's scale operand (ggml_mul_mat_ext), which a load cannot supply
+    }
     const struct ggml_type_traits * tr = ggml_get_type_traits(type);
     return tr != nullptr && tr->to_float != nullptr && tr->type_size > 0 && tr->blck_size > 0;
 }

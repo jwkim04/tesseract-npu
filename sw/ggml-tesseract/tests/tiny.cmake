@@ -308,6 +308,13 @@ if (TARGET llama-server)
                      --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_server_tiny)
     set_tests_properties(ggml_tesseract_server_tiny PROPERTIES TIMEOUT 120
                          ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal")
+    # one slot with a unified cache: the same checks, and the kv_rows attention of llama.cpp b13085 refused
+    add_test(NAME ggml_tesseract_server_tiny_kvu
+             COMMAND ${_tiny_py} ${CMAKE_CURRENT_LIST_DIR}/server_smoke.py --server $<TARGET_FILE:llama-server>
+                     --model ${TSR_TINY_MODEL_DIR}/qwen2-tiny-q8_0.gguf --np 1 --kvu
+                     --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_server_tiny_kvu)
+    set_tests_properties(ggml_tesseract_server_tiny_kvu PROPERTIES TIMEOUT 120
+                         ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal")
 endif()
 
 # ---- test-backend-ops, one ctest per M7 op filter -------------------------------------------------
@@ -318,6 +325,9 @@ if (TARGET test-backend-ops)
     set(_tbo_cases
         "ADD|1|-" "MUL|1|-" "RMS_NORM|1|-" "SWIGLU|1|-" "GEGLU|1|-" "ROPE|1|-" "GET_ROWS|1|-"
         "CPY|1|-" "CONT|1|-" "TANH|1|-" "GELU|1|-"
+        # the CONCAT of the conv window is accepted only on a recurrent state cache (cache_r_l<N>): the "GDN conv_input"
+        # cases of the test (a plain leaf of 3 columns) must stay unsupported, and 1 case (rows of 64 bytes) runs
+        "CONCAT|1|-"
         # every SCALE / SOFTCAP case of the pinned test-backend-ops has rows of 10 or 100 f32: not
         # 64-byte rows (SW §9.3), so none is supported; the tiny Gemma graph runs both on the device
         "SCALE|0|-" "SOFTCAP|0|-"

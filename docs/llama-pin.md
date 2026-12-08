@@ -100,63 +100,13 @@ also accepts separate `ffn_gate_exps` and `ffn_up_exps`), `ffn_down_exps` (Q5_0 
   the MUL_MAT_ID's own tensor and copy.
 - `test-backend-ops test -o MUL_MAT_ID -b Tesseract0` (ctest `ggml_tesseract_backend_ops_mul_mat_id`) runs the
   supported cases. Cases with m not a multiple of 16, k not a multiple of the block, or iq2_xxs are refused.
-
-## Do `set_tensor` uploads arrive split?
-
-`llama_model_loader::load_all_data` (`src/llama-model-loader.cpp:1560-1840`) gives non-host tensors one
-`ggml_backend_tensor_set(cur, data, 0, n_size)`, straight from the mapping with mmap and from a read buffer without
-it. Only a no-mmap load with async uploads sends chunks, and only if the device reports `caps.async &&
-caps.host_buffer && caps.events` (:1620). Tesseract reports all three false, so llama.cpp never splits weight uploads
-at this pin. The backend nevertheless handles arbitrary `(offset, size)` pieces (staging until every byte has
-arrived, then convert and repack). Only `test-ggml-tesseract` exercises it ("ANY split upload", "WEIGHTS split
-upload", "q6_K WEIGHTS converted, split"), because test-backend-ops sets every input with one whole-tensor
-`ggml_backend_tensor_set` into an ANY buffer.
-
-## Scheduler: splits, split inputs, debugging
-
-`ggml/src/ggml-backend.cpp`: there is no hard limit on the number of splits (`splits` starts with capacity 16 and
-doubles on demand, :1495-1503). Each split costs one `graph_compute` call plus the input copies, and a copied input
-is copied once per backend and reused by later splits (:1445-1549). A node whose pre-allocated buffer cannot run the
-op aborts ("pre-allocated tensor ... cannot run the operation", :1085-1090), which is why Tesseract reports the
-no-op ops (NONE, VIEW, RESHAPE, PERMUTE, TRANSPOSE) as supported, like every GPU backend. Ops with a WEIGHTS-usage
-source run on the backend that holds the weight (:1099-1129), and `offload_op` (false for Tesseract) is only
-consulted for weights in host buffers. Inputs from other backends are copied with `ggml_backend_tensor_copy`
-(`set_tensor` and `get_tensor`, :1823-1863), because Tesseract has no async or cpy entries. `GGML_SCHED_DEBUG=1`
-prints every split and its inputs, `=2` also every node with its backend and cause (output through `GGML_LOG_DEBUG`,
-so llama.cpp tools need `-v`).
-
-With only the matrix products on the device (matmul mode), q, k, v and o are each followed by a CPU op (bias ADD, RoPE or
-attention, residual), but `ffn_gate` and `ffn_up` read the same input and share one split. A dense layer is 6
-Tesseract splits plus one for the output head, each split one launch. In full mode the whole decode graph is one
-Tesseract split.
-
-## KV cache placement
-
-`llama_kv_cache` puts layer `il`'s K and V in `ggml_backend_dev_buffer_type(model.dev_layer(il))` whenever
-`offload` is set (`src/llama-kv-cache.cpp:212-221`), without asking `supports_op`, and clears the buffer right
-away (:293).
-
-Matmul mode runs no attention ops on the device, so llama.cpp runs with `--no-kv-offload` (`-nkvo`,
-`common/arg.cpp:2419`, `offload_kqv = false`): attention, with the KV cache and its updates, stays on the CPU.
-Without it the KV buffer (an ANY buffer of leaf tensors) is kept in host memory, and the scheduler aborts as soon
-as it splits a graph that writes the cache, already at the context's graph reservation: `pre-allocated tensor
-(cache_k_l0 (view)) in a buffer (Tesseract0) that cannot run the operation (SET_ROWS)`.
-
-Full mode moves the KV cache to the device: no `-nkvo` (`offload_kqv = true`), with `-ctk q8_0 -ctv q8_0 -fa on`,
-because the pinned llama.cpp refuses a quantized V cache without flash attention (`src/llama-context.cpp:566-569`).
-The backend then supports SET_ROWS into KV tensors (and only those) and `FLASH_ATTN_EXT`, the device KV planes
-hold exactly llama.cpp's q8_0 values ([AT](design/03-attention-kv.md) §2, §4), and the scheduler does not abort,
-because the cache is a Tesseract buffer that can run its ops (SW §8 R1, R3). The settings `klcheck` and
-`numcheck` use are `-ngl 99 -fa on -ctk q8_0 -ctv q8_0` with `LLAMA_ATTN_ROT_DISABLE=1` (SW §10.4, SW-22), and
-`-nkvo` in matmul mode.
-
-With a quantized KV cache llama.cpp rotates Q and K/V with a Hadamard matrix (`src/llama-kv-cache.cpp:325-351`)
-unless `LLAMA_ATTN_ROT_DISABLE` is set (:317). `llama_mul_mat_hadamard` (`src/llama-impl.h:57`) emits
-`ggml_mul_mat(rot, x)` whose src0 `attn_inp_k_rot` or `attn_inp_v_rot` is an F32 [64, 64] graph input
-(:1472-1492). It is not a weight, so Tesseract's `supports_op` rejects it and the rotation stays on the CPU with
-the rest of attention. The rotation would split attention into CPU islands, so device runs and all checks set
-`LLAMA_ATTN_ROT_DISABLE=1` (SW §8 R4, SW-16). The backend warns once if it sees `attn_inp_k_rot` or
-`attn_inp_v_rot`.
+  The ctest leaves out two groups of cases, which are open limits of the lowering: the Q8_0 case with n=65536
+  tokens, and the cases with `skip=1` or more.
+- Open limits. An id of -1 in `ids` (a slot the router skipped, the form of llama.cpp's `moe_cache`: a skipped or
+  zero row of the result) is not lowered, `tsr_lower_mul_mat_id` reads every slot. An x in host memory is not staged
+  for a MUL_MAT_ID as it is for a MUL_MAT, so a MUL_MAT_ID with a very large token count aborts in `graph_compute`.
+  `supports_op` cannot refuse it: it does not know the token count, and the weight probe uses 512 tokens, so a
+  refusal at run time would make the CPU read the experts back from the device.
 
 ## test-backend-ops
 
