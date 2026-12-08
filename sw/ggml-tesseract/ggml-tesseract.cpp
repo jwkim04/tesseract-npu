@@ -343,7 +343,32 @@ struct tsr_plan {
     std::vector<int32_t> rep;
     uint32_t n_replay_a = 0;
     uint64_t replay_tokens = 0;
+    uint32_t n_snap_copy = 0;                    // SW-115: the copies of a snapshot slot into a cell (layers that took their pending tokens from it)
     uint64_t used = 0;                           // LRU stamp
+};
+
+// SW-115: what the backend knows about the snapshot slots of one state cache tensor (one GDN layer): the step that wrote them
+// (its cell, the tokens it ran) and the writes of the cache's buffer since (`gen`, the buffer's write generation, which every host
+// write and every device list that writes the buffer bumps). A record is valid for the next step only if that step runs on the same
+// cell, no other node of its graph writes the cache, and the buffer saw no write since the writing step's launch.
+struct tsr_snap_rec {
+    uint64_t buf_id = 0, gen = 0, cell_off = 0;
+    uint32_t n_slots = 0;
+    bool     valid = false;
+};
+// One replay layer of a graph as the snapshot logic sees it (tsr_snap_scan)
+struct tsr_snap_layer {
+    const ggml_tensor * cache = nullptr;      // the state cache tensor (cache_s_l<N>)
+    const tsr_buffer_ctx * buf = nullptr;     // the cache's buffer (the infos go with the placement epoch and are dropped when a buffer is freed)
+    uint64_t buf_id = 0;
+    uint64_t cell_off = 0;                    // byte offset of the cell the layer's record writes
+    uint64_t state_bytes = 0;                 // one state
+    uint32_t T = 0, n_pend = 0, rep = 0;      // new tokens, pending capacity, index of the layer's count of pending tokens (reps)
+    bool     keep = false;
+    bool     foreign = false;                 // another node of the graph writes the cache (a FILL of a new sequence, a move of cells)
+};
+struct tsr_snap_area_entry {
+    uint64_t off = 0, bytes = 0, buf_id = 0;  // in the snapshot area
 };
 
 struct tsr_device {
@@ -384,6 +409,15 @@ struct tsr_device {
     // the top of IO before a graph is lowered (tsr_sink_prepare). A window that was replaced stays reserved: cached plans name it.
     uint32_t sink_ch = 0;
     uint64_t sink_off = 0, sink_size = 0;
+    // SW-115: the snapshot slots of the replay GATED_DELTA_NET layers. One window of the device (grown by a new, larger one that
+    // replaces it: every slot is then lost and the plans are rebuilt) holds n_pend states per state cache tensor, assigned in
+    // order of first use. `snap_use` of the launch is decided before the graph is keyed. TSR_GDN_SNAP=0 turns the slots off.
+    bool     snap_on = [] { const char * e = getenv("TSR_GDN_SNAP"); return e == nullptr || strcmp(e, "0") != 0; }();
+    uint32_t snap_ch = 0;
+    uint64_t snap_off = 0, snap_size = 0, snap_used = 0;
+    std::map<const ggml_tensor *, tsr_snap_area_entry> snap_where;
+    std::map<const ggml_tensor *, tsr_snap_rec> snap_recs;
+    std::map<uint64_t, std::vector<tsr_snap_layer>> snap_infos;     // by graph key (without the mode)
     // The copies of the K indices that FA_NEW reads across a list cut (tsr_kidx_slot): TSR_KIDX_SLOTS slots, one per index tensor
     // a graph copies, taken at the first use and kept (cached plans name them).
     bool     kidx_ok = false;
@@ -434,6 +468,8 @@ struct tsr_device {
     uint64_t st_staged_launches = 0;
     uint64_t st_fused = 0;         // fused records (MUL_MAT + ADD, RMS_NORM + MUL) launched
     uint64_t st_gdn_cell = 0;      // SW-82: GATED_DELTA_NET records that read and write their cache cell in place
+    uint64_t st_snap_use = 0;      // SW-115: layer steps that took slot r - 1 for their pending tokens
+    uint64_t st_snap_miss = 0;     // layer steps with r > 0 that replayed them (no valid slot)
     uint64_t st_replay_a = 0;      // SW-112: replay GATED_DELTA_NET records (the pending tokens) launched
     uint64_t st_replay_tokens = 0; // and the tokens they replayed, summed over the layers
     uint64_t st_kind[tsr::opl::N_KINDS] = {};   // records launched per kind
@@ -1831,11 +1867,14 @@ static size_t tsr_hook_mask_summary(const ggml_tensor * fa, uint32_t * words, si
 // ggml buffer interface
 // ---------------------------------------------------------------------------
 
+static void tsr_snap_forget_buffer(tsr_device * d, uint64_t id);
+
 static void tsr_buffer_free(ggml_backend_buffer_t buffer) {
     tsr_buffer_ctx * b = tsr_buf(buffer);
     tsr_device * d = b->dev;
     {
         std::lock_guard<std::mutex> lock(d->mtx);
+        tsr_snap_forget_buffer(d, b->id);
         if (b->has_io) {
             tsr_window_release(d, b);     // IO, a low window or the compute heap
         }
@@ -3222,6 +3261,17 @@ static tsr_build_env tsr_env_of(tsr_device * d) {
         l->off = d->sink_off;
         return true;
     };
+    if (d->snap_on) {
+        e.snap_area = [d](const ggml_tensor * cache, uint64_t bytes, tsr_tloc * l) {
+            const auto it = d->snap_where.find(cache);
+            if (it == d->snap_where.end() || bytes > it->second.bytes) {
+                return false;
+            }
+            l->ch = d->snap_ch;
+            l->off = d->snap_off + it->second.off;
+            return true;
+        };
+    }
     static const char * cell_env = getenv("TSR_GDN_CELL");
     e.gdn_cell = cell_env == nullptr || strcmp(cell_env, "0") != 0;
     return e;
@@ -3236,6 +3286,184 @@ static tsr_buffer_ctx * tsr_written_buf(tsr_device * d, const ggml_tensor * t) {
     }
     tsr_buffer_ctx * b = tsr_buf(gb);
     return b->mode == tsr_bmode::KV ? nullptr : b;
+}
+
+// ---------------------------------------------------------------------------------------------
+// SW-115: the snapshot slots of the replay GATED_DELTA_NET layers.
+//
+// With keep the records of the new tokens run one token at a time and leave the state after token t in slot t of the layer's area, so
+// that the next step, whose r pending tokens are the first r of those, copies slot r - 1 into the cell instead of replaying them. The
+// slots are the backend's: they are valid only for the step that wrote them. The backend writes a slot only through the plan of that
+// step, so a layer's slots are right for the next step iff (a) that step runs on the same cell (the graph's view offset), (b) no other
+// node of its graph writes the state cache (a FILL of a new sequence, a move of cells: a seq_cp, a cell that changed owner), (c) no
+// graph in between wrote the cell (a step without keep records that it did), (d) the cache's buffer had no host write (a state
+// load, a clear) and (e) the step before had at least r tokens. Anything else replays (record A, SW-112), which is always right.
+// ---------------------------------------------------------------------------------------------
+static constexpr uint64_t TSR_SNAP_ALIGN = 1ull << 16;
+
+// The replay layers of a graph that run on their cell (the group form), by tsr_build_fusion, and whether another node writes their cache.
+static std::vector<tsr_snap_layer> tsr_snap_scan(tsr_device * d, const ggml_cgraph * cg, const std::vector<const ggml_tensor *> & inputs) {
+    std::vector<tsr_snap_layer> out;
+    const tsr_fusion f = tsr_build_fusion(tsr_env_of(d), cg);
+    std::map<const ggml_tensor *, std::pair<size_t, int>> by_cache;       // the cache -> (layer, the node of its CPY)
+    for (int i = 0; i < cg->n_nodes; ++i) {
+        const ggml_tensor * n = cg->nodes[i];
+        const tsr_gdn_cell & c = f.gdn_cell[(size_t) i];
+        if (!tsr_gdn_is_replay(n) || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !c.replay || !c.absorb_cpy || c.cpy < 0) {
+            continue;
+        }
+        const ggml_tensor * cpy = cg->nodes[c.cpy];
+        const ggml_tensor * cache = cpy->view_src;
+        tsr_buffer_ctx * b = tsr_written_buf(d, cpy);
+        if (cache == nullptr || b == nullptr || n->src[2] == nullptr || b->mode != tsr_bmode::LINEAR) {
+            continue;
+        }
+        tsr_snap_layer l;
+        l.cache = cache;
+        l.buf = b;
+        l.buf_id = b->id;
+        l.cell_off = cpy->view_offs;
+        l.state_bytes = (uint64_t) n->src[2]->ne[0] * (uint64_t) n->src[2]->ne[0] * (uint64_t) n->src[2]->ne[1] * 4ull;
+        l.T = (uint32_t) n->src[2]->ne[2];
+        l.n_pend = c.n_pend;
+        l.keep = c.keep && l.T >= 2 && l.T <= l.n_pend;
+        l.rep = 0;
+        for (size_t q = 0; q < inputs.size(); ++q) {
+            if (inputs[q] == n->src[9]) l.rep = (uint32_t) q;
+        }
+        by_cache[cache] = { out.size(), c.cpy };
+        out.push_back(l);
+    }
+    for (int j = 0; j < cg->n_nodes && !out.empty(); ++j) {
+        const ggml_tensor * u = cg->nodes[j];
+        if ((u->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || tsr_node_is_noop(u) || ggml_is_empty(u) || u->view_src == nullptr) {
+            continue;
+        }
+        const auto it = by_cache.find(u->view_src);
+        if (it != by_cache.end() && it->second.second != j) {
+            out[it->second.first].foreign = true;
+        }
+    }
+    return out;
+}
+
+// Give the snapshot window back. Callers drop the plans (they name it) and the records.
+static void tsr_snap_release_area(tsr_device * d) {
+    if (d->snap_size != 0) {
+        if (d->snap_ch == 0) {
+            d->io.release(d->snap_off);
+        } else {
+            d->low[d->snap_ch].release(d->snap_off);
+        }
+    }
+    d->snap_ch = 0;
+    d->snap_off = d->snap_size = d->snap_used = 0;
+}
+
+// Make room for the layers' slots (before the graph is keyed: a new window changes the placement epoch).
+static bool tsr_snap_prepare(tsr_device * d, const std::vector<tsr_snap_layer> & layers) {
+    const auto bytes_of = [](const tsr_snap_layer & l) { return tsr_pad((uint64_t) l.n_pend * l.state_bytes, TSR_SNAP_ALIGN); };
+    uint64_t need = 0;
+    for (const tsr_snap_layer & l : layers) {
+        const auto it = d->snap_where.find(l.cache);
+        if (l.keep && (it == d->snap_where.end() || it->second.bytes < bytes_of(l))) need += bytes_of(l);
+    }
+    if (need == 0) {
+        return true;
+    }
+    if (d->snap_used + need > d->snap_size) {
+        // a larger window replaces the area: every slot is lost, the plans name the old one
+        uint64_t all = 0;
+        for (const tsr_snap_layer & l : layers) all += l.keep ? bytes_of(l) : 0;
+        const uint64_t want = tsr_pad(std::max<uint64_t>({ all, 2 * d->snap_size, 1ull << 20 }), TSR_SNAP_ALIGN);
+        // the old window goes back first: the plans that name it are dropped below, and the new one may fit where it was
+        tsr_snap_release_area(d);
+        uint64_t off = 0;
+        uint32_t ch = 0;
+        if (!tsr_take_top_window(d, want, &ch, &off)) {
+            d->snap_where.clear();
+            d->snap_recs.clear();
+            tsr_plans_invalidate(d);
+            return false;
+        }
+        d->snap_ch = ch;
+        d->snap_off = off;
+        d->snap_size = want;
+        d->snap_used = 0;
+        d->snap_where.clear();
+        d->snap_recs.clear();
+        tsr_plans_invalidate(d);
+        TSR_DBG(1, "replay snapshot slots: %.2f MiB at ch%u+0x%09" PRIx64 "\n", tsr_mib(want), ch, off);
+    }
+    for (const tsr_snap_layer & l : layers) {
+        const auto it = d->snap_where.find(l.cache);
+        if (l.keep && (it == d->snap_where.end() || it->second.bytes < bytes_of(l))) {
+            d->snap_where[l.cache] = { d->snap_used, bytes_of(l), l.buf_id };
+            d->snap_recs.erase(l.cache);
+            d->snap_used += bytes_of(l);
+        }
+    }
+    return true;
+}
+
+// The buffer `id` is gone: its layers' areas and records are too (the area is free again when no layer is left).
+static void tsr_snap_forget_buffer(tsr_device * d, uint64_t id) {
+    for (auto it = d->snap_where.begin(); it != d->snap_where.end();) {
+        if (it->second.buf_id == id) {
+            d->snap_recs.erase(it->first);
+            it = d->snap_where.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (d->snap_where.empty()) {
+        tsr_snap_release_area(d);         // the caller drops the plans
+    }
+    d->snap_infos.clear();
+}
+
+// Whether every layer of the graph can take its pending tokens from its slots (all or none: the plan is one). r: the counts of
+// pending tokens (reps). Records of the layers whose cache another node of the graph writes are dropped here.
+static bool tsr_snap_decide(tsr_device * d, const std::vector<tsr_snap_layer> & layers, const std::vector<int32_t> & reps,
+                            uint32_t * n_miss) {
+    bool use = !layers.empty();
+    *n_miss = 0;
+    for (const tsr_snap_layer & l : layers) {
+        const int32_t r = l.rep < reps.size() ? reps[l.rep] : 0;
+        const auto it = d->snap_recs.find(l.cache);
+        if (l.foreign && it != d->snap_recs.end()) {
+            it->second.valid = false;
+        }
+        const tsr_buffer_ctx * b = l.buf;
+        bool ok = l.keep && !l.foreign && r > 0 && it != d->snap_recs.end() && b != nullptr;
+        if (ok) {
+            const tsr_snap_rec & rec = it->second;
+            ok = rec.valid && rec.buf_id == l.buf_id && rec.gen == b->gen && rec.cell_off == l.cell_off && (uint32_t) r <= rec.n_slots;
+        }
+        if (!ok && r > 0) {
+            ++*n_miss;
+        }
+        use = use && ok;
+    }
+    return use;
+}
+
+// After the launch: a layer that ran with keep left its slots (the tokens of the step, on its cell); one that did not wrote its cell
+// with the state after its tokens, so the slots no longer belong to it.
+static void tsr_snap_commit(tsr_device * d, const std::vector<tsr_snap_layer> & layers) {
+    for (const tsr_snap_layer & l : layers) {
+        tsr_snap_rec & rec = d->snap_recs[l.cache];
+        const tsr_buffer_ctx * b = l.buf;
+        if (l.keep && b != nullptr && d->snap_where.count(l.cache) != 0) {
+            rec.buf_id = l.buf_id;
+            rec.gen = b->gen;       // after the launch: the step's own lists are counted
+            rec.cell_off = l.cell_off;
+            rec.n_slots = l.T;
+            rec.valid = true;
+        } else {
+            rec.valid = false;
+        }
+    }
 }
 
 // A cached plan is reused only while its FLASH_ATTN records' mask words are what the producer hands
@@ -3544,10 +3772,11 @@ static void tsr_prof_finish_plan(tsr_gctx & g, const ggml_cgraph * cg, const std
     tsr_prof::write_plan(P);
 }
 
-static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key, const std::vector<int32_t> & reps) {
+static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key, const std::vector<int32_t> & reps, bool snap_use) {
     tsr_gctx g;
     g.plan.rep = reps;
     g.env = tsr_env_of(d);
+    g.env.snap_use = snap_use;
     g.fusion = tsr_build_fusion(g.env, cgraph);
     d->build_dynamic = false;
     std::vector<char> absorbed(cgraph->n_nodes, 0);
@@ -3627,6 +3856,10 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
             tsr_seg_add_rec(d, seg, a, rname, nullptr, false);
             g.plan.n_replay_a++;
             g.plan.replay_tokens += a.args[tsr::opl::gdn::N_TOKENS];
+        }
+        for (tsr_rec & c : rep_recs[gi].copy) {          // SW-115: slot r - 1 of the step before is the cell's state after the replay
+            tsr_seg_add_rec(d, seg, c, std::string(node->name) + " (snapshot)", nullptr, false);
+            g.plan.n_snap_copy++;
         }
         if (tsr_buffer_ctx * sb = tsr_written_buf(d, cgraph->nodes[gc.cpy])) {
             seg.written.insert(sb);
@@ -3715,8 +3948,12 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
                 emit_replay_a(i);
             }
             tsr_gdn_replay_recs & rr = rep_recs[i];
-            tsr_seg_add_rec(d, seg, rr.b, std::string(node->name) + " (state in place)", tsr_written_buf(d, node), true);
-            seg.n_gdn_cell += 1u + (uint32_t) rr.a.size();
+            tsr_seg_add_rec(d, seg, rr.b, std::string(node->name) + (rr.bs.empty() ? " (state in place)" : " (state in a slot)"),
+                            tsr_written_buf(d, node), true);
+            for (tsr_rec & more : rr.bs) {                 // SW-115: the tokens after the first, each from the slot before
+                tsr_seg_add_rec(d, seg, more, std::string(node->name) + " (state in a slot)", tsr_written_buf(d, node), true);
+            }
+            seg.n_gdn_cell += 1u + (uint32_t) rr.a.size() + (uint32_t) rr.bs.size();
             if (tsr_buffer_ctx * sb = tsr_written_buf(d, cgraph->nodes[gc.cpy])) {
                 seg.written.insert(sb);
             }
@@ -3977,6 +4214,10 @@ static void tsr_backend_free(ggml_backend_t backend) {
             fprintf(stderr, "[tesseract] stats: replay GATED_DELTA_NET records %" PRIu64 ", pending tokens replayed (summed over the layers) %"
                     PRIu64 "\n", d->st_replay_a, d->st_replay_tokens);
         }
+        if (d->st_snap_use != 0 || d->st_snap_miss != 0) {
+            fprintf(stderr, "[tesseract] stats: snapshot slots: layer steps that took their pending tokens from a slot %" PRIu64
+                    ", that replayed them %" PRIu64 "\n", d->st_snap_use, d->st_snap_miss);
+        }
         fprintf(stderr, "[tesseract] stats: PERF_CYCLES %" PRIu64 ", MVM %" PRIu64 ", RETIRED %" PRIu64 "\n",
                 p[TSR_PERF_CYCLES], p[TSR_PERF_MVM_CYCLES], p[TSR_PERF_RETIRED]);
         const size_t nch = (p.size() - 5) / 2;
@@ -4097,6 +4338,41 @@ static enum ggml_status tsr_backend_graph_compute(ggml_backend_t backend, ggml_c
     if (!reps.empty()) {
         key = tsr_graph_key_values(key, reps);
     }
+    // SW-115: the replay layers of this graph and whether they can take their pending tokens from their snapshot slots; the answer is
+    // part of the plan's identity. The layers are known per graph key; a new snapshot area changes the placement epoch, so the key.
+    std::vector<tsr_snap_layer> snap_layers;
+    bool snap_found = false, snap_use = false;
+    if (d->snap_on && !reps.empty()) {
+        for (int pass = 0; pass < 2; ++pass) {
+            auto si = d->snap_infos.find(key);
+            if (si == d->snap_infos.end()) {
+                if (d->snap_infos.size() >= 64) {
+                    d->snap_infos.clear();
+                }
+                si = d->snap_infos.emplace(key, tsr_snap_scan(d, cgraph, tsr_replay_inputs(cgraph))).first;
+            }
+            const uint64_t epoch = d->plan_epoch;
+            if (!tsr_snap_prepare(d, si->second)) {
+                GGML_ABORT("tesseract: no device memory for the snapshot slots of the replay GATED_DELTA_NET layers");
+            }
+            if (d->plan_epoch != epoch) {        // the area moved: key again (the second pass finds the area in place)
+                key = tsr_graph_key_values(tsr_graph_key(cgraph, d->plan_epoch), reps);
+                continue;
+            }
+            snap_layers = si->second;
+            snap_found = true;
+            break;
+        }
+        if (snap_found) {
+            uint32_t n_miss = 0;
+            snap_use = tsr_snap_decide(d, snap_layers, reps, &n_miss);
+            d->st_snap_miss += n_miss;
+            if (snap_use) {
+                d->st_snap_use += snap_layers.size();
+            }
+            key = tsr_graph_key_values(key, { snap_use ? 1 : 0 });
+        }
+    }
     auto it = d->plans.find(key);
     if (it != d->plans.end() && it->second.rep == reps && tsr_plan_masks_hold(d, it->second) && tsr_plan_state_holds(d, it->second)) {
         it->second.used = ++d->plan_stamp;
@@ -4112,7 +4388,10 @@ static enum ggml_status tsr_backend_graph_compute(ggml_backend_t backend, ggml_c
             d->plans.erase(it);              // a mask summary moved or a state gather changed its mind: build again
         }
         d->st_plan_misses++;
-        tsr_build_and_run(d, cgraph, key, reps);
+        tsr_build_and_run(d, cgraph, key, reps, snap_use);
+    }
+    if (snap_found) {
+        tsr_snap_commit(d, snap_layers);
     }
     if (tsr_stats_on()) {
         d->st_launch_hist[std::min<uint64_t>(d->odev.launches - launches0, 3)]++;
@@ -4595,7 +4874,8 @@ static bool tsr_hook_counters(ggml_backend_dev_t dev, uint64_t * out, size_t n) 
 
 // Test hook "ggml_backend_tesseract_gdn_counters" (tests/test-tsr-mtp.cpp, SW-112): out[0] GATED_DELTA_NET records launched, [1] of them on
 // their state cache cell, [2] replay records (the pending tokens) launched, [3] the tokens they replayed, summed over the layers. [0] and
-// [1] count with TSR_STATS=1 only. n words are filled (at most 4); false if the device is not open.
+// [1] count with TSR_STATS=1 only. SW-115: [4] the layer steps that took their pending tokens from a snapshot slot, [5] the layer steps
+// that had pending tokens and replayed them. n words are filled (at most 6); false if the device is not open.
 static bool tsr_hook_gdn_counters(ggml_backend_dev_t dev, uint64_t * out, size_t n) {
     if (dev == nullptr || out == nullptr) {
         return false;
@@ -4605,8 +4885,9 @@ static bool tsr_hook_gdn_counters(ggml_backend_dev_t dev, uint64_t * out, size_t
     if (d->tp == nullptr) {
         return false;
     }
-    const uint64_t v[4] = { d->st_kind[tsr::opl::K_GATED_DELTA_NET], d->st_gdn_cell, d->st_replay_a, d->st_replay_tokens };
-    for (size_t i = 0; i < n && i < 4; ++i) {
+    const uint64_t v[6] = { d->st_kind[tsr::opl::K_GATED_DELTA_NET], d->st_gdn_cell, d->st_replay_a, d->st_replay_tokens, d->st_snap_use,
+                            d->st_snap_miss };
+    for (size_t i = 0; i < n && i < 6; ++i) {
         out[i] = v[i];
     }
     return true;

@@ -13,7 +13,10 @@
 //     decode; the device's numerics per token do not depend on T) and against the CPU backend (cosine, top-1);
 //   - after a rollback, the next steps against the same reference: the rollback restored the state that plain decoding
 //     would have had (for the recurrent state: bit for bit, which is what the logits of the following rows show);
-//   - that the whole verification graph is one launch (TSR_STATS-free: the backend's counters hook).
+//   - that the whole verification graph is one launch (TSR_STATS-free: the backend's counters hook);
+//   - SW-115: that the steps after a verification take their pending tokens from the snapshot slots of the backend (the counters of
+//     the hook) and that every write of a cell the slots do not know about makes the next step replay: a state reload, a new sequence
+//     on a used cell, a second sequence, a sequence copy. In every case the rows are those of plain decoding, bit for bit.
 //   test-tsr-mtp <model.gguf> [K] [steps]
 #include <algorithm>
 #include <cmath>
@@ -155,6 +158,316 @@ static void seq_copy_case(llama_model * dev_model, int nv, int K) {
     step(0, -1);
     printf("  sequence copy, K %d: %d of %d rows bit-identical to plain decoding\n", K, n_equal, n_rows);
     llama_free(ref);
+    llama_free(sp);
+}
+
+// ---- SW-115: the snapshot slots and what invalidates them ----------------------------------------------------------------------
+static ggml_backend_dev_t g_tdev = nullptr;
+static gdn_counters_fn g_gc = nullptr;
+
+// [0] layer steps that took their pending tokens from a slot, [1] layer steps that had pending tokens and replayed them
+static void snap_counts(uint64_t * use, uint64_t * miss) {
+    uint64_t g[6] = {};
+    *use = *miss = 0;
+    if (g_gc != nullptr && g_gc(g_tdev, g, 6)) {
+        *use = g[4];
+        *miss = g[5];
+    }
+}
+
+// the plain decoding of a prompt and its continuation: the tokens and the logits after seq[0 .. i] for i >= len - 1
+struct plain_ref {
+    int len = 0;
+    std::vector<llama_token> seq;
+    std::vector<std::vector<float>> rows;
+};
+
+static std::vector<llama_token> make_prompt(int len, int nv, int salt) {
+    std::vector<llama_token> p((size_t) len);
+    for (int i = 0; i < len; ++i) p[(size_t) i] = (llama_token) ((i * (7 + salt) + 3 + len + salt * 5) % std::max(nv - 4, 1) + 2);
+    return p;
+}
+
+static plain_ref make_ref(llama_model * m, int nv, const std::vector<llama_token> & prompt, int n) {
+    plain_ref r;
+    r.len = (int) prompt.size();
+    r.seq = prompt;
+    llama_context * c = make_ctx(m, true, 0);
+    CHECK(c != nullptr, "reference context");
+    if (c == nullptr) return r;
+    CHECK(decode_rows(c, std::vector<llama_token>(prompt.begin(), prompt.end() - 1), 0) == 0, "reference prefill");
+    int pos = r.len - 1;
+    llama_token cur = prompt.back();
+    for (int s = 0; s < n; ++s) {
+        CHECK(decode_rows(c, { cur }, pos) == 0, "reference decode");
+        r.rows.push_back(row_of(c, 0, nv));
+        cur = (llama_token) argmax(r.rows.back());
+        r.seq.push_back(cur);
+        ++pos;
+    }
+    llama_free(c);
+    return r;
+}
+
+struct spec_seq {
+    const plain_ref * ref = nullptr;
+    int id = 0;
+    int pos = 0;                  // the position of id_last
+    int n_rows = 0, n_equal = 0;
+};
+
+// One verification step of K drafts on a sequence with p of them accepted (p = -1: all, the true continuation), then the rollback.
+// Every accepted row is checked against plain decoding.
+static void spec_step(llama_context * sp, spec_seq & S, int K, int nv, int p, const char * what) {
+    const plain_ref & R = *S.ref;
+    std::vector<llama_token> batch = { R.seq[(size_t) S.pos] };
+    for (int i = 0; i < K; ++i) {
+        llama_token d = R.seq[(size_t) (S.pos + 1 + i)];
+        if (p >= 0 && i >= p) d = (llama_token) ((d + 5 + i) % nv);
+        batch.push_back(d);
+    }
+    CHECK(decode_rows(sp, batch, S.pos, S.id) == 0, "%s: verify decode (sequence %d)", what, S.id);
+    const int acc = p < 0 ? K : p;
+    for (int i = 0; i <= acc; ++i) {
+        const size_t ri = (size_t) (S.pos + i - (R.len - 1));
+        const bool eq = ri < R.rows.size() && same_bits(row_of(sp, i, nv), R.rows[ri]);
+        S.n_rows++;
+        S.n_equal += eq ? 1 : 0;
+        CHECK(eq, "%s: sequence %d, row %d at position %d differs from plain decoding", what, S.id, i, S.pos + i);
+    }
+    llama_memory_seq_rm(llama_get_memory(sp), S.id, S.pos + acc + 1, -1);
+    S.pos += acc + 1;
+}
+
+// The counters of a step: how many layer steps took a slot and how many replayed.
+struct snap_delta {
+    uint64_t u0, m0;
+    snap_delta() { snap_counts(&u0, &m0); }
+    void get(uint64_t * u, uint64_t * m) const {
+        uint64_t u1, m1;
+        snap_counts(&u1, &m1);
+        *u = u1 - u0;
+        *m = m1 - m0;
+    }
+};
+
+// A state reload: the sequence is saved after a step, goes on for two more steps (the slots now belong to those), and is loaded back
+// (llama.cpp writes the cells of the state, the conv history and the pending rows through the backend). The step after the load must
+// replay (the slots are not those of the loaded state) and must give the rows of plain decoding.
+static void reload_case(llama_model * dev_model, int nv, int K) {
+    const int len = 9;
+    const plain_ref R = make_ref(dev_model, nv, make_prompt(len, nv, 0), 8 * (K + 1) + 4);
+    llama_context * sp = make_ctx(dev_model, true, (uint32_t) K);
+    CHECK(sp != nullptr, "reload context");
+    if (sp == nullptr) return;
+    CHECK(decode_rows(sp, std::vector<llama_token>(R.seq.begin(), R.seq.begin() + len - 1), 0) == 0, "prefill");
+    spec_seq S;
+    S.ref = &R;
+    S.pos = len - 1;
+    spec_step(sp, S, K, nv, -1, "reload");
+    snap_delta d1;
+    spec_step(sp, S, K, nv, -1, "reload");                      // a step after a step: the slots serve it
+    uint64_t u = 0, m = 0;
+    d1.get(&u, &m);
+    CHECK(u > 0 && m == 0, "a step after a verification takes the slots (took %llu, replayed %llu)", (unsigned long long) u, (unsigned long long) m);
+    std::vector<uint8_t> blob(llama_state_seq_get_size(sp, 0));
+    const size_t got = llama_state_seq_get_data(sp, blob.data(), blob.size(), 0);
+    CHECK(got == blob.size() && got > 0, "state save (%zu of %zu bytes)", got, blob.size());
+    const int pos_saved = S.pos;
+    spec_step(sp, S, K, nv, 0, "reload");                       // the sequence goes on (rejects its drafts: other tokens pending)
+    spec_step(sp, S, K, nv, -1, "reload");
+    llama_memory_seq_rm(llama_get_memory(sp), 0, -1, -1);
+    const size_t set = llama_state_seq_set_data(sp, blob.data(), blob.size(), 0);
+    CHECK(set == blob.size(), "state load (%zu of %zu bytes)", set, blob.size());
+    S.pos = pos_saved;
+    snap_delta d2;
+    spec_step(sp, S, K, nv, -1, "reload");
+    d2.get(&u, &m);
+    CHECK(m > 0 && u == 0, "the step after a state load replays (took %llu, replayed %llu)", (unsigned long long) u, (unsigned long long) m);
+    snap_delta d3;
+    spec_step(sp, S, K, nv, std::min(1, K), "reload");          // and the slots of that step serve the next
+    spec_step(sp, S, K, nv, -1, "reload");
+    d3.get(&u, &m);
+    CHECK(u > 0, "after the reload the slots serve again (took %llu)", (unsigned long long) u);
+    printf("  state reload, K %d: %d of %d rows bit-identical to plain decoding\n", K, S.n_equal, S.n_rows);
+    llama_free(sp);
+}
+
+// A new sequence on a used cell: the sequence is removed and another prompt takes its id (and its cell: a FILL clears it). Then the
+// first replaying step of the new sequence must not take the old slots, and the rows are those of plain decoding of the new prompt.
+static void new_seq_case(llama_model * dev_model, int nv, int K) {
+    const int len1 = 11, len2 = 7;
+    const plain_ref R1 = make_ref(dev_model, nv, make_prompt(len1, nv, 1), 6 * (K + 1) + 4);
+    const plain_ref R2 = make_ref(dev_model, nv, make_prompt(len2, nv, 2), 6 * (K + 1) + 4);
+    llama_context * sp = make_ctx(dev_model, true, (uint32_t) K);
+    CHECK(sp != nullptr, "new sequence context");
+    if (sp == nullptr) return;
+    CHECK(decode_rows(sp, std::vector<llama_token>(R1.seq.begin(), R1.seq.begin() + len1 - 1), 0) == 0, "prefill");
+    spec_seq A;
+    A.ref = &R1;
+    A.pos = len1 - 1;
+    spec_step(sp, A, K, nv, -1, "new sequence");
+    spec_step(sp, A, K, nv, -1, "new sequence");
+    llama_memory_seq_rm(llama_get_memory(sp), 0, -1, -1);
+    CHECK(decode_rows(sp, std::vector<llama_token>(R2.seq.begin(), R2.seq.begin() + len2 - 1), 0) == 0, "second prefill");
+    spec_seq B;
+    B.ref = &R2;
+    B.pos = len2 - 1;
+    snap_delta d;
+    spec_step(sp, B, K, nv, -1, "new sequence");                // r = 0: nothing is replayed
+    spec_step(sp, B, K, nv, std::min(1, K), "new sequence");    // replays the first step's tokens: from that step's slots
+    spec_step(sp, B, K, nv, -1, "new sequence");
+    uint64_t u = 0, m = 0;
+    d.get(&u, &m);
+    CHECK(u > 0 && m == 0, "the new sequence takes its own slots (took %llu, replayed %llu)", (unsigned long long) u, (unsigned long long) m);
+    printf("  new sequence on a used cell, K %d: %d of %d rows bit-identical to plain decoding\n", K, A.n_equal + B.n_equal, A.n_rows + B.n_rows);
+    llama_free(sp);
+}
+
+// Two sequences in one context, a step of one after a step of the other: a cell of its own each, one set of slots that the last step
+// wrote. Alternating steps never find their slots (the other sequence's step wrote them), so they replay; two steps of one sequence
+// in a row do not. The rows are those of plain decoding of each sequence.
+static void two_seq_case(llama_model * dev_model, int nv, int K) {
+    const int len1 = 9, len2 = 12;
+    const plain_ref R1 = make_ref(dev_model, nv, make_prompt(len1, nv, 3), 8 * (K + 1) + 4);
+    const plain_ref R2 = make_ref(dev_model, nv, make_prompt(len2, nv, 4), 8 * (K + 1) + 4);
+    llama_context * sp = make_ctx(dev_model, true, (uint32_t) K, 2);
+    CHECK(sp != nullptr, "two sequence context");
+    if (sp == nullptr) return;
+    CHECK(decode_rows(sp, std::vector<llama_token>(R1.seq.begin(), R1.seq.begin() + len1 - 1), 0, 0) == 0, "prefill of sequence 0");
+    CHECK(decode_rows(sp, std::vector<llama_token>(R2.seq.begin(), R2.seq.begin() + len2 - 1), 0, 1) == 0, "prefill of sequence 1");
+    spec_seq A, B;
+    A.ref = &R1;
+    A.id = 0;
+    A.pos = len1 - 1;
+    B.ref = &R2;
+    B.id = 1;
+    B.pos = len2 - 1;
+    spec_step(sp, A, K, nv, -1, "two sequences");
+    spec_step(sp, B, K, nv, -1, "two sequences");
+    snap_delta d1;
+    spec_step(sp, A, K, nv, -1, "two sequences");               // the pending tokens of A: B's step wrote the slots since
+    spec_step(sp, B, K, nv, std::min(1, K), "two sequences");
+    spec_step(sp, A, K, nv, 0, "two sequences");
+    uint64_t u = 0, m = 0;
+    d1.get(&u, &m);
+    CHECK(u == 0 && m > 0, "alternating sequences replay (took %llu, replayed %llu)", (unsigned long long) u, (unsigned long long) m);
+    snap_delta d2;
+    spec_step(sp, A, K, nv, -1, "two sequences");               // two steps of one sequence in a row: the second takes the slots
+    spec_step(sp, A, K, nv, -1, "two sequences");
+    d2.get(&u, &m);
+    CHECK(u > 0, "two steps of one sequence in a row take the slots (took %llu, replayed %llu)", (unsigned long long) u, (unsigned long long) m);
+    spec_step(sp, B, K, nv, -1, "two sequences");
+    spec_step(sp, B, K, nv, -1, "two sequences");
+    printf("  two sequences, K %d: %d of %d rows bit-identical to plain decoding\n", K, A.n_equal + B.n_equal, A.n_rows + B.n_rows);
+    llama_free(sp);
+}
+
+// A cell that is overwritten by a copy: sequence 0 steps last (the slots and the record are its cell's), is removed, and the state of
+// sequence 1 is copied to sequence 0 (llama.cpp gives it the cell that was just freed: a move of cells into the cell of the record).
+// The step on the copy has pending tokens and runs on the same cell as the step that wrote the slots; only the move in its graph shows
+// that the cell is not the one they belong to.
+static void copy_over_case(llama_model * dev_model, int nv, int K) {
+    const int len1 = 9, len2 = 12;
+    const plain_ref R1 = make_ref(dev_model, nv, make_prompt(len1, nv, 5), 6 * (K + 1) + 4);
+    const plain_ref R2 = make_ref(dev_model, nv, make_prompt(len2, nv, 6), 6 * (K + 1) + 4);
+    llama_context * sp = make_ctx(dev_model, true, (uint32_t) K, 2);
+    CHECK(sp != nullptr, "copy over context");
+    if (sp == nullptr) return;
+    CHECK(decode_rows(sp, std::vector<llama_token>(R1.seq.begin(), R1.seq.begin() + len1 - 1), 0, 0) == 0, "prefill of sequence 0");
+    CHECK(decode_rows(sp, std::vector<llama_token>(R2.seq.begin(), R2.seq.begin() + len2 - 1), 0, 1) == 0, "prefill of sequence 1");
+    spec_seq A, B;
+    A.ref = &R1;
+    A.id = 0;
+    A.pos = len1 - 1;
+    B.ref = &R2;
+    B.id = 1;
+    B.pos = len2 - 1;
+    spec_step(sp, B, K, nv, -1, "copy over");
+    spec_step(sp, A, K, nv, -1, "copy over");                    // the last step: its slots and record are cell 0's
+    llama_memory_t mem = llama_get_memory(sp);
+    llama_memory_seq_rm(mem, 0, -1, -1);
+    llama_memory_seq_cp(mem, 1, 0, -1, -1);
+    spec_seq C;                                                  // sequence 0 now holds what sequence 1 holds
+    C.ref = &R2;
+    C.id = 0;
+    C.pos = B.pos;
+    snap_delta d;
+    spec_step(sp, C, K, nv, -1, "copy over");
+    uint64_t u = 0, m = 0;
+    d.get(&u, &m);
+    CHECK(u == 0 && m > 0, "the step on a cell that a copy overwrote replays (took %llu, replayed %llu)", (unsigned long long) u, (unsigned long long) m);
+    spec_step(sp, C, K, nv, -1, "copy over");
+    printf("  copy over a cell, K %d: %d of %d rows bit-identical to plain decoding\n", K, A.n_equal + B.n_equal + C.n_equal, A.n_rows + B.n_rows + C.n_rows);
+    llama_free(sp);
+}
+
+// A ubatch of two sequences between two steps of sequence 0 (llama.cpp puts the sequences of one decode into one ubatch). The device
+// refuses the replay GATED_DELTA_NET of two sequences (SW-112), so its recurrence runs elsewhere and only the state CPYs into the
+// cache run on the device: no replay layer of the graph, yet the cell of sequence 0 is written. The step after it must replay.
+// p: the drafts of the joint ubatch that are accepted (-1: all). count: assert on the snapshot counters (off without slots).
+static void joint_case(llama_model * dev_model, int nv, int K, int p, bool count) {
+    const int len1 = 9, len2 = 12;
+    const plain_ref R1 = make_ref(dev_model, nv, make_prompt(len1, nv, 3), 8 * (K + 1) + 4);
+    const plain_ref R2 = make_ref(dev_model, nv, make_prompt(len2, nv, 4), 8 * (K + 1) + 4);
+    llama_context * sp = make_ctx(dev_model, true, (uint32_t) K, 2);
+    CHECK(sp != nullptr, "joint context");
+    if (sp == nullptr) return;
+    CHECK(decode_rows(sp, std::vector<llama_token>(R1.seq.begin(), R1.seq.begin() + len1 - 1), 0, 0) == 0, "prefill of sequence 0");
+    CHECK(decode_rows(sp, std::vector<llama_token>(R2.seq.begin(), R2.seq.begin() + len2 - 1), 0, 1) == 0, "prefill of sequence 1");
+    spec_seq A, B;
+    A.ref = &R1;
+    A.id = 0;
+    A.pos = len1 - 1;
+    B.ref = &R2;
+    B.id = 1;
+    B.pos = len2 - 1;
+    spec_step(sp, B, K, nv, -1, "joint");
+    spec_step(sp, A, K, nv, -1, "joint");
+    spec_step(sp, A, K, nv, -1, "joint");                        // the slots and the record are those of cell 0
+    {
+        llama_batch b = llama_batch_init(2 * (K + 1), 0, 1);
+        b.n_tokens = 2 * (K + 1);
+        spec_seq * S[2] = { &A, &B };
+        for (int s = 0; s < 2; ++s) {
+            for (int i = 0; i <= K; ++i) {
+                const int j = s * (K + 1) + i;
+                llama_token d = S[s]->ref->seq[(size_t) (S[s]->pos + i)];
+                if (i >= 1 && p >= 0 && i - 1 >= p) d = (llama_token) ((d + 5 + i) % nv);
+                b.token[j] = d;
+                b.pos[j] = S[s]->pos + i;
+                b.n_seq_id[j] = 1;
+                b.seq_id[j][0] = S[s]->id;
+                b.logits[j] = 1;
+            }
+        }
+        CHECK(llama_decode(sp, b) == 0, "joint decode");
+        llama_batch_free(b);
+        const int acc = p < 0 ? K : p;
+        for (int s = 0; s < 2; ++s) {
+            for (int i = 0; i <= acc; ++i) {
+                const size_t ri = (size_t) (S[s]->pos + i - (S[s]->ref->len - 1));
+                // sequence 0 is bit-identical; the host's recurrence of the second sequence of the ubatch is within 1e-3 (cosine) of
+                // the device's, with and without slots (TSR_GDN_SNAP=0), so sequence 1 is not stepped on after the ubatch
+                const bool have = ri < S[s]->ref->rows.size();
+                const bool eq = have && same_bits(row_of(sp, s * (K + 1) + i, nv), S[s]->ref->rows[ri]);
+                S[s]->n_rows++;
+                S[s]->n_equal += eq ? 1 : 0;
+                CHECK(eq || (s == 1 && have && cosine(row_of(sp, s * (K + 1) + i, nv), S[s]->ref->rows[ri]) > 0.999),
+                      "joint ubatch: sequence %d, row %d differs from plain decoding", S[s]->id, i);
+            }
+            llama_memory_seq_rm(llama_get_memory(sp), S[s]->id, S[s]->pos + acc + 1, -1);
+            S[s]->pos += acc + 1;
+        }
+    }
+    snap_delta d;
+    spec_step(sp, A, K, nv, -1, "joint");                        // the pending tokens of the joint ubatch: the old slots are stale
+    uint64_t u = 0, m = 0;
+    d.get(&u, &m);
+    CHECK(!count || (u == 0 && m > 0), "the step after a joint ubatch replays (took %llu, replayed %llu)", (unsigned long long) u, (unsigned long long) m);
+    spec_step(sp, A, K, nv, -1, "joint");
+    printf("  joint ubatch, K %d, %d accepted: %d of %d rows bit-identical to plain decoding\n", K, p < 0 ? K : p, A.n_equal + B.n_equal,
+           A.n_rows + B.n_rows);
     llama_free(sp);
 }
 
@@ -319,8 +632,24 @@ int main(int argc, char ** argv) {
         llama_free(cc);
         llama_free(sp);
     }
+    g_tdev = tdev;
+    g_gc = tdev ? (gdn_counters_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(tdev), "ggml_backend_tesseract_gdn_counters") : nullptr;
+    const char * snap_env = getenv("TSR_GDN_SNAP");
+    const bool snaps = snap_env == nullptr || strcmp(snap_env, "0") != 0;
+    const char * cell_env0 = getenv("TSR_GDN_CELL");
+    const bool snap_check = snaps && (cell_env0 == nullptr || strcmp(cell_env0, "0") != 0) && g_gc != nullptr;
     if (llama_model_is_recurrent(dev_model) || llama_model_is_hybrid(dev_model)) {
         seq_copy_case(dev_model, nv, K);
+        if (snap_check && K >= 1) {
+            reload_case(dev_model, nv, K);
+            new_seq_case(dev_model, nv, K);
+            two_seq_case(dev_model, nv, K);
+            copy_over_case(dev_model, nv, K);
+        }
+        if (K >= 1) {
+            joint_case(dev_model, nv, K, -1, snap_check);
+            joint_case(dev_model, nv, K, 0, snap_check);
+        }
         // the replay records ran (the pending tokens were replayed) and the Gated DeltaNet records worked on their state cache cell
         // (SW-82), unless TSR_GDN_CELL = 0 turned the groups off
         gdn_counters_fn gc = tdev ? (gdn_counters_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(tdev), "ggml_backend_tesseract_gdn_counters") : nullptr;

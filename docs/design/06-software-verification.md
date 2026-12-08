@@ -1423,7 +1423,7 @@ Not supported: more than one sequence in a ubatch end to end (the kinds and the 
 the kind tests cover it; no llama.cpp run does), vision positions and a KDA gate. Snapshots and rollback are
 §7.11.
 
-### 7.11 Multi-token prediction: the verification batch on the device (SW-83, SW-85, SW-86, SW-88, SW-112 to SW-114)
+### 7.11 Multi-token prediction: the verification batch on the device (SW-83, SW-85, SW-86, SW-88, SW-112 to SW-115)
 
 The verification batch, the draft head and the rollback run on the device with no RTL, firmware, record or ABI
 change: everything is host lowering of the graphs the pinned llama.cpp builds.
@@ -1514,6 +1514,29 @@ snapshot is bit for bit what a kernel that stored its tile after each token woul
 those of one record of `T` tokens. The `SSM_CONV` record writes slot 0 itself; slots `1 … nw - 1` are `CPY` records
 from the window into the group (`tsr_lower_conv_group`). More than one sequence with more than one slot per ubatch is
 refused with a message. The lowering stays for the synthetic graphs of the tests until upstream removes the API.
+
+SW-115 Snapshot slots of the replay. A layer on its cell with `keep` runs its `T` new tokens as `T` records of one
+token, in a chain on the one kind: token `t` reads the state before it and writes it to slot `t` of an area of the
+backend that holds `n_pend` states per state cache (`tsr_snap_prepare`; one window of the device, one range per
+cache; the window grows when more is needed, and goes back when the buffers are gone). Bits are the same as for one record over the tokens (SW-83). With valid
+slots the `r` pending tokens of the next step are not replayed: the state after them is slot `r - 1` of the step
+before. That slot is copied into the cell by one `CPY` record (the cell must hold the state after the replay, for
+`seq_cp`, state saves and the fallback), and the first new token reads the slot directly, so it does not wait for the
+copy's write of the cell (at `r = 1` it waits only for the copy's read of slot 0). A step without valid slots runs record A of SW-112 as before and writes its slots all the same.
+
+The slots are the backend's own, so it decides before each launch whether they are valid, and the answer is part of
+the plan's identity (`tsr_snap_decide`; the plan key mixes it in). They are valid for a layer iff all of this holds:
+the step that wrote them ran with `keep` on the same cell (the head view offset of the cell CPY); no node of the
+graph other than the layer's own state CPY writes the state cache (a `FILL` of a new sequence, a move of cells: a
+`seq_cp`, a cell that changed owner); no graph wrote the cell since (a step without `keep` records that it did); the
+buffer of the cache had no write since the launch of the writing step (its write generation: a host write, or any
+other launch that wrote it, such as a state load, a clear, a ubatch whose recurrence ran on another backend, or another
+split); and the step before had at least `r` tokens. The decision is all layers or none, because one plan holds them all. Every graph with replay layers sets
+the record of each layer after its launch: with `keep` the slots, else none. A second sequence takes the slots over
+(one set per layer), so alternating sequences replay. A cache that is freed takes its slots and records with it.
+`TSR_GDN_SNAP=0` turns the slots off. The counters hook reports the layer steps that took a slot and those that
+replayed. Tests: `test_gdn_replay_lowering` pins the words; `test-tsr-mtp` runs a state reload, a new sequence on a
+used cell, two sequences, a joint ubatch of two sequences and a sequence copy and compares every row with plain decoding, bit for bit.
 
 With `GGML_SCHED_DEBUG=2` the verification graph and the draft graph are two scheduler splits (the CPU's
 token-embedding lookup and one Tesseract split); `TSR_STATS` shows one launch per verification, per draft step
@@ -2257,6 +2280,7 @@ cut into several launches by the 256-line preload area, and a FLASH_ATTN of more
 | SW-112 | The replay of llama.cpp's `rs_replay` (`GATED_DELTA_NET` with the pending operands, §7.11) is two records of the kind `GATED_DELTA_NET`: A over the `r` pending tokens with `Q` = `K` and a sink for its rows, then B over the new tokens; plans keyed by the value of `rs_rep_n`, read at every `graph_compute`; sinks in an area of the backend; A runs at the last gather of the pending rows when every node that fills, gathers or moves the state's cells is before it, else at the node. A new kind with the replay in one record (0x2C: the words of 0x2F, the pending rows and the count) is kept in reserve | No firmware, kind table, kind revision or ABI change. Each record is the per-token step of the K = 1 record with the state through DRAM as f32, so the pair is bit for bit one record over the tokens (SW-83). Two records keep the replay a unit of its own, whose inputs come from the previous step, so Tesseract Pivot can put it under the streaming of a matrix product (PV-17); one record would wait for the new tokens' `q`, `k` and `v` and keep the replay on the dependency chain. A new kind would save two state passes per layer and step and needs a Basis minor. |
 | SW-113 | The replay conv window is `GET_ROWS` of the cell's history by `rs_rep_cols` (preload ids), `CONCAT` along dim 1 as two `CPY` records, the commit `CPY`, the `CONT` of the transposed window as a `CPY` into the device's channel rows, and `SSM_CONV` at revision 1 reading that tensor with `STATE_OUT` = `STATE_IN`. In replay mode `cache_r_l` has ggml's layout (`n_conv + n_pend` rows of `C`), so the device-owned layout of SW-68 applies without replay only | The `CONT` has to be a `CPY` of its own and the `SSM_CONV` must not read `cols`: the allocator frees `cols` after the `CONT` and may give its bytes to the `SSM_CONV`'s result, which the record would then read while it writes it. If the `SSM_CONV` taps are in another backend's memory (`-ot ssm_conv1d=CPU`), the `CONT` still lowers and the `SSM_CONV` does not, and the scheduler stops with a message that names the `CONT`; the taps belong in the Tesseract buffer. No kind or revision change. |
 | SW-114 | `CPY` with dense rows: the rows after joining the dimensions that follow each other on each side, whole lines, a stride of its own per side; slices of dimensions 2 and 3 when no row length fits (at most 16); tried after the old rules fail | llama.cpp stores the pending rows of the replay as views whose dimensions do not nest (`v` heads against tokens, `g` and `beta` as one row). Without the rule the scheduler stops, because a view of a cache in a Tesseract buffer cannot move. The old rules go first, so the words of every copy they took are unchanged. |
+| SW-115 | The replay takes the state after the `r` pending tokens from snapshot slots that the new tokens of the step before left (one `GATED_DELTA_NET` record per new token with `keep`, each writing its slot), instead of replaying them; the slots are used only when the backend can show that nothing but its own records wrote the cell since (same cell, no other writer in the graph, no non-keep step, no write of the buffer since, enough tokens), else record A of SW-112 runs | No firmware, kind or ABI change; the state after each token is what the K = 1 record writes, bit for bit the state record A computes from the cell (SW-83). The replay's vector work leaves the dependency chain, and what remains is a state copy that needs no vector unit. The cost is one more state pass per layer and step and `n_pend` states per layer in device memory. |
 
 ---
 

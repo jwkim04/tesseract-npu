@@ -1744,8 +1744,22 @@ bool tsr_lower_gdn_replay(const tsr_build_env & env, bool probe, const ggml_tens
         xh = tsr_dram_handle(loc.ch, loc.off + yb + (uint64_t) slot * xb);
     }
     const uint32_t cell_h = b.args[gd::STATE_OUT];            // the cell, with a group (tsr_lower_gdn wrote it for both words)
+    // SW-115: a layer on its cell with keep keeps the state after each new token in a snapshot slot; with valid slots the r pending
+    // tokens are slot r - 1 of the step before
+    // (a layer whose slots the backend did not set up keeps the SW-112 records)
+    bool snap = !probe && cell != nullptr && keep && static_cast<bool>(env.snap_area) && T >= 2 && T <= n_pend;
+    tsr_tloc sl;
+    const uint64_t sb = (uint64_t) Hv * (uint64_t) Sv * (uint64_t) L * TSR_LINE_BYTES;       // one state
+    if (snap && !env.snap_area(cell->view_src != nullptr ? cell->view_src : cell, (uint64_t) n_pend * sb, &sl)) {
+        snap = false;
+    }
+    if (snap && (sl.off % TSR_BEAT_BYTES != 0 || (sl.off + (uint64_t) n_pend * sb) / TSR_BEAT_BYTES > 0x0FFFFFFFull)) {
+        return tsr_fail(why, "GATED_DELTA_NET replay: the snapshot area of %llu bytes is misaligned or beyond a handle",
+                        (unsigned long long) ((uint64_t) n_pend * sb));
+    }
+    const bool use = snap && env.snap_use && r > 0;
     // A (r > 0, always in probe mode): the r pending tokens, Q = K, the attention rows into the sink slot
-    if (probe || r > 0) {
+    if (probe || (r > 0 && !use)) {
         tsr_rec a = b;
         uint32_t * w = a.args;
         w[gd::DST] = xh;
@@ -1765,7 +1779,45 @@ bool tsr_lower_gdn_replay(const tsr_build_env & env, bool probe, const ggml_tens
     }
     // B's states: with a group both on the cell (keep: the cell stays at the state after the replay and B writes the node's dead
     // state rows); without, A wrote R, B continues from there, and with keep B's final state goes to the sink Y
-    if (cell != nullptr) {
+    if (snap) {
+        const auto slot_h = [&](int64_t k) { return tsr_dram_handle(sl.ch, sl.off + (uint64_t) k * sb); };
+        if (use) {
+            tsr_rec c;
+            c.kind = opl::K_CPY;
+            c.n_args = opl::cpy::NARGS;
+            const uint32_t row = (uint32_t) Sv * L;
+            const opl::cpy_args w{ cell_h, row, slot_h((int64_t) r - 1), row, row, Hv32 };
+            opl::put_args(w, c.args);
+            if (!tsr_plan_ok(env, c, why)) {
+                return false;
+            }
+            out->copy.push_back(c);
+        }
+        // the new tokens one at a time: token t reads the state before it (the cell, or slot r - 1 after the replay, for t = 0; else
+        // slot t - 1) and writes slot t; the chain is the one record's tokens with the state passing through DRAM as f32 (SW-83)
+        const tsr_rec base = b;
+        for (int64_t t = 0; t < T; ++t) {
+            tsr_rec q = base;
+            uint32_t * w = q.args;
+            w[gd::STATE_IN] = t > 0 ? slot_h(t - 1) : (use ? slot_h((int64_t) r - 1) : cell_h);
+            w[gd::STATE_OUT] = slot_h(t);
+            w[gd::DST] = base.args[gd::DST] + (uint32_t) t * Hv32 * L;
+            w[gd::Q] = base.args[gd::Q] + (uint32_t) t * base.args[gd::Q_TOKEN_STRIDE];
+            w[gd::K] = base.args[gd::K] + (uint32_t) t * base.args[gd::K_TOKEN_STRIDE];
+            w[gd::V] = base.args[gd::V] + (uint32_t) t * base.args[gd::V_TOKEN_STRIDE];
+            w[gd::G] = base.args[gd::G] + (uint32_t) t * base.args[gd::G_TOKEN_STRIDE];
+            w[gd::BETA] = base.args[gd::BETA] + (uint32_t) t * base.args[gd::BETA_TOKEN_STRIDE];
+            w[gd::N_TOKENS] = 1u;
+            if (!tsr_plan_ok(env, q, why)) {
+                return false;
+            }
+            if (t == 0) {
+                b = q;
+            } else {
+                out->bs.push_back(q);
+            }
+        }
+    } else if (cell != nullptr) {
         b.args[gd::STATE_IN] = cell_h;
         b.args[gd::STATE_OUT] = keep ? state_r : cell_h;
     } else {

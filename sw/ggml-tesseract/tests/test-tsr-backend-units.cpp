@@ -2766,6 +2766,107 @@ static void test_gdn_replay_lowering() {
             }
         }
     }
+    // SW-115, the snapshot slots: with env.snap_area a layer on its cell with keep runs its new tokens one record per token, token t
+    // leaves its state in slot t, and with valid slots (env.snap_use) the r pending tokens are the copy of slot r - 1 into the cell
+    {
+        const uint64_t snap_base = 0x20000000;
+        int snap_calls = 0;
+        const ggml_tensor * snap_cache = nullptr;
+        env.snap_area = [&](const ggml_tensor * cache, uint64_t bytes, tsr_tloc * l) {
+            snap_calls++;
+            snap_cache = cache;
+            if (bytes > (1u << 22)) return false;
+            l->ch = 1;
+            l->off = snap_base;
+            return true;
+        };
+        for (bool use : { false, true }) {
+            for (int r = 0; r <= 2; ++r) {
+                gctx c;
+                rep_opts o;
+                rep_graph g;
+                make_rep_graph(&c, o, &g);
+                rep_val = r;
+                env.snap_use = use;
+                const int64_t S = g.S, hv = g.hv, hk = g.hk, T = g.T, n_pend = g.n_pend;
+                const uint32_t L = (uint32_t) S / 16, Lg = (uint32_t) hv / 16;
+                const uint64_t sb = (uint64_t) hv * S * L * 64;
+                const auto slot = [&](int k) { return H(snap_base + (uint64_t) k * sb); };
+                const uint32_t cell = H(g.cell_off);
+                tsr_gdn_replay_recs rr;
+                snap_calls = 0;
+                const bool ok = tsr_lower_gdn_replay(env, false, g.gdn, g.cpy, 0, &rr, &why);
+                if (!ok) fprintf(stderr, "snapshot lowering: %s\n", why.c_str());
+                CHECK(ok);
+                if (!ok) continue;
+                CHECK(snap_calls == 1 && snap_cache != nullptr && strcmp(snap_cache->name, "cache_s_l0") == 0);   // the cache tensor, not the view
+                const bool take = use && r > 0;
+                CHECK(rr.a.size() == (r > 0 && !take ? 1u : 0u) && rr.copy.size() == (take ? 1u : 0u) && rr.pre.empty());
+                CHECK(rr.bs.size() == (size_t) (T - 1));
+                const tsr_rec & b0 = rr.b;
+                CHECK(b0.kind == opl::K_GATED_DELTA_NET && b0.args[gd::N_TOKENS] == 1u && b0.args[gd::STATE_OUT] == slot(0) &&
+                      b0.args[gd::STATE_IN] == (take ? slot(r - 1) : cell) && b0.args[gd::DST] == H(0x8000000) &&
+                      b0.args[gd::Q] == H(0x100000) && b0.args[gd::K] == H(0x200000) && b0.args[gd::V] == H(0x300000) &&
+                      b0.args[gd::G] == H(0x400000) && b0.args[gd::BETA] == H(0x410000));
+                for (int64_t t = 1; t < T; ++t) {
+                    const tsr_rec & q = rr.bs[(size_t) (t - 1)];
+                    CHECK(q.kind == opl::K_GATED_DELTA_NET && q.args[gd::N_TOKENS] == 1u && q.args[gd::STATE_IN] == slot((int) t - 1) &&
+                          q.args[gd::STATE_OUT] == slot((int) t) && q.args[gd::DST] == H(0x8000000) + (uint32_t) t * (uint32_t) hv * L &&
+                          q.args[gd::Q] == b0.args[gd::Q] + (uint32_t) t * b0.args[gd::Q_TOKEN_STRIDE] &&
+                          q.args[gd::K] == b0.args[gd::K] + (uint32_t) t * b0.args[gd::K_TOKEN_STRIDE] &&
+                          q.args[gd::V] == b0.args[gd::V] + (uint32_t) t * b0.args[gd::V_TOKEN_STRIDE] &&
+                          q.args[gd::G] == b0.args[gd::G] + (uint32_t) t * Lg && q.args[gd::BETA] == b0.args[gd::BETA] + (uint32_t) t * Lg &&
+                          q.args[gd::SCALE] == b0.args[gd::SCALE] && q.args[gd::H_V] == (uint32_t) hv && q.args[gd::H_K] == (uint32_t) hk);
+                }
+                if (take) {                                  // slot r - 1 into the cell: Hv rows of one head's state
+                    const tsr_rec & cp = rr.copy[0];
+                    CHECK(cp.kind == opl::K_CPY && cp.args[opl::cpy::DST] == cell && cp.args[opl::cpy::SRC] == slot(r - 1) &&
+                          cp.args[opl::cpy::ROWS] == (uint32_t) hv && cp.args[opl::cpy::ROW_LINES] == (uint32_t) S * L &&
+                          cp.args[opl::cpy::DST_STRIDE] == (uint32_t) S * L && cp.args[opl::cpy::SRC_STRIDE] == (uint32_t) S * L);
+                } else if (r > 0) {                          // the replay record of SW-112, on the cell
+                    const tsr_rec & a = rr.a[0];
+                    CHECK(a.args[gd::N_TOKENS] == (uint32_t) r && a.args[gd::STATE_IN] == cell && a.args[gd::STATE_OUT] == cell &&
+                          a.args[gd::Q] == a.args[gd::K]);
+                }
+                (void) n_pend;
+            }
+        }
+        // no slots without keep (the state after the new tokens goes to the cell), for one token, in probe mode, and without the
+        // callback: the records of SW-112
+        for (int variant = 0; variant < 4; ++variant) {
+            gctx c;
+            rep_opts o;
+            o.keep = variant != 0;
+            o.T = variant == 1 ? 1 : 2;
+            rep_graph g;
+            make_rep_graph(&c, o, &g);
+            rep_val = 1;
+            env.snap_use = true;
+            const auto saved = env.snap_area;
+            if (variant == 3) env.snap_area = nullptr;
+            tsr_gdn_replay_recs rr;
+            const bool probe = variant == 2;
+            CHECK(tsr_lower_gdn_replay(env, probe, g.gdn, g.cpy, 0, &rr, &why));
+            CHECK(rr.bs.empty() && rr.copy.empty() && rr.a.size() == 1 && rr.b.args[opl::gdn::N_TOKENS] == (uint32_t) o.T);
+            env.snap_area = saved;
+        }
+        // a snapshot area that is not there (the backend set up no slots for the layer): the records of SW-112
+        {
+            gctx c;
+            rep_opts o;
+            rep_graph g;
+            make_rep_graph(&c, o, &g);
+            rep_val = 1;
+            const auto saved = env.snap_area;
+            env.snap_area = [](const ggml_tensor *, uint64_t, tsr_tloc *) { return false; };
+            tsr_gdn_replay_recs rr;
+            CHECK(tsr_lower_gdn_replay(env, false, g.gdn, g.cpy, 0, &rr, &why));
+            CHECK(rr.a.size() == 1 && rr.bs.empty() && rr.copy.empty() && rr.b.args[opl::gdn::N_TOKENS] == (uint32_t) o.T);
+            env.snap_area = saved;
+        }
+        env.snap_area = nullptr;
+        env.snap_use = false;
+    }
     // the replay may run after the last gather only when every node that touches the state cell is before it
     {
         gctx c;

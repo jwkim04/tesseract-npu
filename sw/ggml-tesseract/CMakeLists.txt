@@ -424,6 +424,10 @@ if (TARGET llama AND TARGET tsr_tiny_models AND TARGET ggml-tesseract)
         add_test(NAME ggml_tesseract_mtp_nocell_${_m} COMMAND test-tsr-mtp ${TSR_TINY_MODEL_DIR}/${_m}.gguf 3 8)
         set_tests_properties(ggml_tesseract_mtp_nocell_${_m} PROPERTIES TIMEOUT 600
             ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=4;TSR_GDN_CELL=0;LLAMA_ATTN_ROT_DISABLE=1")
+        # without the snapshot slots (SW-115, TSR_GDN_SNAP=0): every step with pending tokens runs record A of SW-112
+        add_test(NAME ggml_tesseract_mtp_nosnap_${_m} COMMAND test-tsr-mtp ${TSR_TINY_MODEL_DIR}/${_m}.gguf 3 12)
+        set_tests_properties(ggml_tesseract_mtp_nosnap_${_m} PROPERTIES TIMEOUT 600
+            ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=4;TSR_GDN_SNAP=0;LLAMA_ATTN_ROT_DISABLE=1")
         add_test(NAME ggml_tesseract_mtp_card_${_m} COMMAND test-tsr-mtp ${TSR_TINY_MODEL_DIR}/${_m}.gguf 2 9)
         set_tests_properties(ggml_tesseract_mtp_card_${_m} PROPERTIES TIMEOUT 600
             ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_CARD=k4full;LLAMA_ATTN_ROT_DISABLE=1")

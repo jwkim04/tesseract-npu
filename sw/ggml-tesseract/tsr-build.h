@@ -151,6 +151,14 @@ struct tsr_build_env {
     // The replay GATED_DELTA_NET being lowered through tsr_lower_m7: its sink slot (the layer's number among the replay nodes of the
     // graph, tsr_gdn_cell::slot). The backend sets it before it lowers such a node.
     uint32_t gdn_slot = 0;
+    // Build mode: the snapshot slots of the replay GATED_DELTA_NET layers (SW-115): the device area of at least `bytes` bytes (64-byte
+    // aligned, one area per state cache tensor `cache`, the same for every call, never part of a graph's tensors, taken before the
+    // build) in which the records of the new tokens keep the state after each token. Empty: no snapshots, the replay records of
+    // SW-112 as they are.
+    std::function<bool(const ggml_tensor * cache, uint64_t bytes, tsr_tloc *)> snap_area;
+    // Build mode: the slots are valid for this launch (the backend tracked every write of the cell since the step that wrote them), so
+    // a layer with r > 0 pending tokens copies slot r - 1 into its cell instead of replaying them. Part of the plan's identity.
+    bool snap_use = false;
 };
 
 // Pass 1: nodes that cost nothing on the device.
@@ -190,10 +198,16 @@ bool tsr_lower_gdn_group(const tsr_build_env & env, const ggml_tensor * node, co
 // and keep `pre` copies the state into R, so that the graph's CPY of R is right). slot: the layer's sink slot. Probe mode answers
 // supports_op for any r. Build mode reads r with env.read_i32.
 constexpr uint32_t TSR_GDN_REPLAY_PEND_MAX = 16;
+//
+// With env.snap_area (SW-115), a layer on its cell with keep runs the new tokens one record per token: b is the first, `bs` the
+// others, and token t leaves its state in slot t of the layer's snapshot area. With env.snap_use and r > 0 the state after the r
+// pending tokens is slot r - 1 of the step before: `a` is empty, `copy` copies that slot into the cell, and b reads it from the slot.
 struct tsr_gdn_replay_recs {
     std::vector<tsr_rec> pre;
     std::vector<tsr_rec> a;
+    std::vector<tsr_rec> copy;
     tsr_rec b;
+    std::vector<tsr_rec> bs;
 };
 bool tsr_lower_gdn_replay(const tsr_build_env & env, bool probe, const ggml_tensor * node, const ggml_tensor * cell, uint32_t slot,
                           tsr_gdn_replay_recs * out, std::string * why);
