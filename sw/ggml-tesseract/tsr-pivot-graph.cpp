@@ -158,7 +158,7 @@ struct key_hash {
 uint64_t memo_key(uint64_t structure, const tsr_pivot_dev & dev, const tsr_pivot_params & p) {
     key_hash k;
     k.add(structure);
-    k.add(((uint64_t) dev.num_ch << 2) | (dev.qact_pipe ? 2 : 0) | (dev.dual ? 1 : 0));
+    k.add(((uint64_t) dev.num_ch << 3) | (dev.gdn_snap ? 4 : 0) | (dev.qact_pipe ? 2 : 0) | (dev.dual ? 1 : 0));
     k.add(p.window);
     k.add(p.max_moved);
     k.add((uint64_t) p.threshold);
@@ -294,7 +294,12 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
                 // SW-112, PV-17: the gathers of the pending rows of a replay layer (with the FILL that clears a new sequence's rows
                 // and the CPY of the extra states) are one unit that stands for the replay record: it needs the cell of the state and
                 // the pending rows, and no data of the layer's projections, so a movable BLOCK unit lets the search put it under an
-                // MVM unit's streaming
+                // MVM unit's streaming. The builder emits one of two forms at the last gather (SW-112, SW-115), and which one depends on
+                // the backend's state at the launch (r, whether the slots are valid), which no graph shows: record A over the pending
+                // tokens, or with snapshot slots one CPY of a state. The order edges are those of both. The cost is the form the
+                // device takes in the steady state: the CPY when the backend has slots (dev.gdn_snap: the steady state of one sequence's
+                // verification loop; a state write, another sequence's step or a joint ubatch makes the next step replay), else record A. It does not follow keep or the token count (PV-8): the graphs of one node count share
+                // one order, whichever came first.
                 const ggml_tensor * g0 = nodes[sh.pend[0]];
                 int lo = n, hi = -1;
                 bool clean = true;
@@ -322,7 +327,8 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
                 if (clean && lo < i && hi < i) {
                     const ggml_tensor * state = base_of(nodes[sh.cpy]);        // the cache of the Gated DeltaNet state
                     const int64_t Sv = node->src[2]->ne[0], Hv = node->src[2]->ne[1], n_pend = tsr_gdn_pend_count(node);
-                    replay_body[(size_t) lo] = C::GDN_BASE + n_pend * Hv * gdn_head_cycles(Sv);
+                    replay_body[(size_t) lo] = dev.gdn_snap ? C::GLUE_BASE + C::SLOT_COPY_PER_LINE * (Sv * Sv * Hv / 16)
+                                                            : C::GDN_BASE + n_pend * Hv * gdn_head_cycles(Sv);
                     spans.push_back({ lo, hi });
                     // the nodes that fill, gather or move the state's cells come first: the replay record reads the cell and writes
                     // it in place (the builder emits it after the last gather only if they are all before it)

@@ -506,6 +506,11 @@ static tsr_buffer_ctx * tsr_buf(ggml_backend_buffer_t buffer) {
 static tsr::plan::dev_cfg tsr_plan_cfg_m7(tsr_device * d);
 static void tsr_mon_note_mode(tsr_device * d);
 static bool tsr_mm_defer();
+// TSR_GDN_CELL=0 turns the replay cell groups off (the builder then emits record A only; SW-82, SW-115)
+static bool tsr_gdn_cell_on() {
+    const char * e = getenv("TSR_GDN_CELL");
+    return e == nullptr || strcmp(e, "0") != 0;
+}
 
 static bool tsr_dev_open_locked(tsr_device * d) {
     if (d->tp != nullptr) {
@@ -585,6 +590,7 @@ static bool tsr_dev_open_locked(tsr_device * d) {
         d->pivot = (pe == nullptr || pe[0] == '\0' || atoi(pe) != 0) && tsr_mm_defer() &&
                    tsr_kind_in_image(d->kind_mask, tsr::opl::K_MUL_MAT_BEGIN) && tsr_kind_in_image(d->kind_mask, tsr::opl::K_MUL_MAT_END);
         d->pivot_dev = tsr_pivot_dev_of(c->num_ch, c->caps);
+        d->pivot_dev.gdn_snap = d->snap_on && tsr_gdn_cell_on();     // SW-115: the replay layer costs a state copy, not the replay (PV-18)
         TSR_DBG(1, "Tesseract Pivot (graph_optimize): %s\n", d->pivot ? "on" : "off");
     }
     if (getenv("TSR_KINDS") != nullptr) {
@@ -3272,8 +3278,7 @@ static tsr_build_env tsr_env_of(tsr_device * d) {
             return true;
         };
     }
-    static const char * cell_env = getenv("TSR_GDN_CELL");
-    e.gdn_cell = cell_env == nullptr || strcmp(cell_env, "0") != 0;
+    e.gdn_cell = tsr_gdn_cell_on();
     return e;
 }
 

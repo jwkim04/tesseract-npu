@@ -859,10 +859,14 @@ static void test_moves_qwen(int64_t T) {
     CHECK(tsr_pivot_check_order(orig, rep.graph, rep.node_order));
 }
 
-// The replay layer (SW-112, PV-17): the gathers of the pending rows are one unit that stands for the replay record, movable, behind
-// the nodes that clear and move the state's cell and ahead of the recurrence; the search can put it under the streaming of a product.
-static void test_replay_layer(int64_t T, bool keep) {
+// The replay layer (SW-112, PV-17, PV-18): the gathers of the pending rows are one unit that stands for the replay record, movable,
+// behind the nodes that clear and move the state's cell and ahead of the recurrence; the search can put it under the streaming of a
+// product. Its cost is record A over n_pend tokens, or with snapshot slots (dev.gdn_snap) the copy of one state; the units, the
+// order edges and the node order constraints are those of both forms.
+static void test_replay_layer(int64_t T, bool keep, bool snap) {
     gctx g;
+    tsr_pivot_dev dev = card_dev();
+    dev.gdn_snap = snap;
     qwen_dims d;
     const int layers = 3;
     ggml_tensor * inp = g.f32(d.E, T, "inp_embd");
@@ -885,14 +889,19 @@ static void test_replay_layer(int64_t T, bool keep) {
     // the units: the gathers of the pending rows (with their FILL and extra-state CPY) are one movable block that costs the replay
     {
         tsr_pivot_graph pg;
-        CHECK(tsr_pivot_analyze(g.gf, card_dev(), &pg));
+        CHECK(tsr_pivot_analyze(g.gf, dev, &pg));
         for (const qwen_replay_nodes & n : L) {
             const int u = unit_of(pg, orig, n.pend[0]);
             CHECK(u == unit_of(pg, orig, n.pend[1]) && u == unit_of(pg, orig, n.pend[2]) && u == unit_of(pg, orig, n.fill[0]) &&
                   u == unit_of(pg, orig, n.extra[2]));
             CHECK(u != unit_of(pg, orig, n.gdn) && has_pred(pg, unit_of(pg, orig, n.gdn), u));
             const tsr_pivot_unit & x = pg.units[(size_t) u];
-            CHECK(x.cls == TSR_PIVOT_BLOCK && x.movable && x.body > 3000 + 2 * 48 * 2000);                 // n_pend tokens of 48 heads
+            CHECK(x.cls == TSR_PIVOT_BLOCK && x.movable);
+            if (snap) {
+                CHECK(x.body == 1300 + 2 * (128 * 128 * 48 / 16));                  // one CPY of a state: 49,152 lines of 64 bytes at 2 a line
+            } else {
+                CHECK(x.body == 3300 + 2 * 48 * (128 * 129 / 8 + (19 * 128 + 15) / 16 + 9 * 128 / 2 + 122 + 126));   // n_pend tokens of 48 heads
+            }
             // the nodes that fill, gather and move the state's cell are before it (an order edge for the builder)
             bool ordered = false;
             for (const auto & e : pg.before) {
@@ -906,10 +915,10 @@ static void test_replay_layer(int64_t T, bool keep) {
     }
     // the search: valid, never slower in the model, the gathers stay behind the cell's nodes and ahead of the recurrence and the stores
     tsr_pivot_report rep;
-    tsr_pivot_optimize(g.gf, card_dev(), tsr_pivot_params(), &rep);
+    tsr_pivot_optimize(g.gf, dev, tsr_pivot_params(), &rep);
     CHECK(rep.ran && rep.applied && !rep.refused && rep.cycles_after <= rep.cycles_before);
     CHECK(tsr_pivot_check_order(orig, rep.graph, rep.node_order));
-    if (g_verbose) { printf("replay layers, T %lld, keep %d:\n", (long long) T, (int) keep); print_moves(rep); }
+    if (g_verbose) { printf("replay layers, T %lld, keep %d, snap %d:\n", (long long) T, (int) keep, (int) snap); print_moves(rep); }
     const ggml_cgraph * cg = g.gf;
     for (const qwen_replay_nodes & n : L) {
         const int ip = std::max({ node_index(cg, n.pend[0]), node_index(cg, n.pend[1]), node_index(cg, n.pend[2]) });
@@ -935,6 +944,79 @@ static void test_replay_layer(int64_t T, bool keep) {
         CHECK(f.conv_cont[(size_t) icv] == node_index(cg, n.cont) && f.conv_silu[(size_t) icv] == node_index(cg, n.silu));
     }
     unplace_graph(g.gf);
+}
+
+// The two forms of the replay layer (record A, or a state copy with snapshot slots) differ in the cost of the replay unit and in
+// nothing else: the units, their predecessors, the groups and the order constraints are the same, so the node order that is valid for
+// one is valid for the other, and the cost follows neither keep nor the token count (PV-8). The memo does not mix the two devices.
+static void test_replay_forms() {
+    struct built {
+        gctx g;
+        std::vector<qwen_replay_nodes> L;
+    };
+    auto build = [](built & b, int64_t T, bool keep) {
+        qwen_dims d;
+        ggml_tensor * inp = b.g.f32(d.E, T, "inp_embd");
+        ggml_set_input(inp);
+        ggml_tensor * rs_idx = ggml_new_tensor_1d(b.g.ctx, GGML_TYPE_I32, 1);
+        ggml_set_name(rs_idx, "rs_s_copy");
+        ggml_tensor * rep_cols = ggml_new_tensor_2d(b.g.ctx, GGML_TYPE_I32, d.DC - 1, 1);
+        ggml_set_name(rep_cols, "rs_rep_cols");
+        ggml_tensor * rep_n = ggml_new_tensor_1d(b.g.ctx, GGML_TYPE_I32, 1);
+        ggml_set_name(rep_n, "rs_rep_n");
+        ggml_tensor * cur = ggml_scale(b.g.ctx, inp, 1.0f);
+        b.g.expand(cur);
+        for (int il = 0; il < 3; ++il) {
+            b.L.push_back(qwen_replay_layer(b.g, d, cur, il, T, rs_idx, rep_cols, rep_n, 2, keep));
+            cur = b.L.back().l_out;
+        }
+        b.g.expand(cur);
+    };
+    tsr_pivot_dev rec = card_dev(), snap = card_dev();
+    snap.gdn_snap = true;
+    int64_t snap_body = -1;
+    for (const auto & tk : { std::pair<int64_t, bool>{ 1, false }, { 2, true }, { 3, true }, { 16, false } }) {
+        built b;
+        build(b, tk.first, tk.second);
+        const std::vector<ggml_tensor *> orig = nodes_of(b.g.gf);
+        tsr_pivot_graph pr, ps;
+        CHECK(tsr_pivot_analyze(b.g.gf, rec, &pr) && tsr_pivot_analyze(b.g.gf, snap, &ps));
+        CHECK(pr.units.size() == ps.units.size() && pr.unit_nodes == ps.unit_nodes && pr.unit_of == ps.unit_of && pr.chains == ps.chains &&
+              pr.groups == ps.groups && pr.before == ps.before);
+        int n_replay = 0;
+        for (size_t u = 0; u < pr.units.size(); ++u) {
+            CHECK(pr.units[u].preds == ps.units[u].preds && pr.units[u].cls == ps.units[u].cls && pr.units[u].movable == ps.units[u].movable);
+            if (pr.units[u].body != ps.units[u].body) {
+                n_replay++;
+                CHECK(pr.units[u].movable && ps.units[u].movable && ps.units[u].body < pr.units[u].body);
+                if (snap_body < 0) snap_body = ps.units[u].body;
+                CHECK(ps.units[u].body == snap_body);                         // the same for every token count and keep
+            } else {
+                CHECK(pr.units[u].body == ps.units[u].body && pr.units[u].mvm == ps.units[u].mvm && pr.units[u].issue == ps.units[u].issue);
+            }
+        }
+        CHECK(n_replay == 3);                                                 // the three layers' replay units, nothing else
+        // an order the search finds for one form passes the validator of the graph that was analysed for the other
+        tsr_pivot_report rep;
+        tsr_pivot_optimize(b.g.gf, snap, tsr_pivot_params(), &rep);
+        CHECK(rep.ran && !rep.refused && tsr_pivot_check_order(orig, pr, rep.node_order));
+    }
+    // the memo is keyed by the device facts: an order searched without slots is not served to a device with them
+    {
+        built a, b;
+        build(a, 2, true);
+        build(b, 2, true);
+        tsr_pivot_memo memo;
+        tsr_pivot_report ra, rb, rc;
+        tsr_pivot_optimize(a.g.gf, rec, tsr_pivot_params(), &ra, nullptr, &memo);
+        CHECK(ra.ran && !ra.memo_hit);
+        tsr_pivot_optimize(b.g.gf, snap, tsr_pivot_params(), &rb, nullptr, &memo);
+        CHECK(rb.ran && !rb.memo_hit);
+        built c;
+        build(c, 2, true);
+        tsr_pivot_optimize(c.g.gf, snap, tsr_pivot_params(), &rc, nullptr, &memo);
+        CHECK(rc.memo_hit && !rc.conflict && !rc.refused);
+    }
 }
 
 // The node validator refuses orders the search never makes.
@@ -1641,6 +1723,7 @@ static void test_dev_of_caps() {
     CHECK(dual.dual && !dual.qact_pipe);
     CHECK(pipe.num_ch == 2 && !pipe.dual && pipe.qact_pipe);
     CHECK(both.dual && both.qact_pipe);
+    CHECK(!none.gdn_snap && !both.gdn_snap);                       // the backend sets the snapshot slots, CAPS does not
 }
 
 int main(int argc, char ** argv) {
@@ -1654,8 +1737,11 @@ int main(int argc, char ** argv) {
     test_moves_gemma(64);
     test_moves_qwen(1);
     test_moves_qwen(64);
-    test_replay_layer(1, false);
-    test_replay_layer(2, true);
+    for (bool snap : { false, true }) {
+        test_replay_layer(1, false, snap);
+        test_replay_layer(2, true, snap);
+    }
+    test_replay_forms();
     test_validator();
     test_token_independence();
     test_gdn_state_cost_independent_of_batch();

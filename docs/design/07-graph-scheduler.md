@@ -25,7 +25,7 @@ predict a time.
   `cgraph->nodes` and nothing else. The hook runs once for each graph the scheduler splits, outside the device
   mutex. It searches the first graph of a structure; a later graph of that structure gets the same order from a
   memo (§6.6). It reads no tensor data and nothing from the device but what the device open fixed (the channel count,
-  the dual weight stream and the QACT scale pipeline).
+  the dual weight stream, the QACT scale pipeline and whether the backend keeps snapshot slots for the replay).
 - Pivot has two parts. The core (`sw/ggml-tesseract/tsr-pivot.{h,cpp}`, in `tsr_lower`) knows nothing of ggml: it
   takes units with predecessors and costs and returns an order (§2 to §5). The adapter
   (`sw/ggml-tesseract/tsr-pivot-graph.{h,cpp}`) turns the nodes of a split into units, applies the order and
@@ -363,9 +363,14 @@ Two more rules:
 
 The class of a unit is the first rule that matches one of its compute nodes:
 
-0. The replay gathers of a Gated DeltaNet layer: BLOCK and `movable`, `body` = the cost of the replay record for `n_pend` tokens
-   (`GDN_BASE` + `n_pend` · H_v · the per-head time of §4.2). Pivot reads no data, so it takes the worst count; the real count `r` is 0 to
-   `n_pend`.
+0. The replay gathers of a Gated DeltaNet layer: BLOCK and `movable` (PV-17, PV-18). The builder emits one of two forms at the
+   last gather, and the backend picks it at the launch (SW-112, SW-115). With snapshot slots, the step takes the state after the
+   `r` pending tokens from slot `r - 1` and one `CPY` copies it into the cell. Without them, or when the slots are not valid,
+   record A replays the `r` tokens. Pivot reads no data and sees no `r`, so `body` is the form of the steady state. With the
+   backend's slots (`gdn_snap`) it is the copy of one state: `GLUE_BASE` + 2 · S_v² · H_v / 16, the lines of the state at one
+   LD cycle and one ST cycle each on the DMA unit (`cyc_ldst`, `cyc_st`). Without them it is the replay of `n_pend` tokens
+   (`GDN_BASE` + `n_pend` · H_v · the per-head time of §4.2). The cost does not follow `keep` or the token count: the graphs of
+   one node count have one order (PV-8, PV-16). The units, the order edges and the order constraints are the same for both forms.
 1. A router chain: BLOCK, `body` from the expert count (the first dimension of the SOFT_MAX).
 2. A GATED_DELTA_NET with a value input: BLOCK, `body` from the head size S_v and the head count H_v of the value
    input.
@@ -415,7 +420,7 @@ name. These are the things that change with the batch: llama.cpp keeps the topol
 links and its use counts, the same for every batch, and the weights are the same for every batch.
 
 The memo. `tsr_pivot_memo` maps a key to a node order; an empty order means that the original order stays. The key of
-the map mixes the structure key with the device (the channel count, the dual weight stream and the QACT scale pipeline) and the search
+the map mixes the structure key with the device (the channel count, the dual weight stream, the QACT scale pipeline and the snapshot slots) and the search
 parameters. The memo holds at most 256 entries. The backend keeps one memo in each backend instance. One backend
 instance belongs to one llama.cpp context, which has its own scheduler and its own ggml-alloc plan, so the memo
 covers exactly the graphs that share a plan. The scheduler calls the hook from one thread, so the memo needs no
@@ -503,7 +508,7 @@ permutation is a function of the structure, so the identity of a graph is stable
 `TSR_PIVOT` is read once when a device opens. `0` turns the pass off; any other value, or none, leaves it on.
 The pass also does nothing when `TSR_MM_DEFER` is `0`, or when the booted image (narrowed by `TSR_KINDS`) lacks
 MUL_MAT_BEGIN or MUL_MAT_END: without the split a reorder gains nothing in the model. The parameters are the
-defaults of §5.1. The device fixes three inputs at open: the number of DDR channels, the dual weight stream (`CAPS` bit 16) and the QACT scale pipeline (`CAPS` bit 17).
+defaults of §5.1. The device fixes four inputs at open: the number of DDR channels, the dual weight stream (`CAPS` bit 16), the QACT scale pipeline (`CAPS` bit 17) and the snapshot slots of the replay (`TSR_GDN_SNAP` on, the default, and `TSR_GDN_CELL` not 0; SW-115).
 
 ### 8.2 Log
 
@@ -582,3 +587,4 @@ mapping from units to its objects: a move carries unit numbers only. The core is
 | PV-15 | The constants are one table with a source for each; they are coarse and only rank the alternatives | A cost that is wrong by a few percent changes no order; a cost that is wrong in kind shows in the tests' hand arithmetic and in the profile report |
 | PV-16 | One order per structure, remembered in the backend instance by a structure key; a later graph gets the first graph's order after a check, and a graph that refuses it stops the backend | ggml-alloc replays the plan by node index, so a different permutation of one structure corrupts silently; a property that the pass enforces does not depend on every cost staying independent of the batch |
 | PV-17 | The gathers of the pending rows of a replay layer are one BLOCK unit marked `movable`, after the nodes that fill, gather and move the state's cells; the search hoists a movable BLOCK unit for itself, like a unit with MVM work | The replay record needs the cell and the pending rows from the previous step and none of the layer's projections, so it can run while a matrix product streams. Hoisted as an ancestor only, it would never leave the place right before the recurrence, which is on the dependency chain (SW-112). Only a unit that the adapter marks moves for itself, so the order of every other graph is unchanged |
+| PV-18 | The cost of the replay unit is that of the form the device takes in the steady state: the copy of one state when the backend keeps snapshot slots (and the replay cell is on), else record A; it never follows `keep` or the token count | The form of one launch depends on the backend's state (`r`, whether the slots are valid), which no graph shows, and the graphs of a structure share one order. A step with pending tokens takes the slots when the step before on that layer was the same sequence's, ran with `keep`, and nothing else wrote the cell; that is the steady state of a verification loop, so the model has the copy, which costs less than record A. The edges are the same: both forms read the cell and the pending rows and write the cell at the last gather |

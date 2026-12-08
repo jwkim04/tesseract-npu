@@ -57,6 +57,10 @@ struct tsr_pivot_dev {
     uint32_t num_ch = 4;       // DDR channels (each weight is spread over all of them)
     bool     dual  = false;    // CAPS_MVM_DUAL: a decode MVM reads two weight streams per channel
     bool     qact_pipe = false;   // CAPS_QACT_PIPE: QACT computes the A32 block scales in a pipeline
+    // The backend keeps snapshot slots for the pending tokens of the Gated DeltaNet replay (SW-115, TSR_GDN_SNAP): a replay layer
+    // then costs a state copy in the steady state, not the replay record (set only with the replay cell on, TSR_GDN_CELL not 0). Pivot
+    // reads no data, so this is all it knows of the form.
+    bool     gdn_snap = false;
 };
 
 // The device facts of a core that has num_ch DDR channels and reads caps in its identification register CAPS.
@@ -92,6 +96,9 @@ namespace tsr_pivot_costs {
     constexpr int64_t ROUTER_PER_EXPERT = 96;
     constexpr int64_t GDN_BASE          = 3300;
     constexpr int64_t GDN_HEAD_EXTRA    = 126;   // the per-head time of VU §7.12.8 plus this, 3,040 for S_v 128
+    // BLOCK: the replay layer with snapshot slots: one CPY of a state (slot to cell), GLUE_BASE plus the DMA unit's LD and ST of the
+    // state's lines at one line a cycle (cyc_ldst, cyc_st in sw/sim/tsr_sim.c); a state of S_v x S_v x H_v f32 is S_v^2 H_v / 16 lines
+    constexpr int64_t SLOT_COPY_PER_LINE = 2;
     // ATTN: FLASH_ATTN_EXT (its real time depends on the context)
     constexpr int64_t ATTN_FRONT = 500;
     constexpr int64_t ATTN_MVM   = 6000;

@@ -1540,7 +1540,7 @@ other launch that wrote it, such as a state load, a clear, a ubatch whose recurr
 split); and the step before had at least `r` tokens. The decision is all layers or none, because one plan holds them all. Every graph with replay layers sets
 the record of each layer after its launch: with `keep` the slots, else none. A second sequence takes the slots over
 (one set per layer), so alternating sequences replay. A cache that is freed takes its slots and records with it.
-`TSR_GDN_SNAP=0` turns the slots off. The counters hook reports the layer steps that took a slot and those that
+`TSR_GDN_SNAP=0` turns the slots off. Tesseract Pivot sees neither `r` nor the validity of the slots, so its replay unit costs the copy of one state when the slots are on and the replay cell is on (`TSR_GDN_CELL` not 0), and record A otherwise (PV-18); the unit and its order edges are the same for both forms. The counters hook reports the layer steps that took a slot and those that
 replayed. Tests: `test_gdn_replay_lowering` pins the words; `test-tsr-mtp` runs a state reload, a new sequence on a
 used cell, two sequences and a sequence copy and compares every row with plain decoding, bit for bit. It also runs a
 joint ubatch of two sequences, whose conv and recurrence run on the CPU (SW-112 above). The rows of that ubatch and of
