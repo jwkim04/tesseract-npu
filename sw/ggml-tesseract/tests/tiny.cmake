@@ -251,8 +251,10 @@ if (TARGET llama)
     set_tests_properties(ggml_tesseract_graph_qwen_tiny_ub1024 PROPERTIES TIMEOUT 300
                          ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal")
     # KV sharing across list cuts (SW-43, SW §9.3 FA_NEW): the tiny Gemma 4 whose last two layers attend to the K and V planes of the
-    # first two, a prefill ubatch of 365 tokens (the first three prompts joined, -ub 1024) whose MSUM and new-cell indices take 138
-    # preload lines per FLASH_ATTN, so the op lists are cut (4 launches), then the decodes (one launch each). The FLASH_ATTNs of the sharing layers name the SET_ROWS indices of the owner layers as their new cells.
+    # first two, a prefill ubatch of 365 tokens (the first three prompts joined, -ub 1024): the owner layers' FLASH_ATTNs take 138
+    # preload lines each, so the op lists are cut (2 launches). The sharing layers' FLASH_ATTNs, with the pruned output row only (patch
+    # 0002, SW-111), sit in the later list and name the SET_ROWS indices of the owner layers as their new cells (FA_NEW, read from the
+    # backend's copy of those indices). Then the decodes (one launch each).
     add_test(NAME ggml_tesseract_graph_gemma_tiny_shared_ub1024
              COMMAND ${_tiny_py} ${_tiny_m7} graph --klcheck $<TARGET_FILE:klcheck>
                      --model ${TSR_TINY_MODEL_DIR}/gemma4-tiny-shared-q8_0.gguf --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
@@ -276,7 +278,7 @@ if (TARGET llama)
     endif()
 endif()
 
-# ---- the weight scale of a MUL_MAT_ID (SW-109) ---------------------------------------------------------
+# ---- the weight scale of a MUL_MAT_ID (SW-110) ---------------------------------------------------------
 # llama.cpp's loader probes a weight with its scale operand (ggml_mul_mat_id_ext) and puts the scale into the weight's buffer: the tiny MoE
 # Gemma 4 (16 experts, ffn_down_exps.scale) must place every ffn_down_exps in a Tesseract weight buffer, with its scale raw beside it, and
 # the decode graph's MUL_MAT_ID records must carry the scale table (the debug line says "+ scale"). A refusal in the probe would put the

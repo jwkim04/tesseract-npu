@@ -7,9 +7,10 @@
 #   third_party/apply-patches.sh --reverse   un-apply (reverse order)
 #
 # The patches carry our llama.cpp changes until a fork exists (spec 규칙 4, docs/llama-pin.md).
-# Regenerate 0001 after editing the hook inside the submodule with:
-#   git -C third_party/llama.cpp add -N <new files> && git -C third_party/llama.cpp diff > third_party/patches/0001-ggml-tesseract.patch
+# Regenerate one patch after editing the submodule with a diff limited to the files that patch owns:
+#   git -C third_party/llama.cpp add -N <new files> && git -C third_party/llama.cpp diff -- <its files> > third_party/patches/<name>.patch
 #   git -C third_party/llama.cpp reset -q -- <new files>
+# (0001 owns the hook files, 0002 owns src/models/gemma4.cpp).
 set -euo pipefail
 
 PIN=aa16847d7c49c1094d076dc8e1cdd2413b485a98

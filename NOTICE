@@ -12,8 +12,8 @@ Copyright (c) 2023-2026 The ggml authors
   - sw/sim/tsr_ref.c (tsr_get_scale_min_k4), sw/sim/tests/ref_math_gelu16.c and
     sw/sim/tests/test_ref_vu.c contain code transcribed from ggml.
   - docs/fig/logos/llamacpp.svg is the llama.cpp icon.
-  - third_party/patches/0001-ggml-tesseract.patch (the author's change, Apache-2.0) carries
-    context lines of llama.cpp files.
+  - third_party/patches/0001-ggml-tesseract.patch and 0002-gemma4-prune-inputs.patch (the author's
+    changes, Apache-2.0) carry context lines of llama.cpp files.
   - third_party/llama.cpp is a Git submodule (https://github.com/ggml-org/llama.cpp, pinned
     commit e3797b184d428c7a019362612b76971f60af6670): a separate project with its own license
     (MIT) and the notices of the code vendored in it.

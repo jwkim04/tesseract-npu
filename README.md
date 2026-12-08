@@ -216,7 +216,7 @@ compiler alone, the targets it needs) and downloads the model. By hand:
 
 ```sh
 git clone --recurse-submodules https://github.com/jwkim04/tesseract-npu.git tesseract && cd tesseract
-third_party/apply-patches.sh                 # hooks ggml-tesseract into the pinned llama.cpp
+third_party/apply-patches.sh                 # applies our llama.cpp patches (the ggml-tesseract hook, Gemma 4 prune inputs)
 sw/ctrl/tools/install-toolchain.sh           # RISC-V toolchain for the firmware, user space, no sudo
 cmake -S . -B build/dev -DCMAKE_BUILD_TYPE=Release
 cmake --build build/dev -j4

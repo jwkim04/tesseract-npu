@@ -3318,7 +3318,7 @@ static void tsr_check_fanew_source(const ggml_cgraph * cg, const tsr_kv_write & 
 }
 
 // MUL_MAT_ID (SW-62): the weights resolved to W_OFF and EXP_STRIDE (placed, or converted at graph_compute like MUL_MAT's), then
-// the record from tsr-build; its weight scale operand src[3] (SW-109) is the record's table. With a scale group (SW-64, a chain
+// the record from tsr-build; its weight scale operand src[3] (SW-110) is the record's table. With a scale group (SW-64, a chain
 // of synthetic graphs) the record carries the table and a CPY moves its result into the MUL's tensor (the allocator may have put
 // that tensor over the MUL_MAT_ID's inputs), unless both tensors are the same bytes.
 static void tsr_lower_mul_mat_id_node(tsr_device * d, tsr_segment & seg, tsr_gctx & g, ggml_cgraph * cgraph, int i,

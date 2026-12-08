@@ -310,7 +310,7 @@ larger one, as the core requires.
 | MUL_MAT with its epilogue | `tsr_fusion_user`, `tsr_fuse_pair_shape`, `tsr_softcap_shape` | the MUL_MAT, whose result has one use, then the ADD (a bias or the residual) or the SCALE, and for a SCALE the softcap chain TANH and the closing SCALE |
 | RMS_NORM with its MUL | `tsr_fuse_pair_shape` | the RMS_NORM and the MUL by a weight |
 | Router chain | `tsr_moe_route_match` | SOFT_MAX, ARGSORT, GET_ROWS, SUM_ROWS, CLAMP, DIV |
-| Expert scale chain (synthetic graphs; llama.cpp passes the scale as an operand of the MUL_MAT_ID, SW-109) | `tsr_moe_scale_match` | MUL_MAT_ID, the REPEAT and GET_ROWS of the scale table, the MUL |
+| Expert scale chain (synthetic graphs; llama.cpp passes the scale as an operand of the MUL_MAT_ID, SW-110) | `tsr_moe_scale_match` | MUL_MAT_ID, the REPEAT and GET_ROWS of the scale table, the MUL |
 | SSM_CONV with its SILU | `tsr_conv_group_shape` | SSM_CONV and the SILU after it |
 
 - When the members of a group are not contiguous, the whole span from the first to the last compute node is one

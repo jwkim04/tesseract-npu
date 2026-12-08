@@ -37,7 +37,7 @@ the full setup by hand; the script installs the compiler alone (`--steps xpack,c
 needs and runs no `ctest`.
 
 llama.cpp is a git submodule pinned to one commit ([`docs/llama-pin.md`](llama-pin.md)). The backend hooks
-into it through the patch in `third_party/patches/`.
+into it through the patches in `third_party/patches/`.
 
 ```sh
 git submodule update --init
