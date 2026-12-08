@@ -2169,14 +2169,24 @@ static void tsr_moe_groups(const tsr_build_env & env, const ggml_cgraph * cg, ts
     }
 }
 
-// The state cell group of a GATED_DELTA_NET node i (tsr_gdn_cell, SW-82): the shape of llama.cpp's build_rs /
-// build_recurrent_attn in the graph. The state operand is RESHAPE / VIEW (offset 0) nodes over GET_ROWS(RESHAPE(cache), ids)
-// with one id per sequence (no extra states); the new state is the VIEW of the node's result behind the attention rows,
-// and its only reader is one CPY into rows of the same cache. Nothing else reads the gathered copy or the result's state
-// rows (tsr_gdn_state_shape: the graph's structure alone, no addresses and no values), and no node between the gather and
-// the CPY touches the cache rows the CPY writes (tsr_gdn_state_group, by address). Fills *c (gather, cpy, ids, n, cell0 and,
-// with the ids' values from env.read_i32, in_place) and returns true when the group has this shape.
-bool tsr_gdn_state_shape(const ggml_cgraph * cg, int i, tsr_gdn_shape * sh) {
+// The state cell group of a GATED_DELTA_NET node i (tsr_gdn_cell, SW-82), in the two shapes llama.cpp's build_rs /
+// build_recurrent_attn gives the graph (tsr_gdn_state_shape tries the first, then the second; no addresses and no values).
+//
+// The state read from the cache (tsr_gdn_view_shape; build_rs from_cache, llama.cpp's graph without rollback snapshots): the state
+// operand is RESHAPE nodes over a VIEW of the cache cells the sequences own (rs_head ..), the new state is the VIEW of the
+// node's result behind the attention rows, and its only reader is one CPY into the same cells. The gather and the move of
+// the cells that a new sequence or a rejection needs are separate nodes before the GATED_DELTA_NET (zero rows when every
+// sequence keeps its cell). Nothing else reads the cell view or the result's state rows. The record reads the cells and writes the
+// new state back into them whatever the graph moved there before it: the group is in place by structure.
+//
+// The state gathered (tsr_gdn_gather_shape; the rollback snapshots, SW-83): the state operand is RESHAPE / VIEW (offset
+// 0) nodes over GET_ROWS(RESHAPE(cache), ids) with one id per sequence (no extra states); the new state is the same VIEW, and its
+// only reader is one CPY into rows of the same cache. Nothing else reads the gathered copy or the result's state rows. The
+// group is in place when the ids say that every sequence keeps its cell (tsr_gdn_state_group reads them).
+//
+// In both, no node between the state's first read (the gather, the GATED_DELTA_NET) and the CPY touches the cache rows the CPY
+// writes (tsr_gdn_state_group, by address).
+static bool tsr_gdn_gather_shape(const ggml_cgraph * cg, int i, tsr_gdn_shape * sh) {
     const ggml_tensor * node = cg->nodes[i];
     const int n_nodes = cg->n_nodes;
     if (node->src[5] == nullptr || node->src[0] == nullptr || node->src[2] == nullptr) {
@@ -2266,9 +2276,127 @@ bool tsr_gdn_state_shape(const ggml_cgraph * cg, int i, tsr_gdn_shape * sh) {
     return true;
 }
 
+static bool tsr_gdn_view_shape(const ggml_cgraph * cg, int i, tsr_gdn_shape * sh) {
+    const ggml_tensor * node = cg->nodes[i];
+    const int n_nodes = cg->n_nodes;
+    if (node->src[5] == nullptr || node->src[0] == nullptr || node->src[2] == nullptr || node->src[6] != nullptr ||
+        node->src[7] != nullptr || node->src[8] != nullptr || node->src[9] != nullptr || tsr_param_i32(node, 1) != 0) {
+        return false;                                             // no state, or the replay form (src[6..9]): not this group
+    }
+    const int64_t Sv = node->src[2]->ne[0], Hv = node->src[2]->ne[1], T = node->src[2]->ne[2], ns = node->src[2]->ne[3];
+    if (std::min<int64_t>(T, tsr_param_i32(node, 0)) != 1) {
+        return false;                                             // snapshot slots: the gathered form
+    }
+    const int64_t D = Sv * Sv * Hv;
+    std::vector<const ggml_tensor *> chain;                     // the RESHAPE nodes of the state operand and the VIEW of the cells
+    const ggml_tensor * t = node->src[5];
+    while (t != nullptr && t->op == GGML_OP_RESHAPE) {
+        chain.push_back(t);
+        t = t->src[0];
+    }
+    if (t == nullptr || t->op != GGML_OP_VIEW || t->view_src == nullptr) {
+        return false;
+    }
+    chain.push_back(t);
+    const ggml_tensor * view = t, * cache = t->view_src;
+    if (cache->op != GGML_OP_NONE || cache->type != GGML_TYPE_F32 || cache->ne[0] != D || (uint64_t) cache->nb[1] != 4ull * (uint64_t) D ||
+        view->type != GGML_TYPE_F32 || view->ne[0] != D || view->ne[1] != ns || view->ne[2] != 1 || view->ne[3] != 1 ||
+        (ns > 1 && (uint64_t) view->nb[1] != 4ull * (uint64_t) D) || view->view_offs % cache->nb[1] != 0) {
+        return false;
+    }
+    for (const ggml_tensor * m : chain) {
+        if ((m->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || m->view_src != cache || m->view_offs != view->view_offs) {
+            return false;                                         // someone outside the graph reads the cells; not one run of cells
+        }
+    }
+    // the new state's view and its CPY
+    const size_t att_bytes = (size_t) (4 * Sv * Hv * T * ns);
+    int ik = -1;
+    for (int j = i + 1; j < n_nodes; ++j) {
+        const ggml_tensor * u = cg->nodes[j];
+        if (u->op == GGML_OP_CPY && u->src[0] != nullptr && u->src[0]->view_src == node && u->src[0]->view_offs == att_bytes) {
+            if (ik >= 0) {
+                return false;                                     // two copies of the state
+            }
+            ik = j;
+        }
+    }
+    if (ik < 0 || (cg->nodes[ik]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return false;
+    }
+    const ggml_tensor * cpy = cg->nodes[ik];
+    const ggml_tensor * ns_view = cpy->src[0];
+    if (cpy->type != GGML_TYPE_F32 || cpy->view_src != cache || cpy->view_offs != view->view_offs || cpy->ne[0] != D ||
+        cpy->ne[1] != ns || cpy->ne[2] != 1 || cpy->ne[3] != 1 || (ns > 1 && (uint64_t) cpy->nb[1] != 4ull * (uint64_t) D) ||
+        ggml_nelements(ns_view) != D * ns || !ggml_is_contiguous(ns_view)) {
+        return false;                                             // the CPY does not write the cells the state is read from
+    }
+    // readers of the cell view (its chain), and of the result's state rows (the CPY only)
+    for (int j = 0; j < n_nodes; ++j) {
+        const ggml_tensor * u = cg->nodes[j];
+        if (u == node || u == cpy || ggml_is_empty(u) || std::find(chain.begin(), chain.end(), u) != chain.end()) {
+            continue;
+        }
+        for (int q = 0; q < GGML_MAX_SRC; ++q) {
+            const ggml_tensor * x = u->src[q];
+            if (x == nullptr) continue;
+            if (std::find(chain.begin(), chain.end(), x) != chain.end()) {
+                return false;                                     // another reader of the state cells' view
+            }
+            if (x->view_src == node && x->view_offs >= att_bytes) {
+                return false;                                     // another reader of the result's state rows
+            }
+        }
+    }
+    sh->gather = -1;
+    sh->cpy = ik;
+    sh->slots = 1;
+    sh->n_seq = (uint32_t) ns;
+    sh->cell0 = (int32_t) (view->view_offs / cache->nb[1]);
+    sh->ids = nullptr;
+    sh->from_cache = true;
+    return true;
+}
+
+bool tsr_gdn_state_shape(const ggml_cgraph * cg, int i, tsr_gdn_shape * sh) {
+    *sh = tsr_gdn_shape();
+    return tsr_gdn_view_shape(cg, i, sh) || tsr_gdn_gather_shape(cg, i, sh);
+}
+
 static bool tsr_gdn_state_group(const tsr_build_env & env, const ggml_cgraph * cg, int i, tsr_gdn_cell * c) {
     tsr_gdn_shape sh;
-    if (!env.gdn_cell || !env.read_i32 || !tsr_gdn_state_shape(cg, i, &sh)) {
+    if (!env.gdn_cell || !tsr_gdn_state_shape(cg, i, &sh)) {
+        return false;
+    }
+    if (sh.from_cache) {
+        // The cells the CPY writes are the cells the record reads: nothing between the node and the CPY may touch them.
+        // The ids and the moves of the graph are other nodes, ahead of this one.
+        const tsr_vrange rv = tsr_bytes_of(cg->nodes[sh.cpy]);
+        if (rv.lo == 0) {
+            return false;
+        }
+        for (int j = i + 1; j < sh.cpy; ++j) {
+            const ggml_tensor * u = cg->nodes[j];
+            if ((u->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || tsr_node_is_noop(u) || ggml_is_empty(u)) continue;
+            bool clash = tsr_vr_overlap(tsr_bytes_of(u), rv);
+            for (int q = 0; q < GGML_MAX_SRC && !clash; ++q) {
+                clash = u->src[q] != nullptr && tsr_vr_overlap(tsr_bytes_of(u->src[q]), rv);
+            }
+            if (clash) {
+                return false;
+            }
+        }
+        c->gather = -1;
+        c->cpy = sh.cpy;
+        c->ids = nullptr;
+        c->n = sh.n_seq;
+        c->cell0 = sh.cell0;
+        c->slots = 1;
+        c->in_place = true;
+        c->absorb_cpy = true;
+        return true;
+    }
+    if (!env.read_i32) {
         return false;
     }
     const int ig = sh.gather, ik = sh.cpy;
@@ -2308,7 +2436,7 @@ static bool tsr_gdn_state_group(const tsr_build_env & env, const ggml_cgraph * c
     for (int64_t j = 0; j < ns; ++j) {
         c->in_place = c->in_place && ids[(size_t) j] == c->cell0 + (int32_t) j;
     }
-    c->absorb_cpy = c->in_place || nw > 1;   // not in place with one slot: the pinned graph's three passes (SW-82)
+    c->absorb_cpy = c->in_place || nw > 1;   // not in place with one slot: the gather, the record and the CPY (three passes)
     return true;
 }
 
@@ -2338,7 +2466,7 @@ bool tsr_conv_group_shape(const ggml_cgraph * cg, int i, tsr_conv_shape * out) {
             cpys.push_back(j);
             if (u->src[0]->view_offs == (size_t) ((p.concat->ne[0] - keep) * 4)) {
                 if (icpy >= 0) {
-                    icpy = -2;             // two copies of the final state: not the pinned graph
+                    icpy = -2;             // two copies of the final state: not the group
                     break;
                 }
                 icpy = j;
@@ -2439,7 +2567,8 @@ tsr_fusion tsr_build_fusion(const tsr_build_env & env, const ggml_cgraph * cg) {
         }
         f.gdn_cell[i] = c;
         if (c.in_place) {
-            f.into[c.gather] = f.into[c.cpy] = i;
+            if (c.gather >= 0) f.into[c.gather] = i;
+            f.into[c.cpy] = i;
             f.n_pairs++;
         } else if (c.absorb_cpy) {
             f.into[c.cpy] = i;

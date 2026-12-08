@@ -278,8 +278,8 @@ struct qwen_dims {
 };
 
 struct qwen_gdn_nodes {
-    ggml_tensor *qkv, *alpha, *beta, *z, *conv, *silu, *gdn, *gather, *cpy_state, *cpy_conv, *fill_zero_s, *fill_zero_r, *out, *attn_res,
-                *ffn_gate, *ffn_up, *ffn_down, *l_out;
+    ggml_tensor *qkv, *alpha, *beta, *z, *conv, *silu, *gdn, *gather, *move, *gather_r, *move_r, *cpy_state, *cpy_conv, *fill_zero_s,
+                *fill_zero_r, *out, *attn_res, *ffn_gate, *ffn_up, *ffn_down, *l_out;
 };
 
 static qwen_gdn_nodes qwen_gdn_layer(gctx & g, const qwen_dims & d, ggml_tensor * inp, int il, int64_t T, ggml_tensor * rs_idx) {
@@ -289,15 +289,22 @@ static qwen_gdn_nodes qwen_gdn_layer(gctx & g, const qwen_dims & d, ggml_tensor 
     auto F = [&](int64_t n0, const char * nm) { return g.f32(n0, 1, nm); };
     ggml_tensor * an = norm_mul(g, inp, F(d.E, "attn_norm.w"), "attn_norm", il);
     g.expand(an);
-    // the conv state: clear the cell, gather it
+    // the conv state: clear the cell, gather the cells of the sequences that move (no rows while every sequence keeps its cell), move them,
+    // read the state from the cache (build_rs, from_cache)
     const int64_t C = d.C(), cells = 4, conv_size = (d.DC - 1) * C;
     ggml_tensor * cache_r = g.f32(conv_size, cells, "cache_r_l");
     ggml_format_name(cache_r, "cache_r_l%d", il);
     ggml_tensor * cell_r = ggml_view_1d(c, cache_r, conv_size * d.zero_rows, 0);       // llama.cpp's build_rs: a one-dimensional view, empty when no cell is cleared
     n.fill_zero_r = ggml_fill_inplace(c, cell_r, 0.0f);
     g.expand(n.fill_zero_r);
-    ggml_tensor * gr = ggml_get_rows(c, ggml_reshape_2d(c, cache_r, conv_size, cells), rs_idx);
-    ggml_tensor * conv_states = ggml_reshape_3d(c, ggml_view_2d(c, gr, conv_size, 1, gr->nb[1], 0), d.DC - 1, C, 1);
+    ggml_tensor * states_r = ggml_reshape_2d(c, cache_r, conv_size, cells);
+    n.gather_r = ggml_get_rows(c, states_r, ggml_view_1d(c, rs_idx, d.zero_rows, 0));
+    n.move_r = ggml_cpy(c, ggml_view_2d(c, n.gather_r, conv_size, d.zero_rows, n.gather_r->nb[1], 0),
+                        ggml_view_2d(c, states_r, conv_size, d.zero_rows, states_r->nb[1], 0));
+    g.expand(n.move_r);
+    ggml_tensor * out_r = ggml_view_2d(c, states_r, conv_size, 1, states_r->nb[1], 0);
+    g.expand(out_r);
+    ggml_tensor * conv_states = ggml_reshape_3d(c, out_r, d.DC - 1, C, 1);
     n.qkv = ggml_mul_mat(c, W(d.E, C, "attn_qkv.weight"), an);
     g.named(n.qkv, "linear_attn_qkv_mixed", il);
     ggml_tensor * xt = ggml_transpose(c, ggml_reshape_3d(c, n.qkv, C, T, 1));
@@ -314,7 +321,13 @@ static qwen_gdn_nodes qwen_gdn_layer(gctx & g, const qwen_dims & d, ggml_tensor 
     ggml_tensor * cell_s = ggml_view_1d(c, cache_s, SD * d.zero_rows, 0);
     n.fill_zero_s = ggml_fill_inplace(c, cell_s, 0.0f);
     g.expand(n.fill_zero_s);
-    n.gather = ggml_get_rows(c, ggml_reshape_2d(c, cache_s, SD, cells), rs_idx);
+    ggml_tensor * states = ggml_reshape_2d(c, cache_s, SD, cells);
+    n.gather = ggml_get_rows(c, states, ggml_view_1d(c, rs_idx, d.zero_rows, 0));
+    n.move = ggml_cpy(c, ggml_view_2d(c, n.gather, SD, d.zero_rows, n.gather->nb[1], 0),
+                      ggml_view_2d(c, states, SD, d.zero_rows, states->nb[1], 0));
+    g.expand(n.move);
+    ggml_tensor * out_states = ggml_view_2d(c, states, SD, 1, states->nb[1], 0);
+    g.expand(out_states);
     ggml_tensor * taps = F(d.DC, "ssm_conv1d.w");
     taps = g.f32(d.DC, C, "ssm_conv1d.weight");
     n.conv = ggml_ssm_conv(c, cat, taps);
@@ -333,7 +346,7 @@ static qwen_gdn_nodes qwen_gdn_layer(gctx & g, const qwen_dims & d, ggml_tensor 
     n.beta = ggml_mul_mat(c, W(d.E, d.HV, "ssm_beta.weight"), an);
     g.named(n.beta, "beta", il);
     ggml_tensor * bsig = ggml_sigmoid(c, ggml_reshape_3d(c, n.beta, d.HV, T, 1));
-    ggml_tensor * st4 = ggml_reshape_4d(c, ggml_view_2d(c, n.gather, SD, 1, n.gather->nb[1], 0), d.S, d.S, d.HV, 1);
+    ggml_tensor * st4 = ggml_reshape_4d(c, out_states, d.S, d.S, d.HV, 1);
     gate = ggml_reshape_4d(c, gate, 1, d.HV, T, 1);
     bsig = ggml_reshape_4d(c, bsig, 1, d.HV, T, 1);
     n.gdn = ggml_gated_delta_net(c, qv, kv, vv, gate, bsig, st4, 1);
@@ -568,15 +581,20 @@ static void test_units() {
         CHECK(unit_of(h, qorig, n.silu) == u_conv && h.units[(size_t) u_conv].cls == TSR_PIVOT_GLUE);   // SSM_CONV + SILU
         const int u_gdn = unit_of(h, qorig, n.gdn);
         CHECK(h.units[(size_t) u_gdn].cls == TSR_PIVOT_BLOCK && h.units[(size_t) u_gdn].body == 3300 + 48 * 3040);
-        // the state gather and the state CPY are absorbed by the record: units of no cost
-        const int u_g = unit_of(h, qorig, n.gather), u_c = unit_of(h, qorig, n.cpy_state);
-        CHECK(h.units[(size_t) u_g].body == 0 && h.units[(size_t) u_g].issue == 0 && h.units[(size_t) u_c].body == 0 && h.units[(size_t) u_c].issue == 0);
+        // the state gather, the move of its rows and the state CPY cost nothing (the move and the gather have no rows while every sequence keeps
+        // its cell; the record reads the cell and writes the new state into it)
+        const int u_g = unit_of(h, qorig, n.gather), u_m = unit_of(h, qorig, n.move), u_c = unit_of(h, qorig, n.cpy_state);
+        for (const int u : { u_g, u_m, u_c }) CHECK(h.units[(size_t) u].body == 0 && h.units[(size_t) u].issue == 0);
+        for (const ggml_tensor * x : { n.gather_r, n.move_r }) {
+            const tsr_pivot_unit & xu = h.units[(size_t) unit_of(h, qorig, x)];
+            CHECK(xu.body == 0 && xu.issue == 0);
+        }
         for (const ggml_tensor * z : { n.fill_zero_s, n.fill_zero_r }) {              // clearing a cell: free, rows or no rows
             const tsr_pivot_unit & zu = h.units[(size_t) unit_of(h, qorig, z)];
             CHECK(zu.cls == TSR_PIVOT_GLUE && zu.body == 0 && zu.issue == 0);
         }
-        // the state caches keep their order: clear the cell, gather, the recurrence, the copy back
-        CHECK(has_pred(h, u_g, unit_of(h, qorig, n.fill_zero_s)) && has_pred(h, u_gdn, u_g) && has_pred(h, u_c, u_gdn));
+        // the state caches keep their order: clear the cell, gather, move, the recurrence, the copy back
+        CHECK(has_pred(h, u_g, unit_of(h, qorig, n.fill_zero_s)) && has_pred(h, u_m, u_g) && has_pred(h, u_gdn, u_m) && has_pred(h, u_c, u_gdn));
         // the SSM_CONV's state CPY comes first, no source says so
         CHECK(has_pred(h, u_conv, unit_of(h, qorig, n.cpy_conv)));
         CHECK(h.units[(size_t) unit_of(h, qorig, n.z)].cls == TSR_PIVOT_MVM);
@@ -590,9 +608,9 @@ static void test_units() {
                 CHECK(h.unit_of[(size_t) i] == h.unit_of[(size_t) f.conv_silu[i]]);
                 conv_groups++;
             }
-            cells += f.gdn_cell[i].ids != nullptr;
+            cells += f.gdn_cell[i].cpy >= 0 && f.gdn_cell[i].gather < 0 && f.gdn_cell[i].ids == nullptr && f.gdn_cell[i].in_place;
         }
-        CHECK(conv_groups == 2 && cells == 2);
+        CHECK(conv_groups == 2 && cells == 2);          // the state read from the cache: in place by structure, no gather to absorb
     }
 }
 
@@ -709,8 +727,10 @@ static void test_moves_qwen(int64_t T) {
     const ggml_cgraph * cg = qg.g.gf;
     for (const qwen_gdn_nodes & n : qg.L) {
         CHECK(node_index(cg, n.z) < node_index(cg, n.gdn));                         // the z product runs under the recurrence
-        CHECK(node_index(cg, n.fill_zero_s) < node_index(cg, n.gather) && node_index(cg, n.gather) < node_index(cg, n.gdn) &&
-              node_index(cg, n.gdn) < node_index(cg, n.cpy_state));
+        CHECK(node_index(cg, n.fill_zero_s) < node_index(cg, n.gather) && node_index(cg, n.gather) < node_index(cg, n.move) &&
+              node_index(cg, n.move) < node_index(cg, n.gdn) && node_index(cg, n.gdn) < node_index(cg, n.cpy_state));
+        CHECK(node_index(cg, n.fill_zero_r) < node_index(cg, n.gather_r) && node_index(cg, n.gather_r) < node_index(cg, n.move_r) &&
+              node_index(cg, n.move_r) < node_index(cg, n.conv));
         CHECK(node_index(cg, n.fill_zero_r) < node_index(cg, n.cpy_conv) && node_index(cg, n.cpy_conv) < node_index(cg, n.conv));
         CHECK(node_index(cg, n.conv) + 1 == node_index(cg, n.silu) ||
               (node_index(cg, n.conv) < node_index(cg, n.silu) && node_index(cg, n.silu) - node_index(cg, n.conv) <= 1));

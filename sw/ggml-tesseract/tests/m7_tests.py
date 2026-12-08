@@ -547,8 +547,8 @@ def cmd_pivot(a: argparse.Namespace) -> int:
     mm_off = off["kinds"].get("MUL_MAT", 0) + off["kinds"].get("MUL_MAT_BEGIN", 0)
     if n_on != n_off or mm_on != mm_off or on["kinds"].get("MUL_MAT_BEGIN", 0) != on["kinds"].get("MUL_MAT_END", -1):
         fails.append(f"the records differ: {mm_on} matrix products / {n_on} other records with the pass, {mm_off} / {n_off} without")
-    rc = run([kl, "compare", "--ref", str(out / "off.klc"), "--dev", str(out / "on.klc"), "--expect-identical", "-q"])
-    if rc != 0:
+    rc_logits = run([kl, "compare", "--ref", str(out / "off.klc"), "--dev", str(out / "on.klc"), "--expect-identical", "-q"])
+    if rc_logits != 0:
         fails.append("the logits with the pass differ from those without it")
     # the batches of speculative decoding: the recorded tokens in verification windows of K + 1 tokens, with and without the pass
     vident = None
@@ -579,7 +579,7 @@ def cmd_pivot(a: argparse.Namespace) -> int:
         print(f"m7_tests: FAIL: {f}")
     print(f"m7_tests: {'FAIL' if fails else 'PASS'}: {on['moves']} moves in {on['searched']} structures, {on['hits']} graphs with a remembered order, "
           f"BEGIN / END {on['kinds'].get('MUL_MAT_BEGIN', 0)} with the pass "
-          f"and {off['kinds'].get('MUL_MAT_BEGIN', 0)} without, logits {'identical' if rc == 0 else 'DIFFER'}"
+          f"and {off['kinds'].get('MUL_MAT_BEGIN', 0)} without, logits {'identical' if rc_logits == 0 else 'DIFFER'}"
           f"{'' if vident is None else (', verification windows identical' if vident else ', verification windows DIFFER')} (files in {out})")
     return 1 if fails else 0
 

@@ -38,6 +38,16 @@ bool is_plumbing(const ggml_tensor * n) {
            n->view_src->op == GGML_OP_NONE;
 }
 
+// The gather of build_rs: GET_ROWS of the cells of a recurrent-state cache (a RESHAPE of the leaf) by a view of the index input
+// (llama.cpp's s_copy_rows, which has no rows while every sequence keeps its cell). The CPYs that move its rows are plumbing above;
+// the gather is the same, with or without rows.
+bool is_state_gather(const ggml_tensor * n) {
+    const ggml_tensor * s = n->src[0], * ids = n->src[1];
+    return n->op == GGML_OP_GET_ROWS && s != nullptr && ids != nullptr && s->op == GGML_OP_RESHAPE && s->view_src != nullptr &&
+           s->view_src->op == GGML_OP_NONE && s->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 && ids->view_src != nullptr &&
+           ids->view_src->op == GGML_OP_NONE;
+}
+
 const ggml_tensor * base_of(const ggml_tensor * t) {
     return t->view_src != nullptr ? t->view_src : t;
 }
@@ -201,7 +211,7 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
     for (int i = 0; i < n; ++i) {
         if (!comp[i]) continue;
         const ggml_tensor * node = nodes[i];
-        if (is_plumbing(node)) absorbed[i] = 1;
+        if (is_plumbing(node) || is_state_gather(node)) absorbed[i] = 1;
         switch (node->op) {
         case GGML_OP_MUL_MAT:
         case GGML_OP_RMS_NORM: {
@@ -269,7 +279,8 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
             }
             tsr_gdn_shape sh;
             if (!tsr_gdn_state_shape(cg, i, &sh)) break;
-            absorbed[sh.gather] = absorbed[sh.cpy] = 1;
+            if (sh.gather >= 0) absorbed[sh.gather] = 1;
+            absorbed[sh.cpy] = 1;
             break;
         }
         default:

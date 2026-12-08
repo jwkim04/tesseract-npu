@@ -141,7 +141,7 @@ struct tsr_build_env {
     // the plan.
     std::function<bool(const ggml_tensor *, std::vector<int32_t> *)> read_i32;
     // Whether tsr_build_fusion may put a GATED_DELTA_NET on its state cache cell (tsr_gdn_cell). TSR_GDN_CELL=0 turns it off
-    // (the three passes of the pinned graph: the same results, for a comparison).
+    // (the state passes through DRAM as the graph says, in a record of its own and a CPY: the same results, for a comparison).
     bool gdn_cell = true;
 };
 
@@ -229,15 +229,19 @@ bool tsr_lower_conv_window(const tsr_build_env & env, bool probe, const ggml_ten
 // (MUL_MAT + ADD or RMS_NORM + MUL); into[k] = i. Pairs need build-mode locations (env.loc).
 // route_of[i] / scale_of[i]: the index into routes / scales of the group headed by node i (SOFT_MAX / MUL_MAT_ID), else -1;
 // into[k] = the head for every absorbed member of a group.
-// The state cell of a GATED_DELTA_NET (SW-82). llama.cpp's build_rs gathers the layer's state rows from the cache by the
-// ids of `rs_s_copy` (GET_ROWS), the recurrence reads that copy and writes a new state into its own result, and a CPY
-// moves the result into the cache cell of the sequence (kv_head + j). When the ids say that every sequence keeps its cell
-// (ids[j] = cell0 + j, the CPY's destination) and nothing else reads the copy or the result's state rows, the gather and the
-// CPY change nothing the graph can see: the record reads the cell and writes the new state back into it (STATE_IN =
-// STATE_OUT = the cell), one pass over the state instead of three. The group is made for the GATED_DELTA_NET node when the
-// graph has the gather and the CPY in the shape above (`gather`, `cpy` >= 0; `ids` the index input, `n` its length,
-// `cell0` the cell of the CPY's first row) and `in_place` when the ids of this launch are the identity; the plan keeps
-// the ids tensor and the decision and is rebuilt when they disagree (tsr_plan_state_holds).
+// The state cell of a GATED_DELTA_NET (SW-82). The recurrence writes a new state into its own result, and a CPY moves the
+// result into the cache cell of the sequence (kv_head + j). Two graph shapes lead to the same record:
+//   - llama.cpp's build_rs reads the state from the cache (a view of the cells, the graph without rollback snapshots): the
+//     GATED_DELTA_NET reads the cell the CPY writes, the moves of a new sequence are nodes of their own before it. The record
+//     reads the cell and writes the new state back into it (STATE_IN = STATE_OUT = the cell), one pass over the state, whatever
+//     the ids; the group is in place by structure (`gather` = -1, `ids` = nullptr, `in_place`).
+//   - build_rs gathers the layer's state rows from the cache by the ids of `rs_s_copy` (GET_ROWS; the rollback snapshots), the
+//     recurrence reads that copy. When the ids say that every sequence keeps its cell (ids[j] = cell0 + j, the CPY's
+//     destination) and nothing else reads the copy or the result's state rows, the gather and the CPY change nothing the graph
+//     can see: the record reads the cell and writes the new state back into it, one pass over the state instead of three. The
+//     group is made when the graph has the gather and the CPY in this shape (`gather`, `cpy` >= 0; `ids` the index input, `n` its
+//     length, `cell0` the cell of the CPY's first row) and `in_place` when the ids of this launch are the identity; the plan keeps
+//     the ids tensor and the decision and is rebuilt when they disagree (tsr_plan_state_holds).
 struct tsr_gdn_cell {
     int32_t gather = -1, cpy = -1;
     const ggml_tensor * ids = nullptr;
@@ -284,16 +288,17 @@ tsr_fusion tsr_build_fusion(const tsr_build_env & env, const ggml_cgraph * cg);
 //   tsr_moe_route_match the routing group headed by the SOFT_MAX i (group above), tsr_moe_scale_match the scale group of the
 //                       MUL_MAT_ID i
 //   tsr_conv_group_shape the SSM_CONV node i with its CONCAT, state CPYs and SILU (the SILU is -1 when there is none)
-//   tsr_gdn_state_shape the GATED_DELTA_NET node i with its state gather and state CPY
+//   tsr_gdn_state_shape the GATED_DELTA_NET node i with its state view of the cache or its state gather, and its state CPY
 struct tsr_conv_shape {
     int concat = -1, cpy = -1, silu = -1;
     std::vector<int32_t> cpys;            // every state CPY (cpy is the one of the final state)
 };
 struct tsr_gdn_shape {
-    int gather = -1, cpy = -1;
+    int gather = -1, cpy = -1;            // gather = -1 when the state is read from the cache (from_cache)
     uint32_t slots = 1, n_seq = 0;
     int32_t cell0 = 0;
     const ggml_tensor * ids = nullptr;    // the gather's index input
+    bool from_cache = false;              // the state operand is a view of the cells the CPY writes: in place by structure
 };
 int  tsr_fusion_user(const ggml_cgraph * cg, int i);
 bool tsr_fuse_pair_shape(const ggml_tensor * node, const ggml_tensor * u);

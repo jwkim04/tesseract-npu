@@ -3519,12 +3519,13 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
         if (c.ids != nullptr) {
             g.plan.gdn_cells.push_back(c);
         }
-        if (c.in_place) {
+        if (c.in_place && c.gather >= 0) {
             absorbed[(size_t) c.gather] = 1;
         }
         if (c.absorb_cpy) {
             absorbed[(size_t) c.cpy] = 1;
-            host_of[(size_t) c.gather] = host_of[(size_t) c.cpy] = i;
+            host_of[(size_t) c.cpy] = i;
+            if (c.gather >= 0) host_of[(size_t) c.gather] = i;
         }
     }
     for (int i = 0; i < cgraph->n_nodes; i++) {          // the state CPY and the SILU of an SSM_CONV group; its CONCAT fills the window

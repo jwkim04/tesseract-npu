@@ -317,13 +317,15 @@ larger one, as the core requires.
   unit.
 - No-op nodes join the unit of the next compute node in the original order. The last run of no-ops joins the
   unit before it.
-- Groups with order constraints only. The Gated DeltaNet state gather, GATED_DELTA_NET and state CPY, and the
-  state CPYs of an SSM_CONV are separate units; their order is kept by the constraints of §6.3 (`tsr_gdn_state_shape`
-  and `tsr_conv_group_shape` find the nodes). The gather and the state CPYs cost nothing: the builder folds them
-  into the record of the node that uses the state.
+- Groups with order constraints only. The Gated DeltaNet GATED_DELTA_NET and its state CPY (with the state gather, in
+  the graph that has one), and the state CPYs of an SSM_CONV are separate units; their order is kept by the
+  constraints of §6.3 (`tsr_gdn_state_shape` and `tsr_conv_group_shape` find the nodes). The state CPYs cost nothing:
+  the builder folds them into the record of the node that uses the state.
 - State plumbing. An in-place FILL or SCALE, or a CPY, into a view of a leaf (the recurrent-state caches) costs nothing,
-  with rows or without. So does the GET_ROWS behind the state operand of a GATED_DELTA_NET, whether or not the
-  builder absorbs it: that depends on the batch (the number of sequences, the snapshot slots, extra states).
+  with rows or without. So does the GET_ROWS of the cells of a recurrent-state cache by a view of the index input
+  (`build_rs`: it has no rows while every sequence keeps its cell), and the GET_ROWS behind the state operand of a
+  GATED_DELTA_NET, whether or not the builder absorbs it: that depends on the batch (the number of sequences, the
+  snapshot slots, extra states).
 
 ### 6.2 Dependencies
 

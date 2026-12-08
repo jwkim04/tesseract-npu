@@ -2377,6 +2377,140 @@ static void test_gdn_state_cell() {
     (void) why;
 }
 
+// The state of a GATED_DELTA_NET read from the cache (SW-82, llama.cpp's build_rs from_cache): the state operand is a view of the
+// cells the sequences own, behind the gather and the move of the rows of a new sequence (no rows while every sequence keeps its
+// cell); the new state is copied into the same cells. The record reads and writes the cell whatever the graph moved there: the group is
+// in place by structure, with no index values read and no ids kept. The cases that must not form a group are checked.
+static void test_gdn_state_view() {
+    fake_kv kv;
+    tsr_build_env env = fake_env(&kv);
+    env.read_i32 = nullptr;                            // the matcher reads no values
+    std::string why;
+    namespace gd = opl::gdn;
+    struct shape_t { int64_t S, hk, hv, T, ns, n_move, head; };
+    // what is wrong with the graph: another reader of the cell view, of the new state, a node writing the cell in between, a CPY into
+    // other cells than the state is read from, the replay form
+    struct extras_t { bool other_view_reader, other_state_reader, clash, other_cell, replay; };
+    auto run = [&](const shape_t & sh, const extras_t & ex, tsr_fusion * fout, int * in, int * ic, int * imove, tsr_rec * rec, gctx * c, ggml_cgraph ** gout) {
+        const int64_t S = sh.S, hk = sh.hk, hv = sh.hv, T = sh.T, ns = sh.ns, D = S * S * hv;
+        ggml_tensor * cache = c->f32(D, 8, 0x4000000, "cache_s_l0");
+        ggml_tensor * idt = ggml_new_tensor_1d(c->ctx, GGML_TYPE_I32, 8);
+        idt->data = fake_at(0x500000);
+        ggml_set_name(idt, "rs_s_copy");
+        ggml_tensor * states = ggml_reshape_2d(c->ctx, cache, D, cache->ne[1]);
+        ggml_tensor * rows = ggml_view_1d(c->ctx, idt, sh.n_move, 0);
+        ggml_tensor * all = ggml_get_rows(c->ctx, states, rows);
+        all->data = fake_at(0x6000000);
+        ggml_tensor * move = ggml_cpy(c->ctx, ggml_view_2d(c->ctx, all, D, sh.n_move, all->nb[1], 0),
+                                      ggml_view_2d(c->ctx, states, D, sh.n_move, states->nb[1], (size_t) sh.head * states->nb[1]));
+        ggml_tensor * out_states = ggml_view_2d(c->ctx, states, D, ns, states->nb[1], (size_t) sh.head * states->nb[1]);
+        ggml_tensor * st4 = ggml_reshape_4d(c->ctx, out_states, S, S, hv, ns);
+        ggml_tensor * q = c->f32(S, hk, 0x100000, "q", T * ns), * k = c->f32(S, hk, 0x200000, "k", T * ns);
+        ggml_tensor * v = c->f32(S, hv, 0x300000, "v", T * ns);
+        ggml_tensor * g = c->f32(1, hv, 0x400000, "g", T * ns), * b = c->f32(1, hv, 0x410000, "beta", T * ns);
+        q = ggml_reshape_4d(c->ctx, q, S, hk, T, ns);
+        k = ggml_reshape_4d(c->ctx, k, S, hk, T, ns);
+        v = ggml_reshape_4d(c->ctx, v, S, hv, T, ns);
+        g = ggml_reshape_4d(c->ctx, g, 1, hv, T, ns);
+        b = ggml_reshape_4d(c->ctx, b, 1, hv, T, ns);
+        ggml_tensor * gdn = ggml_gated_delta_net(c->ctx, q, k, v, g, b, st4, 1);
+        gdn->data = fake_at(0x8000000);
+        if (ex.replay) {
+            gdn->op_params[1] = 1;                     // the count of pending tokens: the replay form
+        }
+        ggml_tensor * ns_view = ggml_view_4d(c->ctx, gdn, S, S, hv, ns, S * 4, S * S * 4, S * S * hv * 4, (size_t) (S * hv * T * ns * 4));
+        ggml_tensor * dst = ggml_view_2d(c->ctx, cache, D, ns, cache->nb[1], (size_t) (sh.head + (ex.other_cell ? 1 : 0)) * cache->nb[1]);
+        ggml_tensor * cpy = ggml_cpy(c->ctx, ns_view, dst);
+        ggml_cgraph * graph = ggml_new_graph(c->ctx);
+        ggml_tensor * out_view = ggml_view_4d(c->ctx, gdn, S, hv, T, ns, S * 4, S * hv * 4, S * hv * T * 4, 0);
+        ggml_build_forward_expand(graph, move);
+        ggml_build_forward_expand(graph, out_states);
+        if (ex.other_view_reader) {
+            ggml_build_forward_expand(graph, ggml_scale(c->ctx, out_states, 2.0f));
+        }
+        ggml_build_forward_expand(graph, gdn);
+        ggml_build_forward_expand(graph, ggml_scale(c->ctx, out_view, 1.0f));
+        if (ex.other_state_reader) {
+            ggml_tensor * sc = ggml_scale(c->ctx, ns_view, 0.5f);
+            sc->data = fake_at(0x9000000);
+            ggml_build_forward_expand(graph, sc);
+        }
+        if (ex.clash) {                                   // a node writing the cell between the recurrence and the copy
+            ggml_build_forward_expand(graph, ggml_fill_inplace(c->ctx, ggml_view_1d(c->ctx, cache, D, (size_t) sh.head * cache->nb[1]), 0.0f));
+        }
+        ggml_build_forward_expand(graph, cpy);
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            ggml_graph_node(graph, i)->flags |= GGML_TENSOR_FLAG_COMPUTE;
+        }
+        *in = node_index(graph, gdn);
+        *ic = node_index(graph, cpy);
+        *imove = node_index(graph, move);
+        *fout = tsr_build_fusion(env, graph);
+        *gout = graph;
+        if (rec != nullptr) {
+            const tsr_gdn_cell & gc = fout->gdn_cell[(size_t) *in];
+            CHECK(tsr_lower_m7(env, false, gdn, gc.in_place ? cpy : nullptr, rec, &why));
+        }
+    };
+    const shape_t decode_in_place{ 64, 2, 4, 1, 1, 0, 3 }, decode_new{ 64, 2, 4, 1, 1, 1, 3 }, prefill{ 128, 2, 16, 5, 1, 0, 3 },
+        prefill_new{ 128, 2, 16, 5, 1, 1, 0 }, two{ 64, 2, 16, 2, 2, 0, 3 }, two_new{ 64, 2, 16, 2, 2, 2, 3 };
+    const extras_t plain{ false, false, false, false, false };
+    for (const shape_t & sh : { decode_in_place, decode_new, prefill, prefill_new, two, two_new }) {
+        gctx c;
+        tsr_fusion f;
+        int in = -1, ic = -1, imove = -1;
+        ggml_cgraph * g = nullptr;
+        tsr_rec r;
+        run(sh, plain, &f, &in, &ic, &imove, &r, &c, &g);
+        const tsr_gdn_cell & gc = f.gdn_cell[(size_t) in];
+        // in place, whatever the move did: no gather, no ids
+        CHECK(gc.in_place && gc.absorb_cpy && gc.gather == -1 && gc.cpy == ic && gc.ids == nullptr && gc.n == (uint32_t) sh.ns &&
+              gc.cell0 == (int32_t) sh.head && gc.slots == 1u);
+        CHECK(f.into[(size_t) ic] == in && f.into[(size_t) imove] < 0);            // the move stays a record of its own
+        const uint32_t cell = tsr_dram_handle(1, 0x4000000 + (uint64_t) sh.head * 4ull * (uint64_t) (sh.S * sh.S * sh.hv));
+        CHECK(r.kind == opl::K_GATED_DELTA_NET && r.args[gd::STATE_IN] == cell && r.args[gd::STATE_OUT] == cell);
+        CHECK(r.args[gd::DST] == tsr_dram_handle(1, 0x8000000) && r.args[gd::N_SEQS] == (uint32_t) sh.ns);
+        // the shape the pivot costs: the same group
+        tsr_gdn_shape gs;
+        CHECK(tsr_gdn_state_shape(g, in, &gs) && gs.from_cache && gs.gather == -1 && gs.cpy == ic && gs.ids == nullptr);
+    }
+    // what must not form a group
+    {
+        const shape_t sh = decode_new;
+        const struct { extras_t ex; const char * what; } bad[] = {
+            { { true, false, false, false, false }, "another reader of the cell view" },
+            { { false, true, false, false, false }, "another reader of the new state" },
+            { { false, false, true, false, false }, "a node writes the cell in between" },
+            { { false, false, false, true, false }, "the CPY writes other cells than the state is read from" },
+            { { false, false, false, false, true }, "the replay form" },
+        };
+        for (const auto & t : bad) {
+            gctx c;
+            tsr_fusion f;
+            int in = -1, ic = -1, imove = -1;
+            ggml_cgraph * g = nullptr;
+            run(sh, t.ex, &f, &in, &ic, &imove, nullptr, &c, &g);
+            const tsr_gdn_cell & gc = f.gdn_cell[(size_t) in];
+            if (gc.cpy != -1 || f.into[(size_t) ic] >= 0) {
+                fprintf(stderr, "test_gdn_state_view: a group formed with %s\n", t.what);
+            }
+            CHECK(gc.cpy == -1 && !gc.in_place && f.into[(size_t) ic] < 0);
+        }
+    }
+    // the knob that turns the groups off
+    {
+        gctx c;
+        tsr_fusion f;
+        int in = -1, ic = -1, imove = -1;
+        ggml_cgraph * g = nullptr;
+        env.gdn_cell = false;
+        run(decode_in_place, plain, &f, &in, &ic, &imove, nullptr, &c, &g);
+        CHECK(f.gdn_cell[(size_t) in].cpy == -1 && f.into[(size_t) ic] < 0);
+        env.gdn_cell = true;
+    }
+    (void) why;
+}
+
 // Rollback snapshots (SW-83). With n_rs_seq = K - 1 llama.cpp's graph keeps K snapshot groups per recurrent cache:
 //   GATED_DELTA_NET with K slots (the state after each of the last min(T, K) tokens, most recent first) and ONE CPY of the
 //   slots, a 3D view of the cache with one group (mem_size cells) between slots, behind the gather of the sequence's state;
@@ -2980,6 +3114,7 @@ int main() {
     test_supports_refusals();
     test_gdn_lowering();
     test_gdn_state_cell();
+    test_gdn_state_view();
     test_fill_lowering();
     test_gdn_snapshots();
     test_encoders_agree();

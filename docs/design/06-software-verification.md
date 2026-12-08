@@ -1275,11 +1275,11 @@ The GDN layer graph (one token; nodes in graph order) and its device records:
 | Step | ggml nodes | Device |
 |---|---|---|
 | norm, projections | `RMS_NORM` + `MUL`; `MUL_MAT` qkv (C), z, alpha, beta | RMS_NORM with weight (SW-42), MUL_MAT |
-| conv state | `GET_ROWS` of `cache_r_l`, `CONCAT` with the transposed qkv, `SSM_CONV`, `SILU`, a `CPY` of the last `d_conv - 1` columns | CPY ×2 at the CONCAT (the window), one SSM_CONV (SILU and the state CPY folded in), SW-71 |
+| conv state | a `FILL` of the zero cell, `GET_ROWS` of `cache_r_l` and a `CPY` of its rows into the cells (rows only when a sequence moves), `CONCAT` of a view of the cells with the transposed qkv, `SSM_CONV`, `SILU`, a `CPY` of the last `d_conv - 1` columns | CPY ×2 at the CONCAT (the window), one SSM_CONV (SILU and the state CPY folded in), SW-71 |
 | q, k | views of the conv output, `RMS_NORM` and `SCALE` by 1 / sqrt(S_v) | RMS_NORM, SCALE |
 | gates | `ADD` dt bias, `SOFTPLUS`, `MUL` ssm_a to g; `SIGMOID` of beta | ADD, SOFTPLUS, MUL, UNARY SIGMOID |
-| state | `GET_ROWS` of `cache_s_l`, `SCALE` by 0 in place for a new sequence | GET_ROWS, SCALE |
-| recurrence | `GATED_DELTA_NET` (scalar gate, K = 1), a `CPY` of the new state into `cache_s_l` | GATED_DELTA_NET, CPY (rows regrouped) |
+| state | the same `FILL`, `GET_ROWS` and move `CPY` on `cache_s_l` (rows only when a sequence moves); the recurrence reads a view of the cells | FILL, GET_ROWS, CPY (records only when they have rows) |
+| recurrence | `GATED_DELTA_NET` (scalar gate, K = 1) on the view of the cells, a `CPY` of the new state into the same cells | one GATED_DELTA_NET record with `STATE_IN` = `STATE_OUT` = the cell and the `CPY` folded in (SW-82) |
 | output | `RMS_NORM` + `MUL`, `SILU` of z, `MUL`, `MUL_MAT` ssm_out, residual `ADD` | RMS_NORM, UNARY SILU, MUL, MUL_MAT |
 
 State layouts. `cache_s_l` is `H_v` states per cell, state `h` being `S_v` rows of `S_v` f32, row `j` holding
@@ -1378,21 +1378,31 @@ The oracle `gdn_ref` takes the `CAPS` of the device it models and calls `tsr_ref
 `sw/sim/tsr_ref_gdn.c`) for the fused path. `fw_gdn_ggml` checks both paths against float64 and ggml-cpu up to
 512 tokens: the error of either path equals the CPU's own.
 
-SW-82 The state on its cache cell. The pinned graph passes the recurrent state through DRAM three times per
-layer and token: `build_rs` gathers the layer's state rows by the ids of `rs_s_copy` (`GET_ROWS`), the
-recurrence reads the copy and writes the new state into its own result, and a `CPY` moves it into the
-sequence's cache cell. While a sequence keeps its cell (`ids[j] = kv_head + j`: every decode token, every
-prefill ubatch after the first, and the first one when the zero-state cell `rs_z` is the sequence's own cell)
-the gather and the copy change nothing the graph can see, and the record reads the cell and writes the new
-state back into it (`STATE_IN` = `STATE_OUT` = the cell; in-place state is a case of `fw_gdn_rv`, for both
-paths). `tsr_build_fusion` (`tsr_gdn_state_group`) recognizes the group at the `GATED_DELTA_NET` node: the
-state operand is `RESHAPE` / `VIEW` over `GET_ROWS(RESHAPE(cache), ids)` with one id per sequence, the new
-state's only reader is one `CPY` into rows of the same cache, nothing else reads the gathered copy, and no node
-between the gather and the `CPY` touches the cache rows the `CPY` writes. The backend reads the ids of the
-launch and absorbs the gather and the `CPY` only if they are the identity; the plan cache keeps the ids'
-answer and the backend reads them again at every reuse (`tsr_plan_state_holds`), so another answer rebuilds
-the plan with the three passes. `TSR_GDN_CELL=0` turns the group off; the results are bit-identical with and
-without it. `TSR_STATS` prints how many records ran on their cell.
+SW-82 The state on its cache cell. The recurrence reads the recurrent state of the sequence and writes the new state
+into its own result, and a `CPY` moves it into the sequence's cache cell. Done as the graph says, the state passes
+through DRAM more than once per layer and token. The record reads the cell and writes the new state back into it
+(`STATE_IN` = `STATE_OUT` = the cell; in-place state is a case of `fw_gdn_rv`, for both paths), one pass.
+`tsr_build_fusion` (`tsr_gdn_state_group`) recognizes the group at the `GATED_DELTA_NET` node in two graph shapes
+(`tsr_gdn_state_shape` tries the first, then the second).
+
+- The state read from the cache (`build_rs` `from_cache`: every graph without rollback snapshots). The state
+  operand is `RESHAPE` nodes over a `VIEW` of the cells the sequences own (`rs_head …`), the new state's only reader is
+  one `CPY` into the same cells, and nothing else reads the view or the new state. The gather and the move that a new
+  sequence or a rejection needs (`GET_ROWS` of the cells by `rs_s_copy`, then a `CPY` of its rows into the cells)
+  are nodes of their own ahead of the `GATED_DELTA_NET`; they have no rows while every sequence keeps its cell
+  (`rs_in_place`: every decode token and every prefill ubatch after the first of a sequence). Whatever they
+  moved, the cells hold the state when the `GATED_DELTA_NET` runs, so the group is in place by structure: the
+  matcher reads no index values and the plan keeps no ids. The state is one pass per token and layer.
+- The state gathered (the rollback snapshots, SW-83). The state operand is `RESHAPE` / `VIEW` over
+  `GET_ROWS(RESHAPE(cache), ids)` with one id per sequence, and the `CPY` writes rows of the same cache. The
+  record is in place only if the ids are the identity (`ids[j] = kv_head + j`); the backend reads them at the launch,
+  the plan cache keeps the answer and reads the ids again at every reuse (`tsr_plan_state_holds`), and another answer
+  rebuilds the plan with the gather and the copy (three passes).
+
+In both shapes no node between the state's first read and the `CPY` touches the cache rows the `CPY` writes
+(checked by address), and no other node reads the gathered copy, the cell view or the result's state rows. A graph
+with the replay of pending tokens (`GATED_DELTA_NET` with sources 6 to 9) is no group. `TSR_GDN_CELL=0` turns the
+group off; the results are bit-identical with and without it. `TSR_STATS` prints how many records ran on their cell.
 
 SW-69 Softplus. The ggml node is `softplus(x) = log(1 + exp(x))`; the CPU computes `x > 20 ? x : logf(1 + expf(x))`,
 which loses the relative accuracy of small results. `SOFTPLUS` computes the stable form
@@ -2144,7 +2154,7 @@ cut into several launches by the 256-line preload area, and a FLASH_ATTN of more
 | SW-79 | Test method of the two paths: `fw_kind_revs` has two rows for GATED_DELTA_NET: the run on the simulator's `CAPS` (fused for S_v at least 64; the corpus adds S_v 128 and 256) and a second run on a simulator without bit 8 (the composed path, the corpus of revision 1, so its digest is revision 1's). `fw_gdn_rv` runs with the simulator's `CAPS`, `fw_gdn_rv_composed` without bit 8, and the reference takes the `CAPS`. The `sim` transport has `TSR_SIM_GDN=0` to clear `CAPS` bit 8, for a matched replay of an image without the op Every fused record of the corpus takes the token block pipeline; the head by head fallback of a fused record (a block that does not fit the budget) is checked bit for bit against `gdn_ref` by `fw_gdn_rv` (`gdn_tok_small`) and is not in the digest. | Without the second row the composed path could change unseen, because the simulator reports bit 8 and every default run takes the fused path. |
 | SW-80 | The VU, QACT, store and MVM cycle models follow the RTL and the card (§4.5; VU §7.9, §7.13): the VU's cycles come from its lanes (`tsr_sim_opts.vu_timing`, `TSR_SIM_VU_TIMING`; the default is the U200 image's 16 / 16 / 8 lanes, the release image is `k4`) and from latencies measured on the RTL unit (dependent ops, the reduction's partial ring, the two-stage ROPE, the AT vector ops). QACT A256 17 cycles per 256-block + 72, A32 16 per 32-block + 44, or with `CAPS` bit 17 `T * (2 * b + 2 * ceil(b / 16)) + 53` for b = K / 32 blocks. Store lines + 110, MVM fill 144. `TSR_SIM_CARD=k4full` is the card configuration | A simulator that undercharges the VU and QACT cannot explain card timing. The unit overlaps independent ops (VU §7.8), so the model slightly overcharges a stream of small independent ops. The default stays 16 lanes because the lane count is an elaboration parameter and the unit tests and trace replays are not the card. |
 | SW-81 | Weights as ggml blocks in the PyTorch backend: `tesseract_torch.QuantLinear` holds a Q8_0 or Q4_K weight as a uint8 buffer of ggml blocks `[N, row_bytes]` and calls the custom op `tesseract::linear_blocks`, which uploads the blocks unchanged (`Device.upload_blocks`, cached by storage, format and K like a float weight) and runs `linear` (QACT A32 or A256, f32 result) | The blocks stay byte-identical (the test reads them back) and y equals the numpy spec model of the format; a Q4_K weight is read at 0.5625 bytes per element, a Q8_0 weight at 1.0625. |
-| SW-82 | The GDN state on its cache cell: when the ids of the layer's state gather say that every sequence keeps its cell (`rs_s_copy[j]` is the cell the state `CPY` writes, `kv_head + j`), the `GATED_DELTA_NET` record reads the cell and writes the new state back into it (`STATE_IN` = `STATE_OUT` = the cell) | The record already supports `STATE_IN` = `STATE_OUT`; the graph was the obstacle. ggml's result is a new tensor and the cell indices are runtime data, so true in-place is only possible for the identity, which is every decode token, every later prefill ubatch and the first ubatch of the first sequence of a cache. |
+| SW-82 | The GDN state on its cache cell: the `GATED_DELTA_NET` record reads the cell its state `CPY` writes and writes the new state back into it (`STATE_IN` = `STATE_OUT` = the cell). With the state read from a view of the cache the group is in place by structure; with the state gathered it is in place when the ids of the gather say that every sequence keeps its cell (`rs_s_copy[j]` = `kv_head + j`) | The record already supports `STATE_IN` = `STATE_OUT`; the graph was the obstacle. ggml's result is a new tensor, so true in-place needs a match on the graph. A state read from a view of the cache names the cell the `CPY` writes, so the structure decides, with no index values to read. Only the gathered state needs the ids, which are runtime data. |
 | SW-83 | Rollback snapshots as chains of K = 1 records: with `n_rs_seq` = K the `GATED_DELTA_NET` node (K + 1 slots) is a chain of `min(T, K + 1)` records on its one sequence: the first runs the tokens up to `T - nw` and stores slot `nw - 1`, each later record one token from the state before it and stores the next slot | No firmware, record, ABI or numerics change: each record is the K = 1 record of its tokens, so every snapshot and every attention row is bit-identical to a record that stores its tile after each token. |
 | SW-84 | The profile dump of the ggml backend ([prof-dbg.md](../prof-dbg.md) §3.1): `TSR_DUMP_PLAN=<dir>` makes the backend write the plan of every graph it builds (nodes with placement, fusion groups, records with arguments, DRAM ranges, weight bytes, ideal MVM cycles and SPM tile plan, the reason each list ended), one line per launch with its PERF deltas, the nodes `supports_op` refused with the reason, and the trace writer's records; it starts and stops the trace writer in the process (a ring window taken from the IO allocator) and turns the PROF bit on. It reads what the builder decided and changes no record, no schedule and no output bit | `cb_eval` cuts splits and changes what is measured (prof-dbg.md §6). A llama.cpp patch is not needed: the splits come from `GGML_SCHED_DEBUG=2` and the refusals from `supports_op`. A tool outside the backend cannot know which node a record came from or what the builder fused. |
 | SW-85 | `CONCAT` of two rows as two `CPY` records: `concat(e_norm, h_norm)` along dim 0 (F32, rows of whole lines) is two `CPY` records into the result's rows | Without it the draft graph has two CPU islands and two device launches per step; with it one split and one launch. The concatenated row is what the CPU quantizes block by block, so nothing changes numerically. |
