@@ -49,6 +49,8 @@ revision are unchanged.
 
 ### Changed
 
+- The ITCM budget of the production firmware image is 120 KiB instead of 96 KiB (SW-116, amends SW-75). `tsr-elf`
+  takes it as its default; the ITCM is 128 KiB.
 - llama.cpp moves from b11810 to b13085 (`aa16847d7c49c1094d076dc8e1cdd2413b485a98`, ggml 1.2.0). Patch 0001 is
   rebased, and the backend sets the members that ggml appended to the buffer interface and the device caps.
   `docs/llama-pin.md` lists the facts of the new pin.

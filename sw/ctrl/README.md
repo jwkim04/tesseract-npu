@@ -33,7 +33,7 @@ The flags are `-march=rv32imc_zicsr_zifencei -mabi=ilp32`, `-std=c++20 -ffreesta
 -ffp-contract=off` (no libc, no libstdc++, no heap, no float, SW-8), `-Os` with `-O2` for `kernels/graph.cpp` and
 `kernels/k_*.cpp` (SW-34), and warnings are errors. `rt/link.ld` places ITCM at `0x0000_0000` (128 KiB) and DTCM at
 `0x0010_0000` (64 KiB). The production image `tsr-fw.elf` (the default image of the host libraries; `TSR_IMAGE`
-overrides it) has an ITCM budget of 96 KiB and a DTCM budget of 56 KiB (SW §7.8). `tsr_fw_image(<name> SOURCES ...)`
+overrides it) has an ITCM budget of 120 KiB and a DTCM budget of 56 KiB (SW §7.8). `tsr_fw_image(<name> SOURCES ...)`
 builds a test image from the production sources plus extra ones.
 
 ## The image and `tsr-elf`

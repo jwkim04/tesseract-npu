@@ -1114,7 +1114,7 @@ test (`fw_prof.h`).
   the critical path between V and the output projection.
 - Launch: EX §4.11 (empty-launch round trip at most 10 µs; descriptor push to kernel entry at most 5 µs; answer
   record to host at most one poll interval).
-- Image size: ITCM at most 96 KiB of 128 KiB (SW-75); DTCM at most 56 KiB of 64 KiB including the 8 KiB stack,
+- Image size: ITCM at most 120 KiB of 128 KiB (SW-116); DTCM at most 56 KiB of 64 KiB including the 8 KiB stack,
   the 512 B trap stack and the 32 KiB executor tables. The budget applies to the production image
   (`tsr-fw.elf`; `fw_elf_image`, `fw_elf_test_image`); test images (production plus test kernels) are stamped
   against the whole ITCM. `tsr-elf size` reports the sections.
@@ -2163,7 +2163,7 @@ cut into several launches by the 256-line preload area, and a FLASH_ATTN of more
 | Tesseract Basis | 1.7.0, Basis ABI 1 (§6.9) |
 | Image | `tsr_u200_k4`: four channels, `T_MAX` 4, the dual weight stream ([rtl-mvm.md](../rtl-mvm.md) §15), VU with 8 front, 8 EXP and 4 back lanes behind two lane-pipe stages, the QACT scale pipeline (`QACT_PIPE` 1), `CAPS` 0x30121 (VU, ATT, GDN, MVM_DUAL, QACT_PIPE), core clock 200 MHz, `clk_rv` 100 MHz (CC §14) |
 | Firmware kinds | the 24 kinds of §7.2 (MUL_MAT_SCALE and MUL_MAT_SOFTCAP are declared but need `CAPS` bits 13 and 14, which the image does not have; TOPK, DQROW and VMASK are not in the image) |
-| Firmware size | ITCM at most 96 KiB of 128 KiB, DTCM at most 56 KiB of 64 KiB (§7.8) |
+| Firmware size | ITCM at most 120 KiB of 128 KiB, DTCM at most 56 KiB of 64 KiB (§7.8) |
 | Simulator | `TSR_SIM_CARD=k4qpipe` with `TSR_SIM_GDN=1` models the image (§4.5, §4.9) |
 | Execution modes | Matmul mode and full mode ([design/README.md](README.md) §2) |
 
@@ -2295,6 +2295,7 @@ cut into several launches by the 256-line preload area, and a FLASH_ATTN of more
 | SW-113 | The replay conv window is `GET_ROWS` of the cell's history by `rs_rep_cols` (preload ids), `CONCAT` along dim 1 as two `CPY` records, the commit `CPY`, the `CONT` of the transposed window as a `CPY` into the device's channel rows, and `SSM_CONV` at revision 1 reading that tensor with `STATE_OUT` = `STATE_IN`. In replay mode `cache_r_l` has ggml's layout (`n_conv + n_pend` rows of `C`), so the device-owned layout of SW-68 applies without replay only | The `CONT` has to be a `CPY` of its own and the `SSM_CONV` must not read `cols`: the allocator frees `cols` after the `CONT` and may give its bytes to the `SSM_CONV`'s result, which the record would then read while it writes it. If the `SSM_CONV` taps are in another backend's memory (`-ot ssm_conv1d=CPU`), the `CONT` still lowers and the `SSM_CONV` does not, and the scheduler stops with a message that names the `CONT`; the taps belong in the Tesseract buffer. No kind or revision change. |
 | SW-114 | `CPY` with dense rows: the rows after joining the dimensions that follow each other on each side, whole lines, a stride of its own per side; slices of dimensions 2 and 3 when no row length fits (at most 16); tried after the old rules fail | llama.cpp stores the pending rows of the replay as views whose dimensions do not nest (`v` heads against tokens, `g` and `beta` as one row). Without the rule the scheduler stops, because a view of a cache in a Tesseract buffer cannot move. The old rules go first, so the words of every copy they took are unchanged. |
 | SW-115 | The replay takes the state after the `r` pending tokens from snapshot slots that the new tokens of the step before left (one `GATED_DELTA_NET` record per new token with `keep`, each writing its slot), instead of replaying them; the slots are used only when the backend can show that nothing but its own records wrote the cell since (same cell, no other writer in the graph, no non-keep step, no write of the buffer since, enough tokens), else record A of SW-112 runs | No firmware, kind or ABI change; the state after each token is what the K = 1 record writes, bit for bit the state record A computes from the cell (SW-83). The replay's vector work leaves the dependency chain, and what remains is a state copy that needs no vector unit. The cost is one more state pass per layer and step and `n_pend` states per layer in device memory. |
+| SW-116 | ITCM budget of the production image: 120 KiB (122,880 B), with 8 KiB of the 128 KiB ITCM left as a margin (amends SW-75); `tsr-elf` takes 120 KiB as its default and the production image is stamped against it; test images stay stamped against the whole ITCM | The kinds that Qwen4's sparse attention and hyper-connections need do not fit the 3.4 KiB that SW-75 left. Sampling and debug formatting on the device, for which SW-75 kept 32 KiB, are not built. A larger ITCM would need a new image, and an image above 128 KiB would not run on the current cores. Code overlays from the OPL region come next if 120 KiB is not enough. |
 
 ---
 

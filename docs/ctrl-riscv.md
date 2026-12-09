@@ -417,7 +417,7 @@ kind files, `selftest.cpp` and `replay.cpp`. The compiler is xPack `riscv-none-e
 `docs/design/toolchain.lock`, with `-march=rv32imc_zicsr_zifencei -mabi=ilp32`. The language is freestanding C++20 with no heap
 and no libstdc++, built with `-Os` except `kernels/graph.cpp` and `kernels/k_*.cpp` with `-O2` (SW-34). The `graph` executor reads
 op-list records in place through the line-buffered SPM alias, keeps its ticket and push-index tables (32 KiB) in DTCM and executes
-at most 4,096 records per launch (SW-29, SW-35). The image budgets are 98,304 B of ITCM and 57,344 B of DTCM (SW-75).
+at most 4,096 records per launch (SW-29, SW-35). The image budgets are 122,880 B of ITCM and 57,344 B of DTCM (SW-116).
 
 ### 8.2 Header library (API)
 
