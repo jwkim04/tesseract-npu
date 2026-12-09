@@ -28,9 +28,10 @@ contain only `<svg>`, `<g>`, `<defs>` and basic shapes.
 
 ## llama.cpp: `llamacpp.svg`
 
-- Source: `third_party/llama.cpp/media/llama1-icon.svg` in this repository's llama.cpp submodule at
-  commit `e3797b184d428c7a019362612b76971f60af6670`; upstream
-  <https://github.com/ggml-org/llama.cpp/blob/master/media/llama1-icon.svg>.
+- Source: `media/llama1-icon.svg` of the llama.cpp repository at commit
+  `e3797b184d428c7a019362612b76971f60af6670`
+  (<https://github.com/ggml-org/llama.cpp/blob/e3797b184d428c7a019362612b76971f60af6670/media/llama1-icon.svg>).
+  Later llama.cpp commits removed the file, so the pinned submodule (`docs/llama-pin.md`) does not carry it.
 - sha256 of the file as retrieved: `3613677483c2bd701c3205fafe1b93345b7c66f79c829b733a68137d35e142d9`
 - License: the file is part of the llama.cpp repository, which is MIT licensed
   (`third_party/llama.cpp/LICENSE`, Copyright (c) 2023-2026 The ggml authors). The MIT notice is in

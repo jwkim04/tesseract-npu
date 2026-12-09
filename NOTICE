@@ -15,7 +15,7 @@ Copyright (c) 2023-2026 The ggml authors
   - third_party/patches/0001-ggml-tesseract.patch and 0002-gemma4-prune-inputs.patch (the author's
     changes, Apache-2.0) carry context lines of llama.cpp files.
   - third_party/llama.cpp is a Git submodule (https://github.com/ggml-org/llama.cpp, pinned
-    commit e3797b184d428c7a019362612b76971f60af6670): a separate project with its own license
+    commit aa16847d7c49c1094d076dc8e1cdd2413b485a98): a separate project with its own license
     (MIT) and the notices of the code vendored in it.
   The permission notice is in LICENSES/MIT.txt; it must be kept together with the copyright
   line above.

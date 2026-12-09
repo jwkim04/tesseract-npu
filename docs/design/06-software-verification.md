@@ -1472,9 +1472,10 @@ The plan depends on `r`: the graph key mixes in the value that `rs_rep_n` holds 
 `graph_compute`; the plan stores it and a hit compares it), one plan per value in the plan cache. If the count cannot be
 read the backend stops with a message that names the tensor. Scope of the device form: one sequence in the ubatch, a
 scalar gate, `H_v` a multiple of 16, `S_k = S_v`, `1 <= n_pend <= 16`, the caches in a Tesseract buffer. Everything
-else is refused (KDA models, more than one sequence, caches in another backend's memory) and runs on the CPU: the
-cache copies and stores still lower, so the scheduler does not stop. In a ubatch of two or more sequences the conv
-window, the `SSM_CONV`, the q and k norms and the recurrence run on the CPU. Its rows are close to plain decoding on the
+else is refused (KDA models, more than one sequence, caches in another backend's memory, the replay conv windows of
+Qwen4) and runs on the CPU: the cache copies and stores still lower, so the scheduler does not stop. In a ubatch of
+two or more sequences the conv window, the `SSM_CONV`, the q and k norms and the recurrence run on the CPU. Its rows
+are close to plain decoding on the
 device but not always bit for bit: ggml-cpu's `SSM_CONV`, as built here, sums the taps with fused multiply-adds (the
 compiler contracts its loop), while the SSM_CONV kind rounds each product (`d_conv` VOP.MUL, then VOP.ADD in tap order,
 §7.10), so a conv output can differ in its last bit. The q8_0 activations of the next `MUL_MAT`
@@ -1498,7 +1499,9 @@ rows (`STATE_OUT = STATE_IN`, which the kind allows); the commit is the `CPY` of
 ggml-alloc frees `cols` after the `CONT`, and the result of the `SSM_CONV` may take its bytes. The matcher
 (`tsr_conv_rep_of_cont`) requires one sequence, a `CONT` of the `TRANSPOSE` of a `CONCAT` along dim 1 whose first operand
 is a `GET_ROWS` of a view of `cache_r_l<N>` by an I32 leaf, the `CONT` read by the `SSM_CONV` only, `C` a multiple of 16
-and `d_conv - 1 <= 7`. A `CONT` of this shape that reaches `graph_compute` without its `SSM_CONV` in the same graph stops
+and `d_conv - 1 <= 7`. In Qwen4 the window ids are a view of `rs_rep_cols` (the widest window of the model is that of
+its n-gram conv, `d_conv` 10), so the matcher refuses its conv windows and they run on the CPU. A `CONT` of this shape
+that reaches `graph_compute` without its `SSM_CONV` in the same graph stops
 the backend with a message, because the CPU would read the device's layout. The `SILU` after the `SSM_CONV` folds into
 its record. `r` reaches the conv through the ids only, so the conv records need no plan variant.
 
@@ -1630,10 +1633,11 @@ The full-mode target is that every decode graph produces exactly one Tesseract s
    `-fa on`. The pinned llama.cpp refuses a quantized V cache without FA. Matmul mode runs with `offload_kqv` = false
    (§10.4).
 4. R4, Hadamard KV rotation off (SW-16). With a quantized KV cache and head_dim % 64 = 0, llama.cpp rotates Q, K
-   and V and un-rotates the attention output by `MUL_MAT(rot, x)`, where `rot` is an F32 graph input. That src0
-   is not a weight and cannot become an MVM weight, so the rotations would split attention into CPU islands.
-   Device runs and every baseline therefore set `LLAMA_ATTN_ROT_DISABLE=1`. The backend warns once if it sees
-   `attn_inp_k_rot` or `attn_inp_v_rot`.
+   and V and un-rotates the attention output by `MUL_MAT(rot, x)` with the hint `GGML_HINT_SRC0_IS_HADAMARD`, where
+   `rot` is an F32 matrix (`cache_k_rot_l<N>`, `cache_v_rot_l<N>`) that llama.cpp creates beside the KV cache. That src0
+   is not a weight the loader placed and cannot become an MVM weight, so the rotations would split attention into CPU
+   islands. Device runs and every baseline therefore set `LLAMA_ATTN_ROT_DISABLE=1`. The backend refuses a `MUL_MAT` with
+   the hint and warns once.
 5. R5, graph inputs (`inp_pos`, `kq_mask`, `k_idxs`, `v_idxs`, `inp_out_ids`) are written by the scheduler through
    `set_tensor` before the launch. They are copies, not launches. The builder lists the index inputs in the
    preload table.
@@ -1832,7 +1836,7 @@ multiples of 64 bytes.
 | Op | Supported when |
 |---|---|
 | NONE, RESHAPE, VIEW, PERMUTE, TRANSPOSE | always |
-| MUL_MAT | the matmul-mode rules (`docs/spec.md` §12) |
+| MUL_MAT | the matmul-mode rules (`docs/spec.md` §12); no scale operand (src[2], src[3]), no Hadamard hint, and no src1 precision above Q8 |
 | ADD, MUL | F32; src1 broadcast by whole rows (a row period) or a single scalar |
 | SCALE | F32 |
 | RMS_NORM | F32 rows |
@@ -1840,7 +1844,7 @@ multiples of 64 bytes.
 | ROPE | NORM/NEOX, F32, I32 positions that are a graph input, freq_factors F32 or none, head_dim a multiple of 16 (≤ 1024) and n_dims a multiple of 32 (NEOX) or 16 (NORM) (VU §5.4); IMROPE as NEOX when the positions are llama.cpp's `inp_pos` input and its streams are equal (text, SW-72); no other mrope / vision modes |
 | GET_ROWS | F32 src0 in a compute buffer, I32 ids that are a graph input; the gathers of the cells of a recurrent-state cache (the pending rows of the replay) and of a conv history by `rs_rep_cols` (SW-112, SW-113) |
 | SET_ROWS | dst in a KV buffer, F32 src, I64 ids that are a graph input (any other SET_ROWS: false, R1) |
-| FLASH_ATTN_EXT | AT §2.6: Q F32; K/V q8_0 views in KV buffers; D = DK = DV ∈ {64, 128, 256, 512}; mask F16 or none; `max_bias` = 0; `logit_softcap` = 0; no sinks; `n_kv_max` = 0 |
+| FLASH_ATTN_EXT | AT §2.6: Q F32; K/V q8_0 views in KV buffers; D = DK = DV ∈ {64, 128, 256, 512}; mask F16 or none; `max_bias` = 0; `logit_softcap` = 0; no sinks; `n_kv_max` = 0; no K/V rows or bias operand (src[5] to src[7]) |
 | CPY, CONT | F32 → F32 with contiguous rows; a copy whose two sides have rows of different length but the same values, into one dense run, regroups into the source's rows (the new GDN state into its cache cell); else the dense rows of SW-114 (the pending rows of the replay, a conv window of several sequences). The CONT of a replay conv window is a CPY into the device's channel rows (SW-113) |
 | UNARY | TANH; GELU lowered to GELU16; SILU; SIGMOID; SOFTPLUS (kind SOFTPLUS, SW-69). A tensor whose rows break the 64-byte rule is one flat row when it is contiguous (the `[1, H_v]` gate tensors) |
 | GATED_DELTA_NET | F32; scalar gate (`g->ne[0] = 1`), K state snapshots (K > 1 with one sequence only: a chain of records, §7.11), the replay form with one sequence, `H_v` a multiple of 16, `S_k = S_v` and `n_pend <= 16` (two records, SW-112), S_v a multiple of 16 up to 256, H_v a multiple of H_k, g / beta contiguous with H_v a multiple of 16 when there is more than one token, state contiguous; q / k / v rows with heads and tokens 64-byte spaced (§7.10) |
@@ -2196,7 +2200,7 @@ cut into several launches by the 256-line preload area, and a FLASH_ATTN of more
 | SW-13 | Data placement in full mode: tensors stay in DRAM between ops; per-op SPM scratch from a ring with release tickets; fusion of bias and residual through MVM ACC and of RMS_NORM × weight | DRAM round trips cost about 2 % of a large-model token (estimate) and are simple to make race-free. Fusion through ACC is bit-identical (one commutative f32 add) and removes the most common round trips. |
 | SW-14 | Matmul mode: the same `graph` executor with MUL_MAT-only op lists, one launch per split (adopted by EX as EX-29) | One mechanism for both modes, so full mode only adds kinds and supports_op entries. The splits depend only on the MUL_MAT rules of `supports_op`. |
 | SW-15 | Index inputs: preload all RISC-V-read graph inputs at launch start with one join: KV write indices, row ids, positions and each KQ mask's MSUM | A join per SET_ROWS or FLASH_ATTN would stall run-ahead behind every queued DMA op, two or three times per layer per token. One join at the start costs one DMA latency. |
-| SW-16 | KV rotation: `LLAMA_ATTN_ROT_DISABLE=1` in device runs and in every baseline | The rotation matrix is an F32 graph input that MVM cannot use, and leaving it on the CPU breaks one launch per token. |
+| SW-16 | KV rotation: `LLAMA_ATTN_ROT_DISABLE=1` in device runs and in every baseline | The rotation matrix is an F32 tensor beside the KV cache that MVM cannot use, and leaving the rotation on the CPU breaks one launch per token. |
 | SW-17 | KV buffers (details: SW-47): recognize llama.cpp KV buffers by tensor names at first access; AT layout in a KV heap; converting get and set accessors; context shift unsupported in full mode | llama.cpp allocates the KV cache through the device buffer type without a usage flag ([llama-pin.md](../llama-pin.md), KV cache placement), so names are the stable signal. Converting accessors keep state save and load working whatever layout AT picks. |
 | SW-18 | Host protocol: one protocol layer over all kdevs implementing EX §10; `sim` is a kdev with `idle()` | The exact host code path that runs on the card (bind, load, VERIFY, launch, wait, recovery, log) is then tested on every sim and mock run. |
 | SW-19 | Test access to queues: `tsr_sim_push` and `tsr_sim_qctrl` test hooks in the simulator library, never in `tsr_transport` | Lets directed queue tests and tile-only sim replays run without firmware, while D15 still holds for every real device path. |

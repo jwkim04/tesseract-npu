@@ -6,40 +6,77 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versioning i
 
 ## [Unreleased]
 
+The op list has 24 kinds (kind table signature 0xb995), one more than in 1.7.0. The Basis ABI and every other kind
+revision are unchanged.
+
 ### Added
 
 - The op list kind FILL (0x22), at kind revision 1. It stores one f32 word (raw bits: no rounding, no NaN
   canonicalization) into every element of `rows` rows of `n` values and reads nothing, so a cell that holds NaN or
-  garbage ends as the value. The kind has no fast path: one `SOP.MOVI`, one `VOP.SETC` over a block of the scratch ring and
-  one store per tile. Its words are `dst`, `dst stride`, `n`, `rows` and `value`. The op list now has 24 kinds (kind table
-  signature 0xb995); the Basis ABI is unchanged. `tsr_k_fill` in `tsr-kinds` encodes it without ggml, and `opl_exec` and
-  `elem_ref` have its reference. SW §7.2, §7.5 and SW-109.
+  garbage ends as the value. The kind has no fast path: one `SOP.MOVI`, one `VOP.SETC` over a block of the scratch ring
+  and one store per tile. Its words are `dst`, `dst stride`, `n`, `rows` and `value`. `tsr_k_fill` in `tsr-kinds`
+  encodes it without ggml, and `opl_exec` and `elem_ref` have its reference. SW §7.2, §7.5 and SW-109.
 - The ggml backend runs `GGML_OP_FILL` of a contiguous F32 tensor in a Tesseract buffer (a one-cell view of a
   recurrent-state cache, or a tensor of its own) as FILL records. llama.cpp clears the state cell of a new sequence of a
   Gated DeltaNet model with it. A destination that is F16, or a view that does not start and end on a 64-byte line, is
-  refused. A tensor of its own then runs on the CPU. A view of a cache in a Tesseract buffer cannot move, so the llama.cpp
-  scheduler stops with an error; the recurrent caches of the supported models are F32 with whole-line cells, so this does
-  not happen with them. Tesseract Pivot counts a FILL of a view of a cache as state plumbing, as it did the in-place SCALE.
-
-- Multi-token prediction on the hybrid models with llama.cpp's replay rollback (`rs_replay`: Qwen3.5 and Qwen3.8; the replay conv window of Qwen4 runs on the CPU and is not checked). The
-  ggml backend runs the replay form of `GATED_DELTA_NET` (the pending tokens of a cell as operands) as two records of
-  the existing kind, one over the pending tokens and one over the new tokens. The result bits equal plain decoding on the
-  same device. The plan depends on the number of pending tokens, so the plan cache holds one plan per value. The replay
-  conv window runs as `GET_ROWS`, `CPY` and `SSM_CONV` records, with the `CONT` of the window as a `CPY`. A `CONCAT`
-  along dim 1 of one slice is two `CPY` records. A `CPY` of views with dense rows (the pending rows of a layer, a conv window of
-  several sequences) lowers when the earlier rules refuse it. No kind and no kind revision changed. SW-112 to SW-114.
-- `TSR_STATS` prints the replay records that ran and the tokens they replayed. `test-tsr-mtp` runs K = 1, a plain decode
-  between verifications, a prompt that continues a sequence with pending tokens and a sequence copy of one, and
-  asserts on the replay and cell counters. `test-tsr-gdn-logits` checks that the replay graph gives the logits of the graph
-  without rollback bit for bit and that two sequences run with the replay form on the CPU without a scheduler stop.
-  `test_fw_gdn_rv` has the suites `gdn_replay*`, which check a pair of records against one record over the same tokens.
+  refused. A tensor of its own then runs on the CPU. A view of a cache in a Tesseract buffer cannot move, so the
+  llama.cpp scheduler stops with an error; the recurrent caches of the supported models are F32 with whole-line cells,
+  so this does not happen with them.
+- The ggml backend lowers the per-expert scale of a `MUL_MAT_ID`, which llama.cpp passes as the operand src[3]
+  (`ggml_mul_mat_id_ext`; Gemma 4 26B-A4B `ffn_down_exps.scale`), into the SCALE word of the existing record. Only an
+  F32 vector of `n_expert` is lowered. The scale chain of the earlier llama.cpp (`REPEAT`, `GET_ROWS`, `MUL`) is
+  still matched for synthetic graphs. SW-110.
+- Patch `third_party/patches/0002-gemma4-prune-inputs.patch`. The pruned rows of Gemma 4 E2B and E4B reach the device
+  as named masks and a graph input for the pruned positions, so a decode token is one launch again. No value that
+  llama.cpp computes changes. SW-111.
+- Multi-token prediction on the hybrid models with llama.cpp's replay rollback (`rs_replay`: Qwen3.5 and Qwen3.8).
+  The `GATED_DELTA_NET` node with the pending tokens of a cell as operands is two records of the existing kind, one
+  over the pending tokens and one over the new tokens. The plan depends on the number of pending tokens, so the plan
+  cache holds one plan per value. The replay conv window runs as `GET_ROWS`, `CPY` and `SSM_CONV` records, with the
+  `CONT` of the window as a `CPY`. A `CONCAT` along dim 1 of one slice is two `CPY` records. A `CPY` of views with
+  dense rows (the pending rows of a layer, a conv window of several sequences) lowers when the earlier rules refuse
+  it. The result bits equal plain decoding on the same device. SW-112 to SW-114.
+- Snapshot slots of the replay. A layer on its cell with `keep` runs its new tokens as records of one token, each
+  writing its state into an area of the backend, and the next step takes the state after the pending tokens from
+  there instead of replaying them. The backend decides before each launch whether the slots are valid, and the
+  decision is part of the plan key. The result bits are the same as without the slots. `TSR_GDN_SNAP=0` turns the
+  slots off. SW-115.
+- `TSR_STATS` prints the replay records that ran, the tokens they replayed and the layer steps that took a slot.
+  New tests: `test-tsr-fill-cell`, `ggml_tesseract_gdn_replay_cpu` (the CPU meaning of the replay node),
+  `ggml_tesseract_moe_scale_placement`, `ggml_tesseract_server_tiny_kvu`, the suites `gdn_replay*` of
+  `test_fw_gdn_rv`, and unit tests of every refusal below. `test-tsr-mtp` adds a state reload, a new sequence on a
+  used cell, two sequences, a sequence copy and a joint ubatch of two sequences.
 
 ### Changed
 
-- Tesseract Pivot hoists a BLOCK unit marked `movable` for itself. The adapter marks the gathers of the pending rows of a replay
-  layer, so the replay record can run while a matrix product streams. PV-17.
-- `tsr-mtp` runs K = 1 unless `--mtp-k-list` or `--spec-draft-n-max` (or `LLAMA_ARG_SPEC_DRAFT_N_MAX`) gives another length (llama.cpp's own default is 3) and prints the
-  K it runs.
+- llama.cpp moves from b11810 to b13085 (`aa16847d7c49c1094d076dc8e1cdd2413b485a98`, ggml 1.2.0). Patch 0001 is
+  rebased, and the backend sets the members that ggml appended to the buffer interface and the device caps.
+  `docs/llama-pin.md` lists the facts of the new pin.
+- The backend refuses the operand forms of b13085 that its records do not carry, so those nodes run on the CPU:
+  `MUL_MAT` with a scale operand or a Hadamard hint, `MUL_MAT` and `MUL_MAT_ID` with a src1 precision above Q8,
+  `MUL_MAT_ID` with a scale for x or a weight scale that is not an F32 vector of `n_expert`, `FLASH_ATTN_EXT` with
+  K/V rows or a bias, and the weight types that need a scale (NVFP4, F8_E4M3). With a unified KV cache llama.cpp
+  probes the K/V rows form, finds it unsupported and attends with a dense mask.
+- A `GATED_DELTA_NET` sits on its cache cell with the graph of b13085, which reads the state from a view of the cells.
+  The matcher of the gathered state stays for the deprecated `ggml_gated_delta_net(…, K)` and synthetic graphs.
+  SW-82.
+- Tesseract Pivot hoists a BLOCK unit marked `movable` for itself. The adapter marks the gathers of the pending rows of
+  a replay layer, so the replay can run while a matrix product streams, and costs that unit by the form the device
+  takes in the steady state. A FILL of a view of a cache counts as state plumbing, as the in-place SCALE did. The memo
+  key includes the snapshot slots. PV-17 and PV-18.
+- `tsr-mtp` runs K = 1 unless `--mtp-k-list` or `--spec-draft-n-max` (or `LLAMA_ARG_SPEC_DRAFT_N_MAX`) gives another
+  length (llama.cpp's own default is 3), and prints the K it runs.
+- The build turns off the download of llama.cpp's prebuilt web UI at configure time (`LLAMA_USE_PREBUILT_UI`).
+
+### Known limits
+
+- A `MUL_MAT_ID` with an id of -1 in `ids` (the form of llama.cpp's `moe_cache`) is not lowered. A `MUL_MAT_ID` whose x
+  lives in host memory (a very large token count, the test case of 65536 tokens) is not staged and aborts in
+  `graph_compute`. The ctest `ggml_tesseract_backend_ops_mul_mat_id` leaves these cases out.
+- The replay conv window of Qwen4 runs on the CPU, and no Qwen4 model is checked.
+- A ubatch of two sequences with pending tokens runs the conv window, the `SSM_CONV` and the recurrence on the CPU.
+  ggml-cpu sums the taps of the `SSM_CONV` with fused multiply-adds, so a conv output can differ from the device's in
+  its last bit, and the rows of that ubatch are checked against plain decoding by cosine, not bit for bit.
 
 ## [1.7.0] - 2026-11-25
 

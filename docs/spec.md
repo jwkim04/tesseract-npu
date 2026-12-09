@@ -875,9 +875,12 @@ the CPU by the scheduler, except the kinds that full mode and the MoE path add (
 - src0 is a 2D weight that lives in a Tesseract buffer (not a COMPUTE buffer). Whatever its GGUF type, the
   device holds it as Q8_0 or Q4_K; the backend keeps its own table of the real device format per tensor. A
   src0 that is not allocated yet is accepted only if it is a leaf tensor and not a graph input
-  (`test-backend-ops` asks before allocation); an unallocated src0 in llama.cpp scheduling is an activation
-  (for example the Hadamard rotation matrix applied to Q) and is rejected.
+  (`test-backend-ops` asks before allocation); an unallocated src0 in llama.cpp scheduling is an activation or a
+  graph input and is rejected.
 - src1 has type F32, src0 and src1 are contiguous, and the 3rd and 4th dimension of src0 are 1. K ≤ `K_MAX`.
+- The node has no scale operand (`ggml_mul_mat_ext`: src[2], src[3]), no Hadamard hint (`GGML_HINT_SRC0_IS_HADAMARD`)
+  and no src1 precision above Q8 (`ggml_prec_set_src`). The device quantizes src1 to 8 bits and has no record for a
+  scale.
 - There is no condition on the token count T. llama.cpp decides in which buffer a weight lives with a probe
   fixed at T = 512 (`weight_buft_supported`), and rejecting an op because of an activation size that grows
   with T would leave the output weight of a large-vocabulary model on the CPU. Cases where the activations do
@@ -888,9 +891,9 @@ as llama.cpp's `FLASH_ATTN_EXT`. `SOFT_MAX`, the attention `MUL_MAT` on the KV c
 `MUL_MAT` are never accepted (the rotation is turned off with `LLAMA_ATTN_ROT_DISABLE=1`). In matmul mode the backend
 runs with `offload_kqv` = false (`-nkvo`), which keeps the KV cache and attention on the CPU. In full mode the KV
 cache is q8_0 for K and V (device layout in AT §4); `FLASH_ATTN_EXT` is accepted when k and v are q8_0 views
-of KV cache tensors in a Tesseract KV buffer, D = DK = DV ∈ {64, 128, 256, 512}, and ALiBi, logit softcap, sinks
-and `n_kv_max` are not used; `SET_ROWS` is accepted when its dst is such a KV cache tensor (the full
-conditions are in AT §2.6). Other KV types run with `-nkvo`. The `GET_ROWS` of `token_embd` stays on the CPU.
+of KV cache tensors in a Tesseract KV buffer, D = DK = DV ∈ {64, 128, 256, 512}, and ALiBi, logit softcap, sinks,
+`n_kv_max`, K/V rows and bias operands are not used; `SET_ROWS` is accepted when its dst is such a KV cache tensor
+(the full conditions are in AT §2.6). Other KV types run with `-nkvo`. The `GET_ROWS` of `token_embd` stays on the CPU.
 The backend reads the CSR `CAPS` and chooses the path that matches the features of the bitstream.
 
 Lowering and the op list. The firmware's `MUL_MAT` kernel issues the sequence `LD` of src1, `QACT`, `MVM` and

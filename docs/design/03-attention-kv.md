@@ -90,8 +90,9 @@ For q8_0 K and V the CPU takes the per-row `one_chunk` path (`ggml/src/ggml-cpu/
 With a quantized cache, uniform head dimensions in the cache and head_dim % 64 = 0, llama.cpp rotates Q and
 K by an orthonormal Walsh-Hadamard matrix of size n_rot_k, and V by one of size n_rot_v = 64
 (`src/llama-kv-cache.cpp`), and un-rotates the attention output. The rotation is a `MUL_MAT` with an F32
-graph-input src0 and the hint `GGML_HINT_SRC0_IS_HADAMARD`, which the CPU runs as a fast Walsh-Hadamard
-transform. Every device run and every baseline uses `LLAMA_ATTN_ROT_DISABLE=1` (SW-16, SW §8 R4; AT-17).
+matrix src0 (`cache_k_rot_l<N>`, `cache_v_rot_l<N>`) and the hint `GGML_HINT_SRC0_IS_HADAMARD`, which the CPU runs as a
+fast Walsh-Hadamard transform. Every device run and every baseline uses `LLAMA_ATTN_ROT_DISABLE=1` (SW-16, SW §8 R4;
+AT-17).
 The device attention is agnostic to rotation: it computes on whatever q, k and v the graph supplies.
 Appendix A records the bit-exact FWHT definition, for a later VU function.
 
@@ -99,7 +100,7 @@ Appendix A records the bit-exact FWHT definition, for a later VU function.
 
 | Op | Device accepts when | Otherwise |
 |---|---|---|
-| `FLASH_ATTN_EXT` | q F32 contiguous per token (`[D, n_head, T]` before the permute); k and v q8_0 views of KV-cache tensors in a Tesseract KV buffer (§4.6); D = DK = DV ∈ {64, 128, 256, 512}; n_head % n_head_kv = 0; mask F16 or none; `max_bias` = 0, `logit_softcap` = 0, no sinks, `n_kv_max` = 0; precision default or F32; ne3 = n_stream (1 in full mode). k and v start at the plane's cell 0 with cells `row_size(E)` and heads `row_size(D)` apart (llama.cpp's `get_k` and `get_v`); T ≤ 680, so that the MSUM and the FA_NEW indices fit one list's 256 preload lines (SW-43; a longer ubatch's FA runs on the CPU) | false. With a device KV buffer the scheduler would then copy the cache per op, so the backend reports the unsupported feature at graph build (SW R10) |
+| `FLASH_ATTN_EXT` | q F32 contiguous per token (`[D, n_head, T]` before the permute); k and v q8_0 views of KV-cache tensors in a Tesseract KV buffer (§4.6); D = DK = DV ∈ {64, 128, 256, 512}; n_head % n_head_kv = 0; mask F16 or none; `max_bias` = 0, `logit_softcap` = 0, no sinks, `n_kv_max` = 0, no K/V rows or bias operand (src[5] to src[7]); precision default or F32; ne3 = n_stream (1 in full mode). k and v start at the plane's cell 0 with cells `row_size(E)` and heads `row_size(D)` apart (llama.cpp's `get_k` and `get_v`); T ≤ 680, so that the MSUM and the FA_NEW indices fit one list's 256 preload lines (SW-43; a longer ubatch's FA runs on the CPU) | false. With a device KV buffer the scheduler would then copy the cache per op, so the backend reports the unsupported feature at graph build (SW R10) |
 | `SET_ROWS` | dst is a KV-cache tensor (q8_0, Tesseract KV buffer) viewed from cell 0 with rows of E values (`cpy_k` and `cpy_v`, one stream); src F32 with rows of E; idx I64 < 2^31 | false; the scheduler then stops on the pre-allocated cache tensor, after the backend names the cause (SW R10) |
 | Hadamard `MUL_MAT` | never (rotation is off, AT-17) | |
 | Other attention ops (`SOFT_MAX`, attention `MUL_MAT` on the cache) | never (D17: FA only) | |

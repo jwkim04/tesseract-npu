@@ -77,8 +77,8 @@ experiments only.
   attention is `FLASH_ATTN_EXT` only. The KV type is q8_0 in both phases, so they differ only in where attention
   runs.
 - The Hadamard rotation (`LLAMA_ATTN_ROT_DISABLE=1`, set by the tool) is off because with a quantized cache llama.cpp
-  rotates Q, K and V by an F32 graph-input matrix that the MVM cannot use, which would split attention into CPU
-  islands (SW-16, AT-17). The CPU reference uses the same setting.
+  rotates Q, K and V by an F32 matrix that is not a weight and that the MVM cannot use, which would split attention
+  into CPU islands (SW-16, AT-17). The CPU reference uses the same setting.
 - CPU weight repack (`use_extra_bufts`) is off (`--repack` turns it on), because repacking copies the weights into
   anonymous memory, which a large model does not fit. Mapped weights can be evicted.
 - `--device sim|mock|vkernel|xrt` sets `TSR_DEVICE`, `devices = {Tesseract0}` and `n_gpu_layers = 999`. `--device

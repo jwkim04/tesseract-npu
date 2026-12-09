@@ -25,9 +25,15 @@ planner (`plan.hpp`, SW-20), so the host refuses exactly what the firmware canno
   Buffers in host memory (LoRA adapters, control vectors, or `TSR_FORCE_HOST=1`) are staged for MUL_MAT only, and
   other ops on them run on the CPU.
 - Recurrent models and multi-token prediction. Gated DeltaNet layers (SW §7.10) keep their state caches as device
-  windows, and a `GATED_DELTA_NET` reads and writes its state on its cache cell (SW-82). The replay of pending
-  tokens that llama.cpp uses to roll back (`n_rs_seq` = K, SW-112 to SW-114) lowers to two records per layer. A router of more than 64 tokens writes its
-  ids and weights to a scratch window and two `CPY` records move them (SW-76).
+  windows, and a `GATED_DELTA_NET` reads and writes its state on its cache cell (SW-82). The `GGML_OP_FILL` that clears
+  the cell of a new sequence is a FILL record (SW-109). The replay of pending tokens that llama.cpp uses to roll back
+  (`n_rs_seq` = K, SW-112 to SW-114) lowers to two records per layer; with the snapshot slots of the backend (SW-115) a
+  step takes the state after the pending tokens from the slots that the step before wrote. A router of more than 64
+  tokens writes its ids and weights to a scratch window and two `CPY` records move them (SW-76).
+- Operands that the records do not carry. `supports_op` refuses the scale operands of `MUL_MAT`, the Hadamard hint, a
+  src1 precision above Q8, the K/V rows and bias operands of `FLASH_ATTN_EXT` and the weight types that need a scale,
+  and the nodes run on the CPU ([`docs/llama-pin.md`](../../docs/llama-pin.md), "Operand forms that the backend
+  refuses"). The per-expert scale of a `MUL_MAT_ID` (src[3]) is a word of its record (SW-110).
 
 | File | Content |
 | --- | --- |
@@ -40,7 +46,7 @@ planner (`plan.hpp`, SW-20), so the host refuses exactly what the firmware canno
 | `tsr-kvbuf.*`, `tsr-msum.*`, `tsr-prof.*` | KV buffers, mask summaries, the plan dump for the profile report ([`docs/prof-dbg.md`](../../docs/prof-dbg.md) §3.1) |
 | `lower.cmake`, `sources.cmake` | `tsr_lower` (the ggml-free files, shared with `sw/rt`) and the source list that llama.cpp's `ggml/src/ggml-tesseract/CMakeLists.txt` (patch 0001) includes |
 
-The public C API is `ggml-tesseract.h` (from the patch). `ggml_backend_reg_get_proc_address` returns test hooks
+The public C API is `ggml-tesseract.h` (from patch 0001). `ggml_backend_reg_get_proc_address` returns test hooks
 (`ggml_backend_tesseract_buffer_storage`, `_kv_plane`, `_mask_summary`, `_att_cfg`, and `_counters`, the device's PERF
 counters used by `tsr-mtp`).
 
