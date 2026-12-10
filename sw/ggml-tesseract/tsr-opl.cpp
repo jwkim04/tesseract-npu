@@ -256,6 +256,46 @@ void tsr_opl_builder::kind_ranges(uint32_t kind, const uint32_t * a, uint64_t au
             wr.push_back(tsr_rows_of(a[f::DST], a[f::ROWS], a[f::DST_STRIDE], tsr_f32_lines(a[f::N])));
             return;
         }
+        case opl::K_HC_MIX: {
+            // reads x (hc L lines per token) or, PRE_ONLY, xn and the gate; the norm weight (hc rows of L lines, dense); writes the mixed rows
+            // and the inject line of each token (weights are read-only: no hazard)
+            namespace m = opl::hcmix;
+            const uint32_t L = tsr_f32_lines(a[m::N_EMBD]), hl = a[m::HC] * L, T = a[m::T];
+            rd.push_back(tsr_rows_of(a[m::X], T, a[m::X_STRIDE], hl));
+            if (a[m::GATE] != opl::HANDLE_NONE) {
+                rd.push_back(tsr_rows_of(a[m::GATE], T, a[m::GATE_STRIDE], hl));
+            }
+            if (a[m::W_NORM] != opl::HANDLE_NONE) {
+                rd.push_back(tsr_rows_of(a[m::W_NORM], a[m::HC], L, L));
+            }
+            wr.push_back(tsr_rows_of(a[m::DST], T, a[m::DST_STRIDE], L));
+            if (a[m::INJ] != opl::HANDLE_NONE) {
+                wr.push_back(tsr_rows_of(a[m::INJ], T, a[m::INJ_STRIDE], 1u));
+            }
+            return;
+        }
+        case opl::K_HC_POST: {
+            // reads the residual streams, x and the inject line of each token (a whole line: the four words, then whatever follows); writes the streams
+            namespace p = opl::hcpost;
+            const uint32_t L = tsr_f32_lines(a[p::N_EMBD]), hl = a[p::HC] * L, T = a[p::T];
+            rd.push_back(tsr_rows_of(a[p::RES], T, a[p::RES_STRIDE], hl));
+            rd.push_back(tsr_rows_of(a[p::X], T, a[p::X_STRIDE], L));
+            rd.push_back(tsr_rows_of(a[p::INJ], T, a[p::INJ_STRIDE], 1u));
+            wr.push_back(tsr_rows_of(a[p::DST], T, a[p::DST_STRIDE], hl));
+            return;
+        }
+        case opl::K_PLE_GATE: {
+            namespace g = opl::plegate;
+            const uint32_t L = tsr_f32_lines(a[g::N]), hl = a[g::HC] * L, T = a[g::T];
+            const bool gate_only = (a[g::FLAGS] & g::FLAG_GATE_ONLY) != 0u;
+            rd.push_back(tsr_rows_of(a[g::A], T, a[g::A_STRIDE], hl));
+            rd.push_back(tsr_rows_of(a[g::B], T, a[g::B_STRIDE], hl));
+            if (!gate_only) {
+                rd.push_back(tsr_rows_of(a[g::VALUE], T, a[g::VALUE_STRIDE], L));
+            }
+            wr.push_back(tsr_rows_of(a[g::DST], T, a[g::DST_STRIDE], gate_only ? 1u : hl));
+            return;
+        }
         case opl::K_MOE_ROUTE: {
             // reads the logits rows; writes the first line of each ids row and the packed weights (SW §7.5)
             namespace r = opl::moer;

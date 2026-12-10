@@ -142,6 +142,15 @@ constexpr uint32_t kind_nargs(uint32_t kind) {
         default:            return NARGS_UNDEF;
     }
 }
+// The argument words of the longest record the host builds (two slots: 16 words each, two of them header words); the host's record type
+// holds this many (ggml-tesseract/tsr-rec.h). Every kind's count is at most this.
+constexpr uint32_t MAX_KIND_ARGS = 2u * SLOT_WORDS - 2u;
+constexpr bool kind_nargs_fit() {
+    for (uint32_t k = 0; k < N_KINDS; ++k)
+        if (kind_nargs(k) != NARGS_UNDEF && kind_nargs(k) > MAX_KIND_ARGS) return false;
+    return true;
+}
+static_assert(kind_nargs_fit(), "opl.hpp: a kind has more argument words than MAX_KIND_ARGS");
 // Smallest slot count holding n_args argument words.
 constexpr uint32_t slots_for_nargs(uint32_t n_args) { return (n_args + 2u + SLOT_WORDS - 1u) / SLOT_WORDS; }
 

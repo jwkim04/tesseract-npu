@@ -511,6 +511,209 @@ static void test_fill_kinds() {
     test_fill(16u * 4096u, 3, 0, 0x40490FDBu);      // 4,096 lines a row
 }
 
+// ---------------------------------------------------------------------------------------------
+// HC_MIX, HC_POST, PLE_GATE (SW-122, SW-123)
+// ---------------------------------------------------------------------------------------------
+static double h_sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+
+static std::vector<float> read_rows(const tsr_k_rows & r, uint32_t rows, uint32_t n) {
+    std::vector<float> v((size_t) rows * n);
+    for (uint32_t t = 0; t < rows; ++t) {
+        const std::vector<uint8_t> raw = W->dev_read(0, (uint64_t) (r.h & 0x0FFFFFFFu) * 64 + (uint64_t) t * r.stride * 64, (size_t) n * 4);
+        memcpy(&v[(size_t) t * n], raw.data(), (size_t) n * 4);
+    }
+    return v;
+}
+
+// The combine: dst = res + x 2 sigmoid(inject) (the words of the formula in double, float rounding at the end), and the device against opl_exec.
+static void test_hc_post(uint32_t n, uint32_t hc, uint32_t T, uint32_t pad, bool w_given) {
+    char what[96];
+    snprintf(what, sizeof(what), "HC_POST n %u hc %u T %u pad %u%s", n, hc, T, pad, w_given ? " w given" : "");
+    const uint32_t L = tsr_k_lines(n), hl = hc * L;
+    tsr_kd_hc_post d{};
+    const std::vector<float> res = rnd_vec((size_t) T * hc * n, 2.0f), x = rnd_vec((size_t) T * n, 2.0f), inj = rnd_vec((size_t) T * hc, 3.0f);
+    d.res = put_rows(W->alloc_io((uint64_t) T * (hl + pad) * 64), res, T, hc * n, hl + pad);
+    d.x = put_rows(W->alloc_io((uint64_t) T * (L + pad) * 64), x, T, n, L + pad);
+    d.inj = put_rows(W->alloc_io((uint64_t) T * (1 + pad) * 64), inj, T, hc, 1 + pad);
+    d.dst = new_out(T, hl + pad);
+    d.n_embd = n; d.hc = hc; d.T = T; d.w_given = w_given;
+    tsr_opl_builder b = new_builder();
+    tsr_rec r;
+    ENC(tsr_k_hc_post(W->kenv, d, &r, &_why));
+    if (!emit(b, r, 0)) return;
+    run_list(b, what);
+    std::vector<float> want((size_t) T * hc * n);
+    for (uint32_t t = 0; t < T; ++t)
+        for (uint32_t s = 0; s < hc; ++s) {
+            const double w = w_given ? (double) inj[(size_t) t * hc + s] : 2.0 * h_sigmoid((double) inj[(size_t) t * hc + s]);
+            for (uint32_t i = 0; i < n; ++i)
+                want[((size_t) t * hc + s) * n + i] = (float) ((double) x[(size_t) t * n + i] * w + (double) res[((size_t) t * hc + s) * n + i]);
+        }
+    const size_t bad = cmp_f32(d.dst, T, hc * n, want, 2e-5, 2e-5);
+    CHECK(bad == 0, "%s: %zu values differ from the formula", what, bad);
+}
+
+// The PLE gate: gate_r = sigmoid(sgn(s) sqrt(max(|s|, 1e-6))), s_r = scale sum k q, dst = value gate_r (or the gate, one line a token).
+static void test_ple_gate(uint32_t n, uint32_t hc, uint32_t T, bool gate_only) {
+    char what[96];
+    snprintf(what, sizeof(what), "PLE_GATE n %u hc %u T %u%s", n, hc, T, gate_only ? " gate only" : "");
+    const uint32_t L = tsr_k_lines(n), hl = hc * L;
+    tsr_kd_ple_gate d{};
+    const std::vector<float> k = rnd_vec((size_t) T * hc * n, 1.0f), q = rnd_vec((size_t) T * hc * n, 1.0f), v = rnd_vec((size_t) T * n, 2.0f);
+    d.a = put_rows(W->alloc_io((uint64_t) T * hl * 64), k, T, hc * n, hl);
+    d.b = put_rows(W->alloc_io((uint64_t) T * hl * 64), q, T, hc * n, hl);
+    if (!gate_only) d.value = put_rows(W->alloc_io((uint64_t) T * L * 64), v, T, n, L);
+    d.dst = new_out(T, gate_only ? 1u : hl);
+    d.n = n; d.hc = hc; d.T = T; d.gate_only = gate_only;
+    d.scale = 1.0f / std::sqrt((float) n);
+    tsr_opl_builder b = new_builder();
+    tsr_rec r;
+    ENC(tsr_k_ple_gate(W->kenv, d, &r, &_why));
+    if (!emit(b, r, 0)) return;
+    run_list(b, what);
+    std::vector<float> gate((size_t) T * hc), want;
+    for (uint32_t t = 0; t < T; ++t)
+        for (uint32_t s = 0; s < hc; ++s) {
+            double sum = 0.0;
+            for (uint32_t i = 0; i < n; ++i) sum += (double) k[((size_t) t * hc + s) * n + i] * (double) q[((size_t) t * hc + s) * n + i];
+            const double sc = sum * (double) d.scale, mag = std::sqrt(std::max(std::fabs(sc), 1e-6));
+            gate[(size_t) t * hc + s] = (float) h_sigmoid((sc > 0 ? 1.0 : sc < 0 ? -1.0 : 0.0) * mag);
+        }
+    size_t bad = 0;
+    if (gate_only) bad = cmp_f32(d.dst, T, hc, gate, 1e-4, 1e-5);
+    else {
+        want.resize((size_t) T * hc * n);
+        for (uint32_t t = 0; t < T; ++t)
+            for (uint32_t s = 0; s < hc; ++s)
+                for (uint32_t i = 0; i < n; ++i) want[((size_t) t * hc + s) * n + i] = v[(size_t) t * n + i] * gate[(size_t) t * hc + s];
+        bad = cmp_f32(d.dst, T, hc * n, want, 1e-4, 1e-5);
+    }
+    CHECK(bad == 0, "%s: %zu values differ from the formula", what, bad);
+}
+
+// The mixer against the records it replaces: RMS_NORM with the grouped weight, MUL_MAT (down), SCALE, UNARY SILU, MUL_MAT (up), UNARY SIGMOID, MUL, the
+// stream sum as ADDs and the closing SCALE, on the same device and the same weights (bit for bit, the zero of an all-zero sum aside: ADD of -0 and -0 is -0).
+// mode: 0 FULL, 1 HEAD, 2 PRE_ONLY (no weights: UNARY SIGMOID, MUL, ADDs and SCALE only).
+static void test_hc_mix(uint32_t n, uint32_t hc, uint32_t T, uint32_t n_lo, uint32_t mode, uint32_t fd, uint32_t fu) {
+    char what[128];
+    snprintf(what, sizeof(what), "HC_MIX %s n %u hc %u T %u n_lo %u %s/%s", mode == 0 ? "FULL" : mode == 1 ? "HEAD" : "PRE_ONLY", n, hc, T, n_lo,
+             fd == TSR_FMT_Q8_0 ? "Q8_0" : "Q4_K", fu == TSR_FMT_Q8_0 ? "Q8_0" : "Q4_K");
+    const uint32_t L = tsr_k_lines(n), hl = hc * L, K = hc * n, n_down = mode == 1 ? n_lo : n_lo + hc, yl = tsr_k_lines(n_down);
+    tsr_kd_hc_mix d{};
+    d.mode = mode == 1 ? opl::hcmix::FLAG_HEAD : mode == 2 ? opl::hcmix::FLAG_PRE_ONLY : 0u;
+    d.x = put_rows(W->alloc_io((uint64_t) T * hl * 64), rnd_vec((size_t) T * K, 2.0f), T, K, hl);
+    d.dst = new_out(T, L);
+    d.n_embd = n; d.hc = hc; d.n_lo = n_lo; d.T = T; d.s_down = 1.0f / (float) hc; d.s_pre = 1.0f / (float) hc;
+    weight_t wd{}, wu{};
+    if (mode == 2) {
+        d.gate = put_rows(W->alloc_io((uint64_t) T * hl * 64), rnd_vec((size_t) T * K, 2.0f), T, K, hl);
+    } else {
+        d.w_norm = put_rows(W->alloc_aux((uint64_t) hl * 64), rnd_vec((size_t) hc * n, 1.5f), hc, n, L).h;
+        wd = make_weight(fd, n_down, K, 0.5f);
+        wu = make_weight(fu, K, n_lo, 0.5f);
+        d.w_down = (uint32_t) (wd.w_off / 64); d.w_up = (uint32_t) (wu.w_off / 64); d.fmt_down = fd; d.fmt_up = fu;
+        if (mode == 0) d.inj = new_out(T, 1);
+    }
+    tsr_opl_builder b = new_builder();
+    tsr_rec r;
+    ENC(tsr_k_hc_mix(W->kenv, d, &r, &_why));
+    CHECK(r.args[opl::hcmix::INV_N] == f2b(1.0f / (float) n), "%s: inv_n word", what);
+    if (!emit(b, r, 0)) return;
+    run_list(b, what);
+    // the chain on the device
+    auto run_chain = [&](std::vector<tsr_rec> & recs) {
+        tsr_opl_builder c = new_builder();
+        int tag = 0;
+        for (tsr_rec & q : recs) if (!emit(c, q, tag++)) return;
+        run_list(c, what);
+    };
+    std::vector<tsr_rec> recs(1);
+    tsr_k_rows xn = d.x, gate = d.gate, y1s{};
+    tsr_k_rows sg = new_out(T, hl), p = new_out(T, hl);
+    if (mode != 2) {
+        tsr_kd_rms rn{};
+        rn.src = { d.x.h, L }; rn.dst = new_out(T * hc, L); rn.n = n; rn.rows = T * hc; rn.weight = d.w_norm; rn.w_period = hc;
+        ENC(tsr_k_rms_norm(W->kenv, rn, &recs.back(), &_why));
+        xn = { rn.dst.h, hl };
+        tsr_k_rows y1 = new_out(T, yl);
+        y1s = new_out(T, yl);
+        tsr_kd_mm m1{};
+        m1.x = xn; m1.y = y1; m1.w_off = d.w_down; m1.fmt = fd; m1.N = n_down; m1.K = K; m1.T = T;
+        recs.emplace_back();
+        ENC(tsr_k_mul_mat(W->kenv, m1, &recs.back(), &_why));
+        tsr_kd_scale sc{};
+        sc.src = y1; sc.dst = y1s; sc.n = n_down; sc.rows = T; sc.s = d.s_down;
+        recs.emplace_back();
+        ENC(tsr_k_scale(W->kenv, sc, &recs.back(), &_why));
+        tsr_k_rows lo = new_out(T, tsr_k_lines(n_lo));
+        tsr_kd_unary un{};
+        un.src = y1s; un.dst = lo; un.n = n_lo; un.rows = T; un.func = opl::unary::SILU;
+        recs.emplace_back();
+        ENC(tsr_k_unary(W->kenv, un, &recs.back(), &_why));
+        gate = new_out(T, hl);
+        tsr_kd_mm m2{};
+        m2.x = lo; m2.y = gate; m2.w_off = d.w_up; m2.fmt = fu; m2.N = K; m2.K = n_lo; m2.T = T;
+        recs.emplace_back();
+        ENC(tsr_k_mul_mat(W->kenv, m2, &recs.back(), &_why));
+    }
+    tsr_kd_unary us{};
+    us.src = gate; us.dst = sg; us.n = K; us.rows = T; us.func = opl::unary::SIGMOID;
+    recs.emplace_back();
+    ENC(tsr_k_unary(W->kenv, us, &recs.back(), &_why));
+    tsr_kd_ew mu{};
+    mu.kind = opl::K_MUL; mu.a = xn; mu.b = sg; mu.dst = p; mu.n = K; mu.rows = T; mu.b_period = T;
+    recs.emplace_back();
+    ENC(tsr_k_add(W->kenv, mu, &recs.back(), &_why));
+    tsr_k_rows acc = { p.h, hl };       // stream 0 of every token; then acc + p_s
+    for (uint32_t s2 = 1; s2 < hc; ++s2) {
+        tsr_kd_ew ad{};
+        ad.kind = opl::K_ADD; ad.a = acc; ad.b = { p.h + s2 * L, hl }; ad.dst = new_out(T, L); ad.n = n; ad.rows = T; ad.b_period = T;
+        recs.emplace_back();
+        ENC(tsr_k_add(W->kenv, ad, &recs.back(), &_why));
+        acc = ad.dst;
+    }
+    tsr_kd_scale fs{};
+    fs.src = acc; fs.dst = new_out(T, L); fs.n = n; fs.rows = T; fs.s = d.s_pre;
+    recs.emplace_back();
+    ENC(tsr_k_scale(W->kenv, fs, &recs.back(), &_why));
+    run_chain(recs);
+    const std::vector<float> got = read_rows(d.dst, T, n), want = read_rows(fs.dst, T, n);
+    size_t bad = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        uint32_t a, c;
+        memcpy(&a, &got[i], 4);
+        memcpy(&c, &want[i], 4);
+        bad += a != c && !((a | c) == 0x80000000u);    // +0 and -0 are the same value here
+    }
+    CHECK(bad == 0, "%s: %zu mixed values differ from the record chain", what, bad);
+    if (mode == 0) {
+        size_t ibad = 0;
+        const std::vector<float> ij = read_rows(d.inj, T, hc), yc = read_rows(y1s, T, yl * 16u);
+        for (uint32_t t = 0; t < T; ++t)
+            for (uint32_t s2 = 0; s2 < hc; ++s2) ibad += memcmp(&ij[(size_t) t * hc + s2], &yc[(size_t) t * yl * 16u + n_lo + s2], 4) != 0;
+        CHECK(ibad == 0, "%s: %zu inject words differ from the chain's product", what, ibad);
+    }
+}
+
+static void test_hc_kinds() {
+    printf("HC_MIX HC_POST PLE_GATE\n");
+    for (uint32_t T : { 1u, 2u, 5u }) {
+        test_hc_post(256, 4, T, 0, false);
+        test_hc_post(128, 2, T, 2, false);
+        test_hc_post(256, 4, T, 1, true);
+        test_ple_gate(256, 4, T, false);
+        test_ple_gate(128, 2, T, true);
+        test_hc_mix(256, 4, T, 64, 0, TSR_FMT_Q8_0, TSR_FMT_Q8_0);
+        test_hc_mix(256, 4, T, 256, 0, TSR_FMT_Q4_K, TSR_FMT_Q4_K);
+        test_hc_mix(128, 2, T, 64, 1, TSR_FMT_Q8_0, TSR_FMT_Q8_0);
+        test_hc_mix(256, 3, T, 64, 0, TSR_FMT_Q8_0, TSR_FMT_Q8_0);
+        test_hc_mix(256, 4, T, 64, 2, TSR_FMT_Q8_0, TSR_FMT_Q8_0);
+    }
+    test_hc_post(2048, 4, 1, 0, false);
+    test_hc_mix(2048, 4, 1, 256, 0, TSR_FMT_Q8_0, TSR_FMT_Q8_0);      // the Qwen4 shapes
+    test_hc_mix(2048, 4, 3, 256, 1, TSR_FMT_Q8_0, TSR_FMT_Q8_0);
+}
+
 static void test_scalar_kinds() {
     printf("ADD MUL SCALE GLU UNARY CPY\n");
     for (uint32_t T : TS) {
@@ -1040,6 +1243,26 @@ static void test_refusals() {
     CHECK(tsr_k_fill(W->kenv, fl, &r, &why), "FILL of two rows of 3 lines, 3 lines apart: %s", why.c_str());
     fl.n = 64;
     CHECK(!tsr_k_fill(W->kenv, fl, &r, &why), "FILL rows 3 lines apart for rows of 4 lines");
+    tsr_kd_hc_post hp{};
+    hp.dst = { H0(W->alloc_io(1024)), 4 }; hp.res = { H0(W->alloc_io(1024)), 4 }; hp.x = { H0(W->alloc_io(256)), 1 };
+    hp.inj = { H0(W->alloc_io(256)), 1 };
+    hp.n_embd = 16; hp.hc = 4; hp.T = 1;
+    CHECK(tsr_k_hc_post(W->kenv, hp, &r, &why) && r.kind == opl::K_HC_POST && r.n_args == opl::hcpost::NARGS, "a valid HC_POST: %s", why.c_str());
+    tsr_kenv e4 = W->kenv;
+    e4.kinds &= ~(1ull << opl::K_HC_POST);
+    CHECK(!tsr_k_hc_post(e4, hp, &r, &why) && why.find("lacks the HC_POST") != std::string::npos, "HC_POST: a kind the image lacks: %s", why.c_str());
+    hp.n_embd = 20;
+    CHECK(!tsr_k_hc_post(W->kenv, hp, &r, &why), "HC_POST n_embd 20 (not a multiple of 16)");
+    tsr_kd_hc_mix hm{};
+    hm.dst = { H0(W->alloc_io(256)), 1 }; hm.x = { H0(W->alloc_io(1024)), 4 }; hm.inj = { H0(W->alloc_io(256)), 1 };
+    hm.w_norm = H0(W->alloc_aux(256)); hm.n_embd = 16; hm.hc = 1; hm.n_lo = 32; hm.T = 1;
+    CHECK(!tsr_k_hc_mix(W->kenv, hm, &r, &why), "HC_MIX hc 1");
+    tsr_kd_ple_gate pg{};
+    pg.dst = { H0(W->alloc_io(256)), 1 }; pg.a = { H0(W->alloc_io(256)), 1 }; pg.b = { H0(W->alloc_io(256)), 1 };
+    pg.n = 16; pg.hc = 1; pg.T = 1; pg.gate_only = false;
+    CHECK(!tsr_k_ple_gate(W->kenv, pg, &r, &why), "PLE_GATE without a value");
+    pg.gate_only = true;
+    CHECK(tsr_k_ple_gate(W->kenv, pg, &r, &why) && r.kind == opl::K_PLE_GATE, "a valid gate-only PLE_GATE: %s", why.c_str());
     tsr_kd_mm m{};
     m.x = { H0(W->alloc_io(256)), 4 }; m.y = { H0(W->alloc_io(256)), 4 }; m.N = 64; m.K = 100; m.T = 1;   // K not a multiple of 32
     CHECK(!tsr_k_mul_mat(W->kenv, m, &r, &why), "MUL_MAT K = 100");
@@ -1097,6 +1320,7 @@ int main() {
     if (want("mm")) test_mul_mats();
     if (want("ew")) test_scalar_kinds();
     if (want("fill")) test_fill_kinds();
+    if (want("hc")) test_hc_kinds();
     if (want("rms")) test_rms_kinds();
     if (want("rope")) test_rope_kinds();
     if (want("fa")) test_fa_kinds();
