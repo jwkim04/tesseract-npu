@@ -11,7 +11,7 @@
 //            PRE_ONLY the same sums with xn = X and g = GATE.
 //   HC_POST  w_s = FM(SIGMOID(inject_s), S_POST) (FLAG_POST: the inject words), dst_s = FA(FM(x, w_s), res_s).
 //   PLE_GATE s_r = FM(sum_tree(FM(k_r, q_r)), SCALE), gate_r = SIGMOID(FM(sgn_r, SQ(MAXT(MAXT(s_r, FM(s_r, -1)), CLAMP)))) with
-//            sgn_r = MINT(MAXT(FM(FM(s_r, 2^127), 2^127), -1), 1), dst_s,i = FM(value_i, gate_s).
+//            sgn_r = MINT(MAXT(FM(s_r, 2^127), -1), 1) (|FM(s_r, 2^127)| >= 2 for a normal s_r: +-1, +-inf included; 0 for 0 and a subnormal), dst_s,i = FM(value_i, gate_s).
 // Output rows are whole lines (n a multiple of 16); the inject and gate-only lines hold the hc words and a zero tail.
 #pragma once
 

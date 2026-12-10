@@ -25,7 +25,7 @@
 // line as the row vector (cmode VEC); ST the rows.
 //
 // PLE_GATE per tile: LD k (A), q (B), value; VOP.MUL k = k q (rows = nt hc), per token RED.SUM (rows = hc, one line of dot products), VOP.MULC by SCALE,
-// then per stream SOPs (LDS; |s| = MAX(s, FM(s, -1)); MAX with the clamp; SQ; the sign MIN(MAX(FM(FM(s, 2^127), 2^127), -1), 1); FM; STS), VOP.SIGMOID
+// then per stream SOPs (LDS; |s| = MAX(s, FM(s, -1)); MAX with the clamp; SQ; the sign MIN(MAX(FM(s, 2^127), -1), 1); FM; STS), VOP.SIGMOID
 // on the gate lines, per token VOP.MULC q = value * gate_r (rows = hc, value at row stride 0, gates as the row vector); ST. FLAG_GATE_ONLY: ST the
 // gate lines.
 #include "k_elem.hpp"
@@ -193,8 +193,7 @@ namespace pg = opl::plegate;
                 psop(SOP_SUB_MAX, S_T1, S_T0, S_T1, 0u, 0u, pf);                  // t1 = |s|
                 psop(SOP_SUB_MAX, S_T1, S_T1, S_CLAMP, 0u, 0u, pf);               // max(|s|, clamp)
                 psop(SOP_SUB_SQRT, S_T1, S_T1, 0u, 0u, 0u, pf);                   // t1 = mag
-                psop(SOP_SUB_MULI, S_T2, S_T0, 0u, F32_BIG, 0u, pf);              // sign: s 2^127 2^127 (+-inf for s != 0), clamped to [-1, 1]
-                psop(SOP_SUB_MULI, S_T2, S_T2, 0u, F32_BIG, 0u, pf);
+                psop(SOP_SUB_MULI, S_T2, S_T0, 0u, F32_BIG, 0u, pf);              // sign: s 2^127 (at least 2 in magnitude for a normal s), clamped to [-1, 1]
                 psop(SOP_SUB_MAX, S_T2, S_T2, S_NEG1, 0u, 0u, pf);
                 psop(SOP_SUB_MIN, S_T2, S_T2, S_POS1, 0u, 0u, pf);
                 psop(SOP_SUB_MUL, S_T1, S_T2, S_T1, 0u, 0u, pf);                  // sgn(s) mag

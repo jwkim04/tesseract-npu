@@ -164,7 +164,6 @@ int ple_gate_ref(const dram_view & d, const uint32_t * a, uint32_t n_args) {
             t1 = tsr_ref_sop(TSR_SOP_SUB_MAX, t1, a[g::CLAMP_MIN], 0u, 0u);
             t1 = tsr_ref_sop(TSR_SOP_SUB_SQRT, t1, 0u, 0u, 0u);
             uint32_t t2 = tsr_ref_sop(TSR_SOP_SUB_MULI, t0, 0u, F32_BIG, 0u);
-            t2 = tsr_ref_sop(TSR_SOP_SUB_MULI, t2, 0u, F32_BIG, 0u);
             t2 = tsr_ref_sop(TSR_SOP_SUB_MAX, t2, F32_NEG1, 0u, 0u);
             t2 = tsr_ref_sop(TSR_SOP_SUB_MIN, t2, F32_POS1, 0u, 0u);
             gate[r] = tsr_ref_sop(TSR_SOP_SUB_MUL, t2, t1, 0u, 0u);

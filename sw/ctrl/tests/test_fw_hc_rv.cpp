@@ -73,6 +73,8 @@ struct suite {
     bool special = false;
     std::vector<region> in;
     std::vector<uint32_t> in_n;
+    std::vector<uint8_t> in_c;           // 1: the data words of the input are in_cw (a constant input)
+    std::vector<uint32_t> in_cw;
     std::vector<wt> ws;
     std::vector<op_t> ops;
     std::vector<uint8_t> blob;
@@ -102,7 +104,19 @@ uint32_t input(suite & s, uint32_t n, uint32_t rows, uint32_t pad, uint32_t * st
     const uint32_t h = s.take(s.ch(), uint64_t(rows) * (lines + pad));
     s.in.push_back(region{h, rows, lines + pad, lines});
     s.in_n.push_back(n);
+    s.in_c.push_back(0);
+    s.in_cw.push_back(0);
     return h;
+}
+// Makes the input at handle h a constant: every data word is `bits`.
+void set_const(suite & s, uint32_t h, uint32_t bits) {
+    for (size_t i = 0; i < s.in.size(); ++i)
+        if (s.in[i].h == h) {
+            s.in_c[i] = 1;
+            s.in_cw[i] = bits;
+            return;
+        }
+    CHECK(0, "set_const: no input at 0x%08x", h);
 }
 uint32_t output(suite & s, uint32_t lines, uint32_t rows, uint32_t pad, uint32_t * stride) {
     *stride = lines + pad;
@@ -158,8 +172,8 @@ int hc_mix(suite & s, uint32_t n, uint32_t hc, uint32_t T, uint32_t flags, uint3
         hj = output(s, 1, T, pad, &js);
         outs.push_back(region{hj, T, js, 1});
     }
-    const uint32_t inv_n = f2u(1.0f / float(n)), sc = f2u(1.0f / float(hc));
-    return add_op(s, opl::K_HC_MIX, {hd, ds, hx, xs, hn, f2u(1e-6f), wd, fd, n_down, wu, fu, n_lo, hj, js, sc, sc, n, hc, T, flags, hg, gs, NONE, NONE, inv_n},
+    const uint32_t inv_n = f2u(1.0f / float(n)), sc = f2u(1.0f / float(hc)), sd = f2u(0.375f / float(hc));   // S_DOWN and S_PRE differ in the test
+    return add_op(s, opl::K_HC_MIX, {hd, ds, hx, xs, hn, f2u(1e-6f), wd, fd, n_down, wu, fu, n_lo, hj, js, sd, sc, n, hc, T, flags, hg, gs, NONE, NONE, inv_n},
                   outs, deps, what);
 }
 // from >= 0: x (the block output) is that op's dst rows (L lines per token; dep).
@@ -209,7 +223,7 @@ void fill(tsr_sim * sim, const suite & s) {
             uint8_t * p = tsr_sim_dram(sim, g.h >> 28) + (uint64_t(g.h & 0x0FFFFFFFu) + uint64_t(row) * g.stride) * LINE;
             const uint32_t words = 16u * g.stride;
             for (uint32_t j = 0; j < words; ++j) {
-                const uint32_t v = j < s.in_n[i] ? data_word(&r, s.special, scale) : rng_u32(&r);
+                const uint32_t v = j < s.in_n[i] ? (s.in_c[i] ? s.in_cw[i] : data_word(&r, s.special, scale)) : rng_u32(&r);
                 memcpy(p + 4u * j, &v, 4);
             }
         }
@@ -426,6 +440,18 @@ suite suite_special() {
     ple_gate(s, 256, 4, 5, false, 0, "PLE gate specials");
     ple_gate(s, 256, 4, 5, true, 0, "PLE gate only specials");
     hc_mix(s, 256, 4, 3, PRE, Q8, Q8, 64, 0, -1, "PRE_ONLY specials (sigmoid, product, sum)");
+    // The zero of the sums: with every x = -0 the products are -0 or +0 by the sign of the gamma (xn = FM(FM(x, c), w)) or of the gate, and a sum whose
+    // four terms are -0 is -0 in HEAD (no leading +0) and +0 in FULL and PRE_ONLY (FA(p0, +0)).
+    for (uint32_t fl : {FULL, HEAD, PRE}) {
+        const int o = hc_mix(s, 256, 4, 2, fl, Q8, Q8, 64, 0, -1, fl == FULL ? "mixer FULL, x = -0" : fl == HEAD ? "mixer HEAD, x = -0" : "PRE_ONLY, x = -0");
+        set_const(s, s.ops[size_t(o)].a[opl::hcmix::X], 0x80000000u);
+    }
+    // |s| below the clamp: s = +-(1e-5 1e-5 256 / 16) = 1.6e-9, so sqrt(max(|s|, 1e-6)) is the clamp's 1e-3 (not sqrt|s|), with the sign of s.
+    for (uint32_t negb : {0u, 1u}) {
+        const int o = ple_gate(s, 256, 4, 3, false, 0, "PLE gate with |s| below the clamp");
+        set_const(s, s.ops[size_t(o)].a[opl::plegate::A], 0x3727C5ACu);
+        set_const(s, s.ops[size_t(o)].a[opl::plegate::B], negb ? 0xB727C5ACu : 0x3727C5ACu);
+    }
     return s;
 }
 
