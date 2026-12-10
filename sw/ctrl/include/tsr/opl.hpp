@@ -72,7 +72,8 @@ constexpr uint32_t RET_CRC            = 0x80000007u;
 // Kinds (SW §7.2). M6 implements NOP, JOIN and MUL_MAT; M7 the rest; 0x1E and 0x1F are the MoE kinds (the
 // lowest free numbers); 0x20 and 0x21 are the split MUL_MAT (the lowest free numbers after those);
 // 0x22 is FILL (the lowest free number after those); 0x2D-0x2F are the Gated DeltaNet kinds (numbered downward
-// from the top of the free range); 0x23-0x2C are free and 0x30-0x3F are test kinds.
+// from the top of the free range); 0x23 is HC_MIX, 0x24 HC_POST and 0x27 PLE_GATE (the Qwen4 kinds; 0x25 and 0x26 belong to the
+// indexer kinds); 0x28-0x2C are free and 0x30-0x3F are test kinds.
 // ---------------------------------------------------------------------------------------------
 constexpr uint32_t K_NOP         = 0x00u;   // no tile ops; its ticket is "none"
 constexpr uint32_t K_JOIN        = 0x01u;   // SYNC NOP over dep0, dep1
@@ -95,6 +96,9 @@ constexpr uint32_t K_MUL_MAT_ID  = 0x1Fu;   // MoE: MUL_MAT with the weight chos
 constexpr uint32_t K_MUL_MAT_BEGIN = 0x20u; // MUL_MAT up to the MVM, one T-tile: its ST comes with the MUL_MAT_END (SW §7.4)
 constexpr uint32_t K_MUL_MAT_END = 0x21u;   // the ST of a MUL_MAT_BEGIN's y rows
 constexpr uint32_t K_FILL        = 0x22u;   // rows of one constant f32 word: a store with no source (SW §7.5, SW-109)
+constexpr uint32_t K_HC_MIX      = 0x23u;   // the hyper-connection mixer of one layer: norm, two MVMs, gate, stream mean (SW §7.5, SW-122)
+constexpr uint32_t K_HC_POST     = 0x24u;   // the hyper-connection combine: res_s + x * 2 sigmoid(inject_s) (SW §7.5, SW-122)
+constexpr uint32_t K_PLE_GATE    = 0x27u;   // the per-layer-embedding gate: signed sqrt of a stream dot product, sigmoid, times the value (SW-123)
 // Gated DeltaNet kinds (GDN software baseline; SW §7.10). Numbered from the top of the free range
 // downward: 0x30-0x3F stay the test kinds, 0x1E upward belongs to the next kinds of the other
 // extensions (MoE).
@@ -129,6 +133,9 @@ constexpr uint32_t kind_nargs(uint32_t kind) {
         case K_MUL_MAT_BEGIN: return 12u;
         case K_MUL_MAT_END: return 1u;
         case K_FILL:        return 5u;
+        case K_HC_MIX:      return 25u;
+        case K_HC_POST:     return 13u;
+        case K_PLE_GATE:    return 14u;
         case K_SOFTPLUS:    return 6u;
         case K_SSM_CONV:    return 12u;
         case K_GATED_DELTA_NET: return 22u;
@@ -169,6 +176,9 @@ constexpr uint32_t kind_rev(uint32_t kind) {
         case K_MUL_MAT_BEGIN: return 1u;
         case K_MUL_MAT_END: return 1u;
         case K_FILL:        return 1u;
+        case K_HC_MIX:      return 1u;
+        case K_HC_POST:     return 1u;
+        case K_PLE_GATE:    return 1u;
         case K_SOFTPLUS:    return 1u;
         case K_SSM_CONV:    return 1u;
         case K_GATED_DELTA_NET: return 2u;   // r2 (SW-78): with CAPS bit 8 (the VU's GDN op) and S_v >= 64 the fused path; else r1's bits
@@ -199,6 +209,9 @@ constexpr const char * kind_name(uint32_t kind) {
         case K_MUL_MAT_BEGIN: return "MUL_MAT_BEGIN";
         case K_MUL_MAT_END: return "MUL_MAT_END";
         case K_FILL:        return "FILL";
+        case K_HC_MIX:      return "HC_MIX";
+        case K_HC_POST:     return "HC_POST";
+        case K_PLE_GATE:    return "PLE_GATE";
         case K_SOFTPLUS:    return "SOFTPLUS";
         case K_SSM_CONV:    return "SSM_CONV";
         case K_GATED_DELTA_NET: return "GATED_DELTA_NET";
@@ -310,6 +323,44 @@ constexpr uint32_t TANH = 0u, GELU16 = 1u, SILU = 2u, EXP = 3u, GELU = 4u, SIGMO
 namespace fill {
 constexpr uint32_t DST = 0, DST_STRIDE = 1, N = 2, ROWS = 3, VALUE = 4, NARGS = 5;
 }  // namespace fill
+
+// The Qwen4 kinds (SW §7.5, SW-122, SW-123). Handles are DRAM handles {ch[31:28], beat[27:0]}; strides are in lines between tokens; f32
+// parameters are bit patterns; a weight is a W_OFF (beats on every channel) and a format (opl FMT_*: 0 Q8_0, 1 Q4_K); n_embd is a multiple
+// of 16, so that a stream row is whole lines (L = n_embd / 16) and a token's hc streams are hc L dense lines.
+//
+// HC_MIX: per token, x = the hc residual streams (hc L lines at X + t X_STRIDE):
+//   FULL (flags 0)   xn = norm(x) with the grouped weight W_NORM (hc rows of L lines, dense: RMS_NORM with a weight of period hc, EPS and
+//                    INV_N = 1 / n_embd the f32 bits the host computes);
+//                    y = S_DOWN (W_DOWN . QACT(xn)) (N_DOWN = N_LO + hc rows: the lo part, then the hc inject words);
+//                    the inject words go to the line at INJ + t INJ_STRIDE (4 words, zero tail);
+//                    g = W_UP . QACT(SILU(lo)) (hc n_embd rows, K = N_LO); p_s = xn_s sigmoid(g_s);
+//                    DST + t DST_STRIDE = S_PRE (((+0 + p_0) + p_1) + ...) (the order of ggml-cpu's hc_pre).
+//   HEAD (flag 1)    the final mixer: N_DOWN = N_LO, no inject (INJ = HANDLE_NONE), the sum ((p_0 + p_1) + p_2) + ... as the decomposed graph.
+//   PRE_ONLY (flag 2) ggml's DSV4_HC_PRE node alone: the streams of GATE (hc L lines per token, strides GATE_STRIDE) are the
+//                    gate, X is xn already: DST = S_PRE (((+0 + xn_0 sigmoid(g_0)) + ...). W_NORM, W_DOWN, W_UP, INJ and the two
+//                    lo-weight words are HANDLE_NONE.
+// W_DOWN_LO and W_UP_LO are reserved (a second weight matrix per MVM): HANDLE_NONE in this revision.
+namespace hcmix {
+constexpr uint32_t DST = 0, DST_STRIDE = 1, X = 2, X_STRIDE = 3, W_NORM = 4, EPS = 5, W_DOWN = 6, FMT_DOWN = 7, N_DOWN = 8, W_UP = 9,
+                   FMT_UP = 10, N_LO = 11, INJ = 12, INJ_STRIDE = 13, S_DOWN = 14, S_PRE = 15, N_EMBD = 16, HC = 17, T = 18, FLAGS = 19,
+                   GATE = 20, GATE_STRIDE = 21, W_DOWN_LO = 22, W_UP_LO = 23, INV_N = 24, NARGS = 25;
+constexpr uint32_t FLAG_HEAD = 1u, FLAG_PRE_ONLY = 2u, FLAGS_KNOWN = 3u;
+}  // namespace hcmix
+// HC_POST: per token, DST (hc L lines) = RES + X * w, w_s = 2 sigmoid(inject_s) (the 4 words at INJ + t INJ_STRIDE; FLAG_POST: they are w
+// already), X = the block output (L lines): per stream VOP.MULCADD, FA(FM(x, w_s), res_s). S_POST is 2.0.
+namespace hcpost {
+constexpr uint32_t DST = 0, DST_STRIDE = 1, RES = 2, RES_STRIDE = 3, X = 4, X_STRIDE = 5, INJ = 6, INJ_STRIDE = 7, N_EMBD = 8, HC = 9, T = 10,
+                   S_POST = 11, FLAGS = 12, NARGS = 13;
+constexpr uint32_t FLAG_POST = 1u, FLAGS_KNOWN = 1u;
+}  // namespace hcpost
+// PLE_GATE: per token, with k and q the hc stream rows of A and B (L lines each, dense per token), s_r = SCALE sum_i k_r,i q_r,i (VOP.MUL,
+// RED.SUM), gate_r = sigmoid(sgn(s_r) sqrt(max(|s_r|, CLAMP_MIN))), DST + t DST_STRIDE (hc L lines) = VALUE (L lines at VALUE + t
+// VALUE_STRIDE) * gate_r per stream r. FLAG_GATE_ONLY: VALUE is HANDLE_NONE and DST + t DST_STRIDE is one line, the hc gates then a zero tail.
+namespace plegate {
+constexpr uint32_t DST = 0, DST_STRIDE = 1, A = 2, A_STRIDE = 3, B = 4, B_STRIDE = 5, VALUE = 6, VALUE_STRIDE = 7, N = 8, HC = 9, T = 10,
+                   SCALE = 11, CLAMP_MIN = 12, FLAGS = 13, NARGS = 14;
+constexpr uint32_t FLAG_GATE_ONLY = 1u, FLAGS_KNOWN = 1u;
+}  // namespace plegate
 
 // MoE kinds (SW §7.5, SW-60 to SW-65; docs/spec.md §13). Both read device-computed data with the RISC-V (the
 // handler joins once per tile or ids chunk: the one place a kind waits inside the op stream).
@@ -576,6 +627,16 @@ struct unary_args {      // UNARY (0x1B)
 struct fill_args {       // FILL (0x22); value: f32 bits
     uint32_t dst, dst_stride, n, rows, value;
 };
+struct hc_mix_args {     // HC_MIX (0x23)
+    uint32_t dst, dst_stride, x, x_stride, w_norm, eps, w_down, fmt_down, n_down, w_up, fmt_up, n_lo, inj, inj_stride, s_down, s_pre,
+        n_embd, hc, t, flags, gate, gate_stride, w_down_lo, w_up_lo, inv_n;
+};
+struct hc_post_args {    // HC_POST (0x24)
+    uint32_t dst, dst_stride, res, res_stride, x, x_stride, inj, inj_stride, n_embd, hc, t, s_post, flags;
+};
+struct ple_gate_args {   // PLE_GATE (0x27)
+    uint32_t dst, dst_stride, a, a_stride, b, b_stride, value, value_stride, n, hc, t, scale, clamp_min, flags;
+};
 struct moe_route_args {  // MOE_ROUTE (0x1E)
     uint32_t logits, logits_stride, ids, ids_stride, w, n_expert, n_used, t, flags;
 };
@@ -652,6 +713,28 @@ template <> struct args_of<fill_args> {
     static constexpr uint32_t fill_args::* F[NARGS] = {&fill_args::dst, &fill_args::dst_stride, &fill_args::n,
         &fill_args::rows, &fill_args::value};
 };
+template <> struct args_of<hc_mix_args> {
+    static constexpr uint32_t NARGS = hcmix::NARGS;
+    static constexpr uint32_t hc_mix_args::* F[NARGS] = {&hc_mix_args::dst, &hc_mix_args::dst_stride, &hc_mix_args::x,
+        &hc_mix_args::x_stride, &hc_mix_args::w_norm, &hc_mix_args::eps, &hc_mix_args::w_down, &hc_mix_args::fmt_down,
+        &hc_mix_args::n_down, &hc_mix_args::w_up, &hc_mix_args::fmt_up, &hc_mix_args::n_lo, &hc_mix_args::inj,
+        &hc_mix_args::inj_stride, &hc_mix_args::s_down, &hc_mix_args::s_pre, &hc_mix_args::n_embd, &hc_mix_args::hc,
+        &hc_mix_args::t, &hc_mix_args::flags, &hc_mix_args::gate, &hc_mix_args::gate_stride, &hc_mix_args::w_down_lo,
+        &hc_mix_args::w_up_lo, &hc_mix_args::inv_n};
+};
+template <> struct args_of<hc_post_args> {
+    static constexpr uint32_t NARGS = hcpost::NARGS;
+    static constexpr uint32_t hc_post_args::* F[NARGS] = {&hc_post_args::dst, &hc_post_args::dst_stride, &hc_post_args::res,
+        &hc_post_args::res_stride, &hc_post_args::x, &hc_post_args::x_stride, &hc_post_args::inj, &hc_post_args::inj_stride,
+        &hc_post_args::n_embd, &hc_post_args::hc, &hc_post_args::t, &hc_post_args::s_post, &hc_post_args::flags};
+};
+template <> struct args_of<ple_gate_args> {
+    static constexpr uint32_t NARGS = plegate::NARGS;
+    static constexpr uint32_t ple_gate_args::* F[NARGS] = {&ple_gate_args::dst, &ple_gate_args::dst_stride, &ple_gate_args::a,
+        &ple_gate_args::a_stride, &ple_gate_args::b, &ple_gate_args::b_stride, &ple_gate_args::value, &ple_gate_args::value_stride,
+        &ple_gate_args::n, &ple_gate_args::hc, &ple_gate_args::t, &ple_gate_args::scale, &ple_gate_args::clamp_min,
+        &ple_gate_args::flags};
+};
 template <> struct args_of<moe_route_args> {
     static constexpr uint32_t NARGS = moer::NARGS;
     static constexpr uint32_t moe_route_args::* F[NARGS] = {&moe_route_args::logits, &moe_route_args::logits_stride,
@@ -690,7 +773,8 @@ template <class A> constexpr bool args_layout_ok() {
 static_assert(args_layout_ok<ew_args>() && args_layout_ok<scale_args>() && args_layout_ok<rms_norm_args>() &&
                   args_layout_ok<glu_args>() && args_layout_ok<rope_args>() && args_layout_ok<get_rows_args>() &&
                   args_layout_ok<set_rows_kv_args>() && args_layout_ok<flash_attn_args>() &&
-                  args_layout_ok<cpy_args>() && args_layout_ok<unary_args>() && args_layout_ok<fill_args>() &&
+                  args_layout_ok<cpy_args>() && args_layout_ok<unary_args>() && args_layout_ok<fill_args>() && args_layout_ok<hc_mix_args>() && args_layout_ok<hc_post_args>() &&
+                  args_layout_ok<ple_gate_args>() &&
                   args_layout_ok<moe_route_args>() && args_layout_ok<mul_mat_id_args>(),
               "opl.hpp: M7 argument structs: one field per word, each once");
 static_assert(args_of<ew_args>::F[ew::B_PERIOD] == &ew_args::b_period && args_of<scale_args>::F[scl::B] == &scale_args::b &&
@@ -707,6 +791,9 @@ static_assert(args_of<ew_args>::F[ew::B_PERIOD] == &ew_args::b_period && args_of
                   args_of<cpy_args>::F[cpy::ROWS] == &cpy_args::rows &&
                   args_of<unary_args>::F[unary::FUNC] == &unary_args::func &&
                   args_of<fill_args>::F[fill::VALUE] == &fill_args::value &&
+                  args_of<hc_mix_args>::F[hcmix::INV_N] == &hc_mix_args::inv_n &&
+                  args_of<hc_post_args>::F[hcpost::FLAGS] == &hc_post_args::flags &&
+                  args_of<ple_gate_args>::F[plegate::FLAGS] == &ple_gate_args::flags &&
                   args_of<moe_route_args>::F[moer::T] == &moe_route_args::t &&
                   args_of<moe_route_args>::F[moer::FLAGS] == &moe_route_args::flags &&
                   args_of<mul_mat_id_args>::F[mmid::EXP_STRIDE] == &mul_mat_id_args::exp_stride &&
@@ -720,13 +807,15 @@ static_assert(ew::NARGS == kind_nargs(K_ADD) && ew::NARGS == kind_nargs(K_MUL) &
                   cpy::NARGS == kind_nargs(K_CPY) && unary::NARGS == kind_nargs(K_UNARY) &&
                   moer::NARGS == kind_nargs(K_MOE_ROUTE) && mmid::NARGS == kind_nargs(K_MUL_MAT_ID) &&
                   mm::NARGS == kind_nargs(K_MUL_MAT) && mm::NARGS == kind_nargs(K_MUL_MAT_BEGIN) &&
-                  mmend::NARGS == kind_nargs(K_MUL_MAT_END) && fill::NARGS == kind_nargs(K_FILL) &&
+                  mmend::NARGS == kind_nargs(K_MUL_MAT_END) && fill::NARGS == kind_nargs(K_FILL) && hcmix::NARGS == kind_nargs(K_HC_MIX) &&
+                  hcpost::NARGS == kind_nargs(K_HC_POST) && plegate::NARGS == kind_nargs(K_PLE_GATE) &&
                   softplus::NARGS == kind_nargs(K_SOFTPLUS) &&
                   sconv::NARGS == kind_nargs(K_SSM_CONV) && gdn::NARGS == kind_nargs(K_GATED_DELTA_NET),
               "opl.hpp: argument counts = the SW §7.2 table");
 static_assert(slots_for_nargs(fa::NARGS) == 2u && slots_for_nargs(rope::NARGS) == 1u &&
-                  slots_for_nargs(gdn::NARGS) == 2u && slots_for_nargs(sconv::NARGS) == 1u,
-              "FLASH_ATTN and GATED_DELTA_NET take two slots, ROPE and SSM_CONV one");
+                  slots_for_nargs(gdn::NARGS) == 2u && slots_for_nargs(sconv::NARGS) == 1u &&
+                  slots_for_nargs(hcmix::NARGS) == 2u && slots_for_nargs(hcpost::NARGS) == 1u && slots_for_nargs(plegate::NARGS) == 1u,
+              "FLASH_ATTN, GATED_DELTA_NET and HC_MIX take two slots, ROPE, SSM_CONV, HC_POST and PLE_GATE one");
 
 // A preload reference [off, off + bytes) inside a preload area of pre_lines lines, off a multiple
 // of `align` (a power of two).
@@ -795,6 +884,15 @@ constexpr uint32_t check_args(uint32_t kind, const uint32_t * a, uint32_t n_args
             break;
         case K_SSM_CONV:
             ok = (a[sconv::FLAGS] & ~sconv::FLAGS_KNOWN) == 0u;
+            break;
+        case K_HC_MIX:
+            ok = (a[hcmix::FLAGS] & ~hcmix::FLAGS_KNOWN) == 0u;
+            break;
+        case K_HC_POST:
+            ok = (a[hcpost::FLAGS] & ~hcpost::FLAGS_KNOWN) == 0u;
+            break;
+        case K_PLE_GATE:
+            ok = (a[plegate::FLAGS] & ~plegate::FLAGS_KNOWN) == 0u;
             break;
         default:
             break;
@@ -1105,6 +1203,15 @@ public:
     uint32_t add_fill(const fill_args & a, const uint32_t * deps = nullptr, uint32_t n_deps = 0, uint32_t kflags = 0) {
         return add_kind(K_FILL, a, deps, n_deps, kflags);
     }
+    uint32_t add_hc_mix(const hc_mix_args & a, const uint32_t * deps = nullptr, uint32_t n_deps = 0, uint32_t kflags = 0) {
+        return add_kind(K_HC_MIX, a, deps, n_deps, kflags);
+    }
+    uint32_t add_hc_post(const hc_post_args & a, const uint32_t * deps = nullptr, uint32_t n_deps = 0, uint32_t kflags = 0) {
+        return add_kind(K_HC_POST, a, deps, n_deps, kflags);
+    }
+    uint32_t add_ple_gate(const ple_gate_args & a, const uint32_t * deps = nullptr, uint32_t n_deps = 0, uint32_t kflags = 0) {
+        return add_kind(K_PLE_GATE, a, deps, n_deps, kflags);
+    }
     uint32_t add_moe_route(const moe_route_args & a, const uint32_t * deps = nullptr, uint32_t n_deps = 0,
                            uint32_t kflags = 0) {
         return add_kind(K_MOE_ROUTE, a, deps, n_deps, kflags);
@@ -1149,6 +1256,15 @@ public:
     }
     uint32_t add_fill(const fill_args & a, std::initializer_list<uint32_t> deps, uint32_t kflags = 0) {
         return add_kind(K_FILL, a, deps, kflags);
+    }
+    uint32_t add_hc_mix(const hc_mix_args & a, std::initializer_list<uint32_t> deps, uint32_t kflags = 0) {
+        return add_kind(K_HC_MIX, a, deps, kflags);
+    }
+    uint32_t add_hc_post(const hc_post_args & a, std::initializer_list<uint32_t> deps, uint32_t kflags = 0) {
+        return add_kind(K_HC_POST, a, deps, kflags);
+    }
+    uint32_t add_ple_gate(const ple_gate_args & a, std::initializer_list<uint32_t> deps, uint32_t kflags = 0) {
+        return add_kind(K_PLE_GATE, a, deps, kflags);
     }
     uint32_t add_moe_route(const moe_route_args & a, std::initializer_list<uint32_t> deps, uint32_t kflags = 0) {
         return add_kind(K_MOE_ROUTE, a, deps, kflags);

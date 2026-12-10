@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "elem_ref.hpp"
+#include "hc_ref.hpp"
 #include "kvfa_ref.hpp"
 #include "rmsnorm_ref.hpp"
 #include "rope_ref.hpp"
@@ -120,6 +121,15 @@ int opl_exec(const uint8_t * blob, size_t bytes, const dram_view & d, const opl_
             case opl::K_CPY:
             case opl::K_GET_ROWS:
                 rc = elem_ref(d, r.kind, a, r.n_args, pre.data(), pre.size());
+                break;
+            case opl::K_HC_MIX:
+                rc = hc_mix_ref(d, a, r.n_args);
+                break;
+            case opl::K_HC_POST:
+                rc = hc_post_ref(d, a, r.n_args);
+                break;
+            case opl::K_PLE_GATE:
+                rc = ple_gate_ref(d, a, r.n_args);
                 break;
             default:
                 return fail(why, OX_NO_REF, i, r.kind, "no host reference for this kind");
