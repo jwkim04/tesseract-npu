@@ -91,7 +91,13 @@ output it reads, so two builds can be compared byte for byte.
 
 `tests/gen_tiny_models.py` writes tiny GGUF models at build time (target `tsr_tiny_models`, into
 `build/<tree>/models/tiny/`): Qwen2 (Q8_0 and Q4_K), Gemma 4, and two Gated DeltaNet models, with random weights from
-numpy's legacy `RandomState` and valid tokenizer metadata (SW-21). The graph tests (`ggml_tesseract_graph_*`,
+numpy's legacy `RandomState` and valid tokenizer metadata (SW-21). Four more files are Qwen4-35B-A3B's layout
+(llama.cpp `qwen4exp`; the tensor names, shapes and metadata keys of the ggml-org files, which
+`tests/qwen4_header_check.py` compares with a real file): the model with an indexer budget of 16 and one of 256 cells, the
+Q4_K_M types, and the multi-token prediction sidecar. They run on the CPU only (`ggml_tesseract_cpu_qwen4_tiny*`: a chunked
+prefill against a whole-sequence prefill); `tsr-idxdump` (`sw/tools/idxdump.cpp`, `idxdump_report.py`) dumps the indexer's
+selection of a Qwen4 model token by token and reports how many 16-cell KV groups it touches
+(`tools_idxdump_qwen4_tiny`). The graph tests (`ggml_tesseract_graph_*`,
 `tests/m7_tests.py graph`) run klcheck on them in full mode and assert one Tesseract split in every decode graph, one
 launch per decode, the launch count of `TSR_STATS`, the embd-path identity and klcheck's KL criterion
 ([`docs/klcheck.md`](../../docs/klcheck.md)). `ggml_tesseract_gdn_logits_*` compares the logits of every step against

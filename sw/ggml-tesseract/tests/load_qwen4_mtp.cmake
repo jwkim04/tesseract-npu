@@ -1,0 +1,15 @@
+# ctest helper of tiny.cmake (tools_load_qwen4_tiny_mtp): tsr-idxdump --load-only on the Qwen4 MTP sidecar and on the trunk file.
+# -DTOOL=tsr-idxdump -DDIR=the directory of the tiny models.
+foreach (_case "qwen4-tiny-mtp-q8_0.gguf|n_layer 4 n_layer_nextn 1" "qwen4-tiny-q8_0.gguf|n_layer 4 n_layer_nextn 0")
+    string(REPLACE "|" ";" _f "${_case}")
+    list(GET _f 0 _file)
+    list(GET _f 1 _want)
+    execute_process(COMMAND ${TOOL} -m ${DIR}/${_file} --load-only RESULT_VARIABLE _rc OUTPUT_VARIABLE _out ERROR_VARIABLE _err)
+    if (NOT _rc EQUAL 0)
+        message(FATAL_ERROR "${_file}: tsr-idxdump --load-only exited with ${_rc}\n${_err}")
+    endif()
+    if (NOT _out MATCHES "loaded: ${_want}")
+        message(FATAL_ERROR "${_file}: want 'loaded: ${_want}', got '${_out}'")
+    endif()
+    message(STATUS "${_file}: ${_out}")
+endforeach()

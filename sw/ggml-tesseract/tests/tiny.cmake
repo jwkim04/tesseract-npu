@@ -9,8 +9,11 @@
 #   E4B does), qwen35-tiny-q8_0.gguf and qwen35-tiny-s128-q8_0.gguf (Qwen3.5 / 3.8 layout: 3 Gated DeltaNet
 #   layers and 1 full attention layer; S_v 32 and 128), qwen35-tiny-mtp-q8_0.gguf and qwen35-tiny-s128-mtp-q8_0.gguf (the
 #   same with the multi-token prediction block, SW-83), qwen3moe-tiny-q8_0.gguf and qwen3moe-tiny-q4_k.gguf
-#   (Qwen3-30B-A3B's graph: 2 layers, 64 experts, 8 used), tiny-prompts.txt — random weights, 64-row
-#   vocabularies, no binary in git.
+#   (Qwen3-30B-A3B's graph: 2 layers, 64 experts, 8 used), qwen4-tiny-q8_0.gguf, qwen4-tiny-wide-q8_0.gguf, qwen4-tiny-q4km.gguf and
+#   qwen4-tiny-mtp-q8_0.gguf (Qwen4-35B-A3B's layout, llama.cpp "qwen4exp": 4 layers, 3 Gated DeltaNet + 1 sparse-attention (QSA) layer,
+#   4 hyper-connection streams, a PLE module, 32 experts with a shared expert; the indexer keeps 16 cells (4 pools), in the wide
+#   file 256 cells (64 pools); the q4km file has Q4_K_M's types; the last is the multi-token prediction sidecar), tiny-prompts.txt — random weights, 64-row vocabularies, no binary in git. The Qwen4 files carry the
+#   tensor names, shapes and metadata keys of the ggml-org GGUFs; qwen4_header_check.py compares a tiny file with a real one.
 #
 # Graph tests (m7_tests.py graph): klcheck generates with the M7 settings (--phase m7) on the device;
 # the log must show exactly one Tesseract split in every single-token decode graph the scheduler
@@ -50,6 +53,17 @@
 #
 # The Qwen3.5 S_v 128 model (--min-kl 5e-4): the CPU backend's logits for its two long prompts give a mean KL of 4.0e-4 against the
 # device, and the floor of seeds 1 to 3 is 1.05e-4, so 3 x floor does not cover it. 5e-4 is 1.2 times that mean KL.
+#
+# The Qwen4 models run on the CPU only so far (m7_tests.py cpu-ubatch, ggml_tesseract_cpu_qwen4_tiny, _wide and _q4km): klcheck generates
+# 4 prompts x 9 tokens in ubatches of 16 (the long prompts of 254 and 335 tokens are 16 and 21 chunks), replays the recorded tokens as a
+# batch in ubatches of 16 and of 512 (a whole sequence in one ubatch); the runs must complete without a non-finite logit. That is the
+# claim of src/models/qwen4exp.cpp that a chunked prefill carries the PLE history and the pooled indexer keys across ubatches.
+# The two Q8_0 models give bit-identical replays (64 of 64 rows), so they must agree in top-1 at every position. The Q4_K_M model
+# has BF16 weights, whose batch products depend on the batch size: its replays differ in every row (mean KL 4.8e-3, min cosine 0.97,
+# top-1 96.9 %, one low-margin flip), so that test asks top-1 95 % and a mean KL of at most 2e-2 (four times the measured one).
+# The generating run's single-token decodes against the whole-sequence replay agree in top-1 in 95 % or more of the positions on
+# all three models, so that comparison asks 95 %.
+# The Qwen4 indexer's selection is dumped by tsr-idxdump (sw/tools/idxdump.cpp, test_idxdump.py).
 #
 # test-backend-ops (m7_tests.py ops): one ctest per op filter, Tesseract0 vs CPU on the sim with the
 # race detector fatal: every supported case must pass, at least MIN_RUN cases must be supported, the
@@ -99,7 +113,10 @@ endforeach()
 set(_tiny_tests ggml_tesseract_graph_qwen_tiny ggml_tesseract_graph_qwen_tiny_q4k ggml_tesseract_graph_gemma_tiny
                 ggml_tesseract_graph_gemma_tiny_shared ggml_tesseract_graph_gemma_tiny_shared_ub1024
                 ggml_tesseract_graph_qwen35_tiny ggml_tesseract_graph_qwen35_tiny_s128
-                ggml_tesseract_graph_qwen3moe_tiny ggml_tesseract_graph_qwen3moe_tiny_q4k)
+                ggml_tesseract_graph_qwen3moe_tiny ggml_tesseract_graph_qwen3moe_tiny_q4k
+                ggml_tesseract_cpu_qwen4_tiny ggml_tesseract_cpu_qwen4_tiny_wide ggml_tesseract_cpu_qwen4_tiny_q4km
+                ggml_tesseract_gen_qwen4_tiny tools_idxdump_qwen4_tiny tools_load_qwen4_tiny_mtp
+                ggml_tesseract_m7_tests_selftest ggml_tesseract_iq4nl_encoder)
 if (NOT _tiny_py)
     set(_tiny_msg "tiny models: no Python with numpy and gguf-py among '${_tiny_candidates}'; set -DTSR_TINY_PYTHON=<python with numpy> (sw/ggml-tesseract/tests/tiny.cmake)")
     message(WARNING "${_tiny_msg}")
@@ -115,15 +132,42 @@ set(_tiny_outputs ${TSR_TINY_MODEL_DIR}/qwen2-tiny-q8_0.gguf ${TSR_TINY_MODEL_DI
                   ${TSR_TINY_MODEL_DIR}/qwen35-tiny-q8_0.gguf
                   ${TSR_TINY_MODEL_DIR}/qwen35-tiny-s128-q8_0.gguf ${TSR_TINY_MODEL_DIR}/qwen3moe-tiny-q8_0.gguf
                   ${TSR_TINY_MODEL_DIR}/qwen3moe-tiny-q4_k.gguf ${TSR_TINY_MODEL_DIR}/qwen35-tiny-mtp-q8_0.gguf
-                  ${TSR_TINY_MODEL_DIR}/qwen35-tiny-s128-mtp-q8_0.gguf ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt)
+                  ${TSR_TINY_MODEL_DIR}/qwen35-tiny-s128-mtp-q8_0.gguf
+                  ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf ${TSR_TINY_MODEL_DIR}/qwen4-tiny-wide-q8_0.gguf
+                  ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q4km.gguf ${TSR_TINY_MODEL_DIR}/qwen4-tiny-mtp-q8_0.gguf
+                  ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt)
 add_custom_command(
     OUTPUT ${_tiny_outputs}
     COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${_tiny_gguf_py}
             ${_tiny_py} ${CMAKE_CURRENT_LIST_DIR}/gen_tiny_models.py --out-dir ${TSR_TINY_MODEL_DIR} --check -q
     DEPENDS ${CMAKE_CURRENT_LIST_DIR}/gen_tiny_models.py ${_tiny_gguf_py}/gguf/quants.py ${_tiny_gguf_py}/gguf/gguf_writer.py
-    COMMENT "Generating the tiny Qwen2 / Gemma 4 GGUFs (SW-21)"
+    COMMENT "Generating the tiny Qwen2 / Gemma 4 / Qwen3.5 / Qwen3 MoE / Qwen4 GGUFs (SW-21)"
     VERBATIM)
 add_custom_target(tsr_tiny_models ALL DEPENDS ${_tiny_outputs})
+
+# The generator is reproducible: the Qwen4 files written again into another directory are the build's files, byte for byte
+# (--check also writes every file twice and compares; it also asserts the properties that decide a device path, from each file's
+# own metadata and tensor shapes: check_qwen4_contract in gen_tiny_models.py, so a changed generator fails here although --same-as
+# compares files of the same generator). The IQ4_NL encoder of their PLE table is the arithmetic of ggml's quantize_row_iq4_nl_ref:
+# it is compared with that function in the built libggml-base (ggml_get_type_traits), over blocks of several distributions. A
+# block that is not all zero must equal ggml's 18 bytes; an all-zero block (ggml's `continue` leaves its nibbles stale) must equal
+# in d and in the dequantized values. One block's difference fails.
+add_test(NAME ggml_tesseract_gen_qwen4_tiny
+         COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${_tiny_gguf_py}
+                 ${_tiny_py} ${CMAKE_CURRENT_LIST_DIR}/gen_tiny_models.py --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/gen_qwen4_tiny
+                 --only qwen4-tiny-q8_0.gguf qwen4-tiny-wide-q8_0.gguf qwen4-tiny-q4km.gguf qwen4-tiny-mtp-q8_0.gguf
+                 --check --same-as ${TSR_TINY_MODEL_DIR})
+set_tests_properties(ggml_tesseract_gen_qwen4_tiny PROPERTIES TIMEOUT 300)
+add_test(NAME ggml_tesseract_m7_tests_selftest COMMAND ${_tiny_py} ${CMAKE_CURRENT_LIST_DIR}/m7_tests.py selftest)
+if (TARGET ggml-base)
+    get_target_property(_ggml_base_type ggml-base TYPE)
+    if (_ggml_base_type STREQUAL "SHARED_LIBRARY")
+        add_test(NAME ggml_tesseract_iq4nl_encoder
+                 COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${_tiny_gguf_py}
+                         ${_tiny_py} ${CMAKE_CURRENT_LIST_DIR}/gen_tiny_models.py --selftest-iq4nl $<TARGET_FILE:ggml-base>)
+        set_tests_properties(ggml_tesseract_iq4nl_encoder PROPERTIES TIMEOUT 300)
+    endif()
+endif()
 
 # ---- graph tests (klcheck is created by a deferred call in sw/tools under the same condition) ------
 if (TARGET llama)
@@ -241,6 +285,34 @@ if (TARGET llama)
         set_tests_properties(ggml_tesseract_verify_${_m} PROPERTIES TIMEOUT 900
                              ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=4")
     endforeach()
+    # Qwen4 (llama.cpp "qwen4exp") on the CPU: the chunked prefill against the whole-sequence prefill (the text above, m7_tests.py cpu-ubatch).
+    # The wide model keeps 64 pools: its two long prompts (254 and 335 tokens) fill 64 pools only near their end.
+    foreach (_q4 "ggml_tesseract_cpu_qwen4_tiny|qwen4-tiny-q8_0.gguf|"
+                 "ggml_tesseract_cpu_qwen4_tiny_wide|qwen4-tiny-wide-q8_0.gguf|"
+                 "ggml_tesseract_cpu_qwen4_tiny_q4km|qwen4-tiny-q4km.gguf|--min-top1-chunked;0.95;--max-kl-chunked;2e-2")
+        string(REPLACE "|" ";" _f "${_q4}")
+        list(GET _f 0 _name)
+        list(GET _f 1 _model)
+        list(SUBLIST _f 2 -1 _q4_extra)         # the options after the second "|" (an empty field is no element)
+        add_test(NAME ${_name}
+                 COMMAND ${_tiny_py} ${_tiny_m7} cpu-ubatch --klcheck $<TARGET_FILE:klcheck>
+                         --model ${TSR_TINY_MODEL_DIR}/${_model} --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
+                         --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/${_name}
+                         --n-prompts 4 -n 9 --prompt-tail 8 -ub 16 --ub-big 512 -t 4 ${_q4_extra})
+        set_tests_properties(${_name} PROPERTIES TIMEOUT 900 ENVIRONMENT "TSR_DEVICE=none")
+    endforeach()
+    # tsr-idxdump and its report on the narrow and the wide model (the header of sw/tools/test_idxdump.py)
+    add_test(NAME tools_idxdump_qwen4_tiny
+             COMMAND ${_tiny_py} ${TESSERACT_ROOT}/sw/tools/test_idxdump.py --tool $<TARGET_FILE:tsr-idxdump>
+                     --report ${TESSERACT_ROOT}/sw/tools/idxdump_report.py --python ${_tiny_py}
+                     --narrow ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf --wide ${TSR_TINY_MODEL_DIR}/qwen4-tiny-wide-q8_0.gguf
+                     --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt --out-dir ${CMAKE_BINARY_DIR}/sw/tools/idxdump_qwen4_tiny)
+    set_tests_properties(tools_idxdump_qwen4_tiny PROPERTIES TIMEOUT 600 ENVIRONMENT "TSR_DEVICE=none")
+    # The multi-token-prediction sidecar (block_count 5 with blk.4 alone: four trunk layers and one nextn layer) loads with the b13085 loader, and the trunk file with its MTP flag.
+    add_test(NAME tools_load_qwen4_tiny_mtp
+             COMMAND ${CMAKE_COMMAND} -DTOOL=$<TARGET_FILE:tsr-idxdump> -DDIR=${TSR_TINY_MODEL_DIR}
+                     -P ${CMAKE_CURRENT_LIST_DIR}/load_qwen4_mtp.cmake)
+    set_tests_properties(tools_load_qwen4_tiny_mtp PROPERTIES TIMEOUT 120 ENVIRONMENT "TSR_DEVICE=none")
     # SW-43: a prefill ubatch of 692 tokens (the first four prompts joined, -ub 1024): its
     # FLASH_ATTN needs 174 MSUM + 87 FA_NEW preload lines (> 256, one list), so supports_op
     # keeps it on the CPU (extra launches in that prefill, reported, not checked); the decodes stay one

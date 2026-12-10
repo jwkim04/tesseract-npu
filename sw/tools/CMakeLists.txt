@@ -256,6 +256,26 @@ function(tsr_add_numcheck)
 endfunction()
 cmake_language(DEFER DIRECTORY ${TESSERACT_ROOT} CALL tsr_add_numcheck)
 
+# tsr-idxdump (sw/tools/idxdump.cpp): the selection of the QSA indexer of a Qwen4 model, token by token, on the CPU; idxdump_report.py
+# reads its file. Links llama like klcheck, so it is created by a deferred call as well. test_idxdump.py runs it on the tiny Qwen4
+# model (registered in sw/ggml-tesseract/tests/tiny.cmake, which makes the model).
+function(tsr_add_idxdump)
+    if (NOT TARGET llama OR NOT TARGET ggml)
+        message(STATUS "idxdump: llama targets not available, tsr-idxdump is not built")
+        return()
+    endif()
+    add_executable(tsr-idxdump ${TESSERACT_ROOT}/sw/tools/idxdump.cpp)
+    set_target_properties(tsr-idxdump PROPERTIES
+        CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF
+        RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    target_compile_options(tsr-idxdump PRIVATE ${TSR_FP_FLAGS} -Wall -Wextra)
+    target_link_libraries(tsr-idxdump PRIVATE llama ggml)
+    if (TARGET ggml-base)
+        target_link_libraries(tsr-idxdump PRIVATE ggml-base)      # gguf_*
+    endif()
+endfunction()
+cmake_language(DEFER DIRECTORY ${TESSERACT_ROOT} CALL tsr_add_idxdump)
+
 # tsr-mtp (docs/design/06-software-verification.md §7.11, SW-83): the multi-token prediction driver and checker. It
 # is llama.cpp's speculative-simple loop with the device counters and the forced rejections, so it links llama-common
 # (the pinned tree's common_speculative); created by a deferred call like klcheck.

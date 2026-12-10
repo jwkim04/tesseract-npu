@@ -20,6 +20,19 @@ graph   one tiny-model graph test (ggml_tesseract_graph_qwen_tiny, _gemma_tiny, 
            3 x the mean floor KL) and top-1 >= min-top1; docs/klcheck.md "Pass"; why the tiny
            models need --min-kl: tiny.cmake).
         The device run takes no TSR_KINDS from the caller: the tests check the full kind set.
+        --launches-per-decode N (default 1): a model whose decode graph has N device splits (CPU islands between them) makes
+        N launches per single-token decode, and its decode graphs must have exactly N device splits.
+selftest
+        check_graph_log on synthetic logs: with --launches-per-decode N a decode with N launches and N device splits passes and one
+        with another count fails (ggml_tesseract_m7_tests_selftest).
+cpu-ubatch
+        the chunked prefill against the whole-sequence prefill on the CPU (ggml_tesseract_cpu_qwen4_tiny): klcheck generates
+        with small ubatches (-ub: the prompt in chunks, then single-token decodes), replays the recorded tokens as one batch in
+        the same small ubatches and in ubatches that hold a whole sequence. The three runs must complete with no non-finite
+        logit; the two batch replays must agree in the top-1 token of every position (the chunks carry the state across
+        ubatches); the generating run must agree with the whole-sequence replay in at least --min-top1-gen of its positions (a
+        single-token matrix product and a batch's differ in the last bits and the q8_0 roundings turn that into a rare flip).
+        Nothing runs on the device.
 defer   MUL_MAT deferral (SW-92, SW-94; ggml_tesseract_defer_*): klcheck generates the same tokens on the device twice, with the default
         (a plain one-tile MUL_MAT is lowered as MUL_MAT_BEGIN + MUL_MAT_END when the next record leaves its result alone) and
         with TSR_MM_DEFER=0 (every MUL_MAT is one record); the two runs must be bit-identical (`klcheck compare
@@ -98,14 +111,14 @@ class Listing:
     def device_splits(self) -> list[int]:
         return [k for k, (_, be, _) in enumerate(self.splits) if not be.startswith("CPU")]
 
-    def problems(self) -> list[str]:
+    def problems(self, want: int = 1) -> list[str]:
         dev = self.device_splits()
-        return [] if len(dev) == 1 else [f"{len(dev)} device splits (want exactly 1)"]
+        return [] if len(dev) == want else [f"{len(dev)} device splits (want exactly {want})"]
 
     def trailing_cpu(self) -> bool:
         """A CPU split after the device split: allowed (SW §8 R8; no launch), reported."""
         dev = self.device_splits()
-        return len(dev) == 1 and dev[0] < len(self.splits) - 1
+        return bool(dev) and dev[-1] < len(self.splits) - 1
 
     def describe(self, max_nodes: int = 40) -> str:
         lines = ["    splits: " + ", ".join(f"#{i} {be} ({n} inputs)" for i, be, n in self.splits)]
@@ -187,20 +200,20 @@ def parse_log(text: str, launch_re: re.Pattern) -> dict:
 
 
 def check_graph_log(p: dict, ub: int, min_decodes: int, prefill: str = "ubatch",
-                    min_prefill_tokens: int = 0, gdn_cells: str = "") -> tuple[list[str], dict]:
+                    min_prefill_tokens: int = 0, gdn_cells: str = "", launches_per_decode: int = 1) -> tuple[list[str], dict]:
     fails: list[str] = []
     decodes: list[Decode] = p["decodes"]
     tok = [d for d in decodes if d.n == 1]
     pre = [d for d in decodes if d.n > 1]
-    bad_tok = [d for d in tok if d.launches != 1]
+    bad_tok = [d for d in tok if d.launches != launches_per_decode]
     bad_pre = [d for d in pre if d.launches != math.ceil(d.n / ub)] if prefill == "ubatch" else []
     listings = [(d, l) for d in decodes for l in d.listings]
     tok_listings = [(d, l) for d, l in listings if d.n == 1]
     # the split rule is the decode graph's (SW §8, §10.4 item 1); a prefill graph is held to one launch
     # per ubatch (above), its extra device splits are reported (e.g. a ubatch without outputs, whose
     # emptied last-layer nodes run nowhere)
-    bad_listings = [(d, l, l.problems()) for d, l in tok_listings if l.problems()]
-    pre_multi = [(d, l, l.problems()) for d, l in listings if d.n > 1 and l.problems()]
+    bad_listings = [(d, l, l.problems(launches_per_decode)) for d, l in tok_listings if l.problems(launches_per_decode)]
+    pre_multi = [(d, l, l.problems(launches_per_decode)) for d, l in listings if d.n > 1 and l.problems(launches_per_decode)]
     summary = {
         "decodes": len(decodes), "token_decodes": len(tok), "prefill_decodes": len(pre),
         "token_launches": sorted({d.launches for d in tok}),
@@ -218,7 +231,7 @@ def check_graph_log(p: dict, ub: int, min_decodes: int, prefill: str = "ubatch",
     if min_prefill_tokens and not any(min_prefill_tokens <= d.n <= ub for d in pre):
         fails.append(f"no prefill decode of {min_prefill_tokens}..{ub} tokens (one ubatch); prefills: {sorted(d.n for d in pre)}")
     if bad_tok:
-        fails.append(f"{len(bad_tok)}/{len(tok)} single-token decodes did not make exactly one launch "
+        fails.append(f"{len(bad_tok)}/{len(tok)} single-token decodes did not make exactly {launches_per_decode} launch(es) "
                      f"(launch counts {sorted({d.launches for d in bad_tok})}; first: decode {bad_tok[0].idx}, "
                      f"seq {bad_tok[0].seq} token {bad_tok[0].a})")
     if bad_pre:
@@ -240,8 +253,8 @@ def check_graph_log(p: dict, ub: int, min_decodes: int, prefill: str = "ubatch",
               f"checked above); first: decode {d.idx} ({d.n} tokens): {'; '.join(why)}\n{l.describe()}")
     if bad_listings:
         d, l, why = bad_listings[0]
-        fails.append(f"{len(bad_listings)}/{len(tok_listings)} single-token decode graphs do not have exactly one Tesseract "
-                     f"split; first: decode {d.idx}: {'; '.join(why)}\n{l.describe()}")
+        fails.append(f"{len(bad_listings)}/{len(tok_listings)} single-token decode graphs do not have exactly {launches_per_decode} Tesseract "
+                     f"split(s); first: decode {d.idx}: {'; '.join(why)}\n{l.describe()}")
     if gdn_cells:
         # SW-82: with the pinned graph every sequence keeps its cache cell, so every GATED_DELTA_NET record of the run reads
         # and writes its cell ("all"); with TSR_GDN_CELL=0 none does ("none")
@@ -299,7 +312,7 @@ def cmd_graph(a: argparse.Namespace) -> int:
             print(line)
 
     fails, s = check_graph_log(parse_log(text, re.compile(a.launch_re)), a.ub, a.min_decodes, a.prefill,
-                               a.min_prefill_tokens, a.gdn_cells)
+                               a.min_prefill_tokens, a.gdn_cells, a.launches_per_decode)
     print(f"m7_tests: decodes: {s['token_decodes']} single-token (launches per decode: {s['token_launches']}), "
           f"{s['prefill_decodes']} prefill [(tokens, ubatches, launches)]: {s['prefill']}")
     print(f"m7_tests: scheduler listings inside decodes: {s['listings_in_decodes']} "
@@ -652,6 +665,85 @@ def cmd_ops(a: argparse.Namespace) -> int:
     return 1 if fails else 0
 
 
+# ---------------------------------------------------------------------------------------------
+# selftest: the launch rules of the graph test on synthetic logs
+
+def cmd_selftest(a: argparse.Namespace) -> int:
+    def log(n_dev: int, n_launch: int, n_decodes: int = 20) -> str:
+        lines = []
+        for i in range(n_decodes):
+            lines.append(f"klcheck: decode begin seq 0 tokens [{i}, {i + 1}) n_tokens 1")
+            for k in range(2 * n_dev + 1):                       # CPU, device, CPU, device, ..., CPU
+                lines.append(f"## SPLIT #{k}: {'Tesseract0' if k % 2 else 'CPU'} # 0 inputs")
+            lines += [f"[tesseract] launch #{i * n_launch + j}: x" for j in range(n_launch)]
+            lines.append("klcheck: decode end")
+        return "\n".join(lines)
+
+    launch_re = re.compile(r"^\[tesseract\] launch #\d+")
+    bad = []
+    for n_dev, n_launch, want, ok in ((1, 1, 1, True), (2, 2, 2, True), (3, 3, 3, True), (2, 2, 1, False), (1, 1, 2, False),
+                                      (2, 1, 2, False), (1, 2, 2, False)):
+        fails, _ = check_graph_log(parse_log(log(n_dev, n_launch), launch_re), 16, 16, launches_per_decode=want)
+        verdict = "pass" if not fails else "fail"
+        print(f"m7_tests: {n_dev} device splits and {n_launch} launches per decode, want {want}: {verdict} (expected {'pass' if ok else 'fail'})")
+        if (not fails) != ok:
+            bad.append((n_dev, n_launch, want))
+    print(f"m7_tests: {'FAIL' if bad else 'PASS'}: launches per decode")
+    return 1 if bad else 0
+
+
+# ---------------------------------------------------------------------------------------------
+# cpu-ubatch: chunked prefill against whole-sequence prefill, on the CPU
+
+def cmd_cpu_ubatch(a: argparse.Namespace) -> int:
+    out = Path(a.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    for f in out.glob("*.klc"):
+        f.unlink()
+    kl = a.klcheck
+    env = dict(os.environ)
+    env["TSR_DEVICE"] = "none"
+    env.pop("TSR_KINDS", None)
+    prompts = ["--prompts", a.prompts] if a.prompts else []
+    common = ["-m", a.model, "--device", "cpu", "--phase", a.phase, "-t", str(a.threads)]
+    gen, small, big = (str(out / f) for f in ("gen.klc", "ub-small.klc", "ub-big.klc"))
+    runs = [("gen", gen, prompts + ["--n-prompts", str(a.n_prompts), "-n", str(a.n_gen), "--prompt-tail", str(a.prompt_tail), "-ub", str(a.ub)]),
+            ("small", small, ["--tokens", gen, "--replay", "batch", "-ub", str(a.ub)]),
+            ("big", big, ["--tokens", gen, "--replay", "batch", "-ub", str(a.ub_big)])]
+    fails = []
+    for name, path, args in runs:
+        log = out / f"{name}.log"
+        rc = run([kl, "run"] + common + args + ["--out", path], log=log, env=env, quiet=True)
+        text = log.read_text(errors="replace")
+        if rc != 0:
+            print(text[-2000:])
+            print(f"m7_tests: FAIL: klcheck exited with {rc} (the {name} run; log {log})")
+            return 1
+        for line in text.splitlines():
+            if (line.startswith("klcheck [") and " seq " in line) or line.startswith("    output:"):
+                print(f"[{name}] {line}")
+        if "non-finite" in text:
+            fails.append(f"non-finite logits in the {name} run (log {log})")
+        if "klcheck [cpu]: wrote" not in text:
+            fails.append(f"the {name} run did not complete")
+    # the references are the whole-sequence replay; the chunked replay and the generating run are compared with it
+    rc = run([kl, "compare", "--ref", big, "--dev", small, "--json", str(out / "chunked.json"), "--min-top1", str(a.min_top1_chunked)])
+    if rc != 0:
+        fails.append(f"the replay in ubatches of {a.ub} and of {a.ub_big} agree in less than {a.min_top1_chunked:.0%} of the top-1 tokens (klcheck compare above)")
+    if a.max_kl_chunked > 0:
+        kl_mean = json.loads((out / "chunked.json").read_text())["summary"]["dev"]["kl_mean"]
+        print(f"m7_tests: mean KL of the replay in ubatches of {a.ub} against {a.ub_big}: {kl_mean:.3g} (limit {a.max_kl_chunked:.3g})")
+        if not kl_mean <= a.max_kl_chunked:
+            fails.append(f"mean KL {kl_mean:.3g} of the replay in ubatches of {a.ub} against {a.ub_big} is above {a.max_kl_chunked:.3g}")
+    rc = run([kl, "compare", "--ref", big, "--dev", gen, "--json", str(out / "generated.json"), "--min-top1", str(a.min_top1_gen)])
+    if rc != 0:
+        fails.append(f"the generating run and the whole-sequence replay agree in less than {a.min_top1_gen:.0%} of the top-1 tokens (above)")
+    for f in fails:
+        print(f"m7_tests: FAIL: {f}")
+    print(f"m7_tests: {'FAIL' if fails else 'PASS'}: -ub {a.ub} against -ub {a.ub_big} (files in {out})")
+    return 1 if fails else 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -680,6 +772,26 @@ def main() -> int:
                         "FLASH_ATTN stays on the CPU, T > 680)")
     g.add_argument("--min-prefill-tokens", type=int, default=0,
                    help="require a prefill decode of at least this many tokens in one ubatch")
+    g.add_argument("--launches-per-decode", type=int, default=1, metavar="N",
+                   help="launches of a single-token decode, and device splits of its graph (default 1)")
+    sub.add_parser("selftest", help="launch rules on synthetic logs")
+    u = sub.add_parser("cpu-ubatch", help="CPU: small ubatches against whole-sequence ubatches")
+    u.add_argument("--klcheck", required=True)
+    u.add_argument("--model", required=True)
+    u.add_argument("--prompts", default="")
+    u.add_argument("--out-dir", required=True)
+    u.add_argument("--n-prompts", type=int, default=4)
+    u.add_argument("-n", "--n-gen", type=int, default=9)
+    u.add_argument("--prompt-tail", type=int, default=8)
+    u.add_argument("-ub", "--ub", type=int, default=16, help="ubatch of the generating run")
+    u.add_argument("--ub-big", type=int, default=512, help="ubatch of the replay (holds a whole sequence)")
+    u.add_argument("-t", "--threads", type=int, default=4)
+    u.add_argument("--phase", default="m7", help="klcheck --phase (the settings of the baseline)")
+    u.add_argument("--min-top1-gen", type=float, default=0.95, help="top-1 agreement of the generating run with the whole-sequence replay")
+    u.add_argument("--min-top1-chunked", type=float, default=1.0,
+                   help="top-1 agreement of the chunked replay with the whole-sequence replay (1.0 where the batch size changes no bit)")
+    u.add_argument("--max-kl-chunked", type=float, default=0.0,
+                   help="also require the mean KL of the chunked replay against the whole-sequence replay to be at most this (0: off)")
     d = sub.add_parser("defer", help="device output with and without TSR_MM_DEFER")
     d.add_argument("--klcheck", required=True)
     d.add_argument("--model", required=True)
@@ -719,7 +831,8 @@ def main() -> int:
     o.add_argument("--list", default="", help="write every unsupported case to this file")
     a = ap.parse_args()
     try:
-        return cmd_graph(a) if a.cmd == "graph" else cmd_defer(a) if a.cmd == "defer" else cmd_pivot(a) if a.cmd == "pivot" else cmd_ops(a)
+        return (cmd_graph(a) if a.cmd == "graph" else cmd_defer(a) if a.cmd == "defer" else cmd_pivot(a) if a.cmd == "pivot"
+                else cmd_cpu_ubatch(a) if a.cmd == "cpu-ubatch" else cmd_selftest(a) if a.cmd == "selftest" else cmd_ops(a))
     except (OSError, subprocess.SubprocessError) as e:
         print(f"m7_tests: error: {e}")
         return 2
