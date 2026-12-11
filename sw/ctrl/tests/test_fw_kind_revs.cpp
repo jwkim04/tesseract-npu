@@ -1614,6 +1614,7 @@ int main(int argc, char ** argv) {
         corpus_fill(c);
         c.r = corpus_base;
         corpus_hc(c);
+        c.r = corpus_base;
         corpus_qsa(c);
     });
     // The composed path of GATED_DELTA_NET (SW-78): a simulator without CAPS bit 8, the same PRNG state, the corpus of

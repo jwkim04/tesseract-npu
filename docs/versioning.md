@@ -142,7 +142,7 @@ changes whenever they change.
 ```
   ID 0x54535231  Tesseract Core capability 1.0 (VERSION 0x00000100), CAPS 0x00007169 (VU TOPK ATT DQROW GDN ATT_LOCAL MVM_LOCAL_SCALE MVM_LOCAL_SOFTCAP)
   image build/dev/fw/tsr-fw.elf: id 99f886259586fb21, Tesseract Basis 1.8.0, Basis ABI 1, needs capability 1.0; host Tesseract Basis 1.8.0
-  kinds (24, signature 0xb995): NOP r1 JOIN r1 MUL_MAT r1 ADD r1 MUL r1 SCALE r1 RMS_NORM r1 ... GATED_DELTA_NET r2
+  kinds (29, signature 0xd508): NOP r1 JOIN r1 MUL_MAT r1 ADD r1 MUL r1 SCALE r1 RMS_NORM r1 ... GATED_DELTA_NET r2
 ```
 
 `tsr-elf` reads them from an image without a device: `tsr-elf --version`, `tsr-elf note IMAGE` (`sdk_abi`,
@@ -240,7 +240,7 @@ The argument words of each kind are in [SW](design/06-software-verification.md) 
 | 0x2F | GATED_DELTA_NET | 2 | `gdn_kinds.cpp` | The delta-rule recurrence of a Gated DeltaNet layer (SW-67). On a device with `CAPS` bit 8 it uses the fused path (SW-78). |
 
 Kind numbers 0x28 to 0x2C are unassigned and 0x30 to 0x3F are test kinds. The signature of this
-table (29 kinds) is `0xTBDx`.
+table (29 kinds) is `0xd508`.
 
 ## Releases
 

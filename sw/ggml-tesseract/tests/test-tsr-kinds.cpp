@@ -1599,13 +1599,16 @@ static void test_qsa_producer() {
     tsr_qsa_desc d;
     std::string why;
     CHECK(!tsr_qsa_build(in, 0, &d, &why), "a mask value of 1.0 is refused");
+    const auto point = [&](const qsa_scn & x) {              // the inputs name the vectors of the scenario: point them at its current ones
+        in.pool_cells = x.cells.data(); in.pool_idxs = x.idxs.data(); in.pool_mask = x.mask.data(); in.tail_idxs = x.tail.data();
+    };
     bad = make_scn({ one }, { { 0, 20 } }, 2048, 64, 4);
     bad.mask[40] = 0u;                                         // a second run
-    in.pool_mask = bad.mask.data();
+    point(bad);
     CHECK(!tsr_qsa_build(in, 0, &d, &why) && why.find("one run") != std::string::npos, "two runs are refused: %s", why.c_str());
     // the IMROPE positions of the new pools (QSA_SCORE rotates with section 0): equal sections pass, any difference is refused
     bad = make_scn({ one }, { { 0, 20 } }, 2048, 64, 4);
-    in.pool_mask = bad.mask.data();
+    point(bad);
     const uint32_t n_new = 3;
     std::vector<int32_t> npos(4u * n_new, 0);
     for (uint32_t i = 0; i < n_new; ++i) npos[i] = npos[n_new + i] = npos[2u * n_new + i] = (int32_t) (8u + 4u * i);
