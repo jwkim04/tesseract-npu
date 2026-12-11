@@ -6,7 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versioning i
 
 ## [Unreleased]
 
-The op list has 29 kinds (kind table signature 0xd508), five more than in 1.8.0. The Basis ABI and every other kind revision are unchanged.
+## [1.9.0] - 2026-12-12
+
+Basis ABI 1. Targets Tesseract Core capability 1.0. Qwen4 35B-A3B (llama.cpp `qwen4exp`) runs on the device in full
+mode, one launch per decode token. The op list has 29 kinds (kind table signature 0xd508), five more than in 1.8.0;
+every other kind revision is unchanged. It runs on Tesseract Core 1.2.1, 1.2.0, 1.1.0 and 1.0.0
+([rtl/CHANGELOG.md](rtl/CHANGELOG.md)).
 
 ### Added
 
@@ -109,6 +114,8 @@ The op list has 29 kinds (kind table signature 0xd508), five more than in 1.8.0.
 
 - Qwen4: a ubatch that the descriptor cannot express (a row of the pool mask that is not one run, a
   tail cell after a missing one, an image position in an IMROPE model) stops the backend; run with `TSR_KINDS=all,-QSA_SCORE` then. The score and the selection of a ubatch of more than T_MAX tokens run on the CPU.
+- Qwen4 35B-A3B in Q8_0 needs more device memory than a card of 32 GiB; see the simulator check in
+  docs/performance.md. Multi-token prediction of Qwen4 is not checked.
 
 ## [1.8.0] - 2026-12-11
 
@@ -422,7 +429,8 @@ Basis ABI 1. Targets Tesseract Core capability 1.0.
 - ggml-tesseract refuses an image with an older Basis version than its own, sends only the kinds the booted image has, and names the capability and the Basis version in the device description.
 - Tools: `tsr-selftest --version`, `tsr-elf --version` and `tsr-elf kinds`. klcheck and numcheck record the versions of a device run.
 
-[Unreleased]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.8.0...HEAD
+[Unreleased]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.9.0...HEAD
+[1.9.0]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.8.0...basis-v1.9.0
 [1.8.0]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.7.0...basis-v1.8.0
 [1.7.0]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.6.0...basis-v1.7.0
 [1.6.0]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.5.0...basis-v1.6.0

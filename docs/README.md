@@ -45,6 +45,7 @@ and their style guide are in [fig/src](fig/src/STYLE.md).
 - Dense decoders: Qwen2.5 and Gemma 4.
 - Mixture of experts: Gemma 4 26B-A4B and Qwen3-30B-A3B. The router, the top-k selection and the experts run on the device.
 - Gated DeltaNet hybrids: Qwen3.5 and Qwen3.8. The recurrent state lives in the device's cache cells.
+- Hyper-connections and sparse attention: Qwen4 (Qwen4-35B-A3B, a mixture of experts with Gated DeltaNet and sparse-attention layers). The mixer and the combine of the four residual streams, the per-layer embedding gate and convolution, and the indexer that selects the KV blocks of a sparse-attention layer run on the device.
 - Multi-token prediction: the model's MTP head drafts and the device verifies a window of tokens in one launch, with rollback of the recurrent state.
 - Weights: GGUF as shipped. Q8_0 and Q4_K run natively. Every other type is converted to Q8_0 at load.
 - Attention: flash attention on the device with a Q8_0 KV cache, head dimensions 64, 128, 256 and 512.
@@ -63,6 +64,8 @@ and their style guide are in [fig/src](fig/src/STYLE.md).
 - A mixture-of-experts router runs on the device only for softmax gating with top-k selection and weights normalized by their sum. Other routers run on the CPU and the experts still run on the device.
 - Prefill of a mixture-of-experts layer runs one matrix product per token and expert slot. Tokens are not grouped by expert.
 - Gated DeltaNet and multi-token prediction are checked with one sequence per ubatch. Several sequences with pending tokens in one ubatch, vision positions and the KDA gate run on the CPU or are not checked. With multi-token prediction on a hybrid model the convolution taps (`ssm_conv1d`) must be in the Tesseract buffer; in another backend's memory the scheduler stops.
+- Qwen4: the device scores and selects the KV blocks of a sparse-attention layer for up to `T_MAX` tokens. For a longer ubatch, such as a prefill, the device stores and pools the keys and the CPU scores and selects. A ubatch whose block mask the backend cannot describe stops it with the cause; `TSR_KINDS=all,-QSA_SCORE` then keeps the indexer on the CPU. Multi-token prediction of Qwen4 is not checked.
+- Qwen4 35B-A3B in Q8_0 needs more device memory than the 32 GiB of this card: the load stops with `WEIGHT heap full`. It runs on the simulator with 16 GiB channels (`TSR_SIM_CH_GIB=16`), a card of 64 GiB.
 - A model that combines mixture-of-experts layers and Gated DeltaNet layers (Qwen3.6-35B-A3B) gives the CPU's
   text on the simulator and on the card with part of its layers on the device. Its Q8_0 file does not fit
   this card, and a run with every layer on the card has not been done.

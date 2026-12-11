@@ -5,7 +5,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat"></a>
   <a href="rtl/CHANGELOG.md"><img alt="Core: 1.2.1" src="https://img.shields.io/badge/core-1.2.1-green?style=flat"></a>
-  <a href="CHANGELOG.md"><img alt="Basis: 1.8.0" src="https://img.shields.io/badge/basis-1.8.0-green?style=flat"></a>
+  <a href="CHANGELOG.md"><img alt="Basis: 1.9.0" src="https://img.shields.io/badge/basis-1.9.0-green?style=flat"></a>
   <a href="docs/platform-u200.md"><img alt="Platform: AMD Alveo U200" src="https://img.shields.io/badge/platform-AMD%20Alveo%20U200-lightgrey?style=flat"></a>
 </p>
 
@@ -55,20 +55,19 @@ simulator, the records by layer, and the device counters ([profiling](docs/prof-
 
 ## Latest releases
 
-**Tesseract Basis 1.8.0** (2026-12-11), the firmware SDK and the host side
+**Tesseract Basis 1.9.0** (2026-12-12), the firmware SDK and the host side
 
-- llama.cpp moves from b11810 to b13085. The seven models of the table below keep one launch per decode token, and
-  their decode rates are 1.000 to 1.003 times those of the last measurement.
-- Gemma 4 E4B and E2B prefill 1.67 and 2.83 times as fast: from 40.00 to 66.62 tok/s and from 77.64 to
-  219.89 tok/s. Their last layers share the KV cache of earlier layers, and llama.cpp now computes those layers
-  only for the output rows of a prompt. Patch 0002 keeps those graphs on the device. Their chat text changes after
-  a few dozen tokens, because b13085 rewrote the arithmetic of their per-layer inputs.
-- Multi-token prediction of the Qwen models follows llama.cpp's replay rollback: the device replays the pending tokens
-  of the recurrent state, or takes the state after them from snapshot slots. At K = 1 Qwen3.8 27B runs at 4.43 tok/s
-  (4.53 before), Qwen3.8 2B at 33.61 (34.32 before) and Gemma 4 26B-A4B at 18.25 (18.20 before).
-- A new kind, FILL, clears the state cell of a new sequence (24 kinds). The ITCM budget of the firmware image is
-  120 KiB.
-- Basis 1.8.0 runs on Core 1.2.1, 1.2.0, 1.1.0 and 1.0.0.
+- Qwen4 35B-A3B runs on the card in full mode, one launch per decode token: 11.51 tok/s decode and 20.91 tok/s
+  prefill in Q4_K_M. After a context of 16,384 tokens it decodes at 7.10 tok/s.
+- Five new kinds run what is new in Qwen4 (29 kinds): HC_MIX and HC_POST run the mixer and the combine of its
+  four residual streams, QSA_SCORE and QSA_SELECT the indexer of its sparse attention, and PLE_GATE the gate of
+  its per-layer embeddings.
+- Its logits stay close to the CPU's: the mean KL divergence was 1.21 times the CPU's own floor on short prompts and
+  1.50 times on prompts of 5,758 and 12,156 tokens.
+- The Q8_0 files do not fit this card's 32 GiB. On the simulator of a card with 64 GiB it runs with a mean KL of
+  1.06 times the CPU's floor. The simulator gives the card's Q4_K_M logits bit for bit.
+- The seven other models of the table keep their rates (0.999 to 1.001 times Basis 1.8.0) and their text. Basis
+  1.9.0 runs on Core 1.2.1, 1.2.0, 1.1.0 and 1.0.0.
 
 **Tesseract Core 1.2.1** (2026-11-18), the RTL and the Alveo U200 image
 
@@ -88,18 +87,19 @@ All changes are in [CHANGELOG.md](CHANGELOG.md) (Basis) and [rtl/CHANGELOG.md](r
 ## Performance
 
 Decode and prefill rates on one Alveo U200 card, batch 1, in full mode, measured with the Tesseract Core 1.2.1
-image and Tesseract Basis 1.8.0. Prefill is 512 tokens at `-ub 512` and decode is 64 tokens, both from
+image and Tesseract Basis 1.9.0. Prefill is 512 tokens at `-ub 512` and decode is 64 tokens, both from
 `llama-bench`. The last column is the decode rate per watt of card board power.
 
 | Model | Quantization | Prefill tok/s | Decode tok/s | tok/s/W |
 | --- | --- | ---: | ---: | ---: |
+| Qwen4 35B-A3B | Q4_K_M | 20.91 | 11.51 | 0.232 |
 | Qwen3.8 27B | Q8_0 | 5.62 | 2.33 | 0.038 |
-| Qwen3.5 9B | Q8_0 | 18.65 | 7.27 | 0.122 |
-| Gemma 4 31B | Q4_K_M | 9.50 | 3.44 | 0.056 |
-| Gemma 4 26B-A4B | Q8_0 | 40.38 | 14.86 | 0.253 |
+| Qwen3.5 9B | Q8_0 | 18.65 | 7.28 | 0.121 |
+| Gemma 4 31B | Q4_K_M | 9.50 | 3.44 | 0.055 |
+| Gemma 4 26B-A4B | Q8_0 | 40.37 | 14.85 | 0.248 |
 | Gemma 4 12B | Q8_0 | 15.75 | 5.32 | 0.086 |
-| Gemma 4 E4B | Q8_0 | 66.62 | 12.86 | 0.214 |
-| Gemma 4 E2B | Q8_0 | 219.89 | 24.43 | 0.413 |
+| Gemma 4 E4B | Q8_0 | 66.65 | 12.87 | 0.212 |
+| Gemma 4 E2B | Q8_0 | 219.70 | 24.44 | 0.432 |
 
 With multi-token prediction the draft head proposes tokens and the device verifies them in one launch. The output is identical to plain greedy decoding.
 
@@ -123,9 +123,10 @@ The device runs these ggml ops. The op list kinds behind them are in [docs/versi
 - Activations and element-wise ops: `ADD`, `MUL`, `SCALE`, `UNARY` (tanh, GELU, SiLU, sigmoid, exp, softplus), `GLU` (SwiGLU, GeGLU), `GET_ROWS` and `CPY`.
 - Routing: softmax, top-k selection and weight normalization of a mixture-of-experts router.
 - Recurrent layers: `SSM_CONV` and `GATED_DELTA_NET` for Gated DeltaNet.
+- Qwen4 layers: the mixer and the combine of the hyper-connection streams (`DSV4_HC_PRE`, `DSV4_HC_POST`), the gate and the convolution of the per-layer embeddings, and the indexer of the sparse attention (`LIGHTNING_INDEXER`, `TOP_K_MASK`).
 
 Any other op runs on the CPU through the ggml scheduler, and PyTorch runs the ops that match no pattern eagerly. A model that llama.cpp runs therefore
-runs here, with the supported part on the device. Qwen2.5, Gemma 4, Qwen3 MoE and Qwen3.5 are examples.
+runs here, with the supported part on the device. Qwen2.5, Gemma 4, Qwen3 MoE, Qwen3.5 and Qwen4 are examples.
 [docs/README.md](docs/README.md) lists the limits.
 
 - One launch per decode token. In full mode the whole token, KV cache and attention included, is one launch of the firmware's `graph` kernel. In matmul mode only the matrix products run on the device ([execution modes](docs/design/README.md)).
