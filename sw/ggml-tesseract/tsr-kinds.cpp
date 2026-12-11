@@ -478,7 +478,7 @@ bool tsr_k_qsa_score(const tsr_kenv & env, const tsr_kd_qsa_score & d, tsr_rec *
                                  d.T | (d.G << 16), (d.pool_only ? qs::FLAG_POOL_ONLY : 0u) | (d.skip_score ? qs::FLAG_SKIP_SCORE : 0u) };
     opl::put_args(w, out->args);
     out->pre.push_back({ qs::KIDX, d.kidx_src, opl::PRE_KVIDX_BYTES * d.T });
-    out->pre.push_back({ qs::PDESC, d.pdesc_src, opl::pdesc_bytes(d.T) });
+    out->pre.push_back({ qs::PDESC, d.pdesc_src, opl::pdesc_score_bytes(d.T, (d.pool_only ? qs::FLAG_POOL_ONLY : 0u) | (d.skip_score ? qs::FLAG_SKIP_SCORE : 0u)) });
     return finish(env, out, why);
 }
 

@@ -99,6 +99,13 @@ namespace tsr_pivot_costs {
     // BLOCK: the replay layer with snapshot slots: one CPY of a state (slot to cell), GLUE_BASE plus the DMA unit's LD and ST of the
     // state's lines at one line a cycle (cyc_ldst, cyc_st in sw/sim/tsr_sim.c); a state of S_v x S_v x H_v f32 is S_v^2 H_v / 16 lines
     constexpr int64_t SLOT_COPY_PER_LINE = 2;
+    // BLOCK: QSA_SELECT, the selection of the K best pools on the control core. The cycles of the simulator's RV model for one row of K = 512
+    // over 1,024 visible pools (SW-126: 207,694); the real time follows the context, which a cost may not (PV-8)
+    constexpr int64_t QSA_SELECT_BODY = 207000;
+    // ATTN-like: QSA_SCORE, ATTQK of the query rows over the pooled keys and the scores on the VU (about 5,000 VU cycles a layer at 4,096 cells)
+    constexpr int64_t QSA_SCORE_FRONT = 500;
+    constexpr int64_t QSA_SCORE_MVM   = 5000;
+    constexpr int64_t QSA_SCORE_BACK  = 300;
     // ATTN: FLASH_ATTN_EXT (its real time depends on the context)
     constexpr int64_t ATTN_FRONT = 500;
     constexpr int64_t ATTN_MVM   = 6000;

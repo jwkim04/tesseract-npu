@@ -1018,8 +1018,10 @@ static bool tsr_lower_repeat(const tsr_build_env & env, bool probe, const ggml_t
 // bytes beside a view belong to the tensor it views. A destination larger than a ring block is written as rows of at most
 // 4,096 lines (the half budget bounds them) and a record for the rest.
 static bool tsr_lower_fill(const tsr_build_env & env, bool probe, const ggml_tensor * node, tsr_rec * r, std::string * why) {
-    if (node->type != GGML_TYPE_F32) {
-        return tsr_fail(why, "FILL: F32 only (this one is %s)", ggml_type_name(node->type));
+    // F16 with the value 0 is words of zeros (qwen4exp's `keep` of the top-k mask: the CPU's selection reads it when the device does not take the layer)
+    const bool zero16 = node->type == GGML_TYPE_F16 && tsr_bits(tsr_param_f32(node, 0)) == 0u && ggml_nbytes(node) % 4 == 0;
+    if (node->type != GGML_TYPE_F32 && !zero16) {
+        return tsr_fail(why, "FILL: F32, or F16 of zeros (this one is %s)", ggml_type_name(node->type));
     }
     if (!ggml_is_contiguous(node) || ggml_nelements(node) <= 0) {
         return tsr_fail(why, "FILL '%s' is not a non-empty contiguous tensor", node->name);
@@ -1027,7 +1029,7 @@ static bool tsr_lower_fill(const tsr_build_env & env, bool probe, const ggml_ten
     if (node->view_src != nullptr && tsr_foreign_buffer(env, node)) {
         return tsr_fail(why, "FILL writes '%s', which is in another backend's memory", tsr_base(node)->name);
     }
-    const uint64_t n = (uint64_t) ggml_nelements(node);
+    const uint64_t n = zero16 ? (uint64_t) ggml_nbytes(node) / 4u : (uint64_t) ggml_nelements(node);
     if (node->view_src != nullptr && (n * 4) % TSR_LINE_BYTES != 0) {
         return tsr_fail(why, "FILL: the destination view '%s' ends inside a line: the device's whole-line stores would overwrite the "
                         "viewed tensor's bytes after it", node->name);
@@ -2410,6 +2412,408 @@ bool tsr_lower_gdn_group(const tsr_build_env & env, const ggml_tensor * node, co
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Qwen4's indexer (SW-124 to SW-126): the stores into the index cache and the pooling of the new pools, the score and the selection of a
+// k-pool layer. The matcher (tsr-qsa-match.h) knows the graph of llama.cpp's build_qsa_sel; this is supports_op's side of it and the lowering.
+// ---------------------------------------------------------------------------------------------
+
+tsr_qsa_set tsr_qsa_set_of(const tsr_qsa_region & r, bool full) {
+    tsr_qsa_set s;
+    s.full = full;
+    s.pos = r.new_pool_pos;
+    s.pool_cells = r.pool_cells;
+    s.pool_idxs = r.pool_idxs;
+    s.pool_mask = r.pool_mask;
+    s.tail_idxs = r.tail_idxs;
+    s.new_pool_pos = r.imrope ? r.new_pool_pos : nullptr;
+    s.new_pool_idxs = r.new_pool_idxs;
+    s.k_idxs = r.k_idxs;
+    s.cache = r.cache;
+    s.T = r.T;
+    s.n_kv = r.n_kv;
+    s.n_pool = r.n_pool;
+    s.n_new = r.n_new;
+    s.K = r.K;
+    return s;
+}
+
+bool tsr_qsa_full(const tsr_build_env & env, uint32_t T) {
+    return T >= 1 && T <= env.cfg.t_max;
+}
+
+static tsr_kenv tsr_kenv_of(const tsr_build_env & env) {
+    tsr_kenv k;
+    k.cfg = env.cfg;
+    k.pl = env.pl;
+    k.num_ch = env.num_ch;
+    k.kinds = env.kinds;
+    k.image = env.image;
+    return k;
+}
+
+// The index cache `cache_idx_k_l<n>` that t is, or is a view of.
+static const ggml_tensor * tsr_idx_cache_of(const ggml_tensor * t) {
+    for (; t != nullptr; t = t->view_src) {
+        if (strncmp(t->name, "cache_idx_k_l", 13) == 0) {
+            return t;
+        }
+    }
+    return nullptr;
+}
+
+// The index cache the pooling chain at `t` reads: the first sources down to the GET_ROWS of the members (a view of the cache's key half).
+static const ggml_tensor * tsr_pool_chain_cache(const ggml_tensor * t) {
+    for (int depth = 0; t != nullptr && depth < 24; ++depth) {
+        if (t->op == GGML_OP_GET_ROWS) {
+            return tsr_idx_cache_of(t->src[0]);
+        }
+        t = t->src[0];
+    }
+    return nullptr;
+}
+
+// The index cache of the score chain: the pooled keys (the GET_ROWS under the score's second operand).
+static const ggml_tensor * tsr_score_cache(const ggml_tensor * li) {
+    const ggml_tensor * p = li != nullptr && li->op == GGML_OP_LIGHTNING_INDEXER ? li->src[1] : nullptr;
+    while (p != nullptr && (p->op == GGML_OP_RESHAPE || p->op == GGML_OP_VIEW) && p->src[0] != nullptr) {
+        p = p->src[0];
+    }
+    return p != nullptr && p->op == GGML_OP_GET_ROWS ? tsr_idx_cache_of(p->src[0]) : nullptr;
+}
+
+// The geometry of the planes of an index cache: RAW (V layout) and MEM (K layout), E = 128 each (AT-23). Probe mode: from the cache's shape.
+static bool tsr_qsa_planes(const tsr_build_env & env, bool probe, const ggml_tensor * cache, tsr_k_kv * kv, uint32_t * raw, uint32_t * mem,
+                           std::string * why) {
+    if (probe) {
+        tsr_kv_shape s;
+        if (!env.kv_probe || !env.kv_probe(cache, &s) || !s.idx) {
+            return tsr_fail(why, "index cache '%s' is not a cache_idx_k_l<n> that a Tesseract KV buffer holds", cache->name);
+        }
+        if (s.n_stream != 1) {
+            return tsr_fail(why, "index cache '%s': %u KV streams (M7: one, SW §8 R10)", cache->name, s.n_stream);
+        }
+        *raw = *mem = 0;
+        return tsr_k_kv_geom(128u, s.kv_size, env.num_ch, kv, why);
+    }
+    tsr_kv_view v;
+    if (!env.kv_view || !env.kv_view(cache, &v) || v.plane == nullptr || v.mem == nullptr) {
+        return tsr_fail(why, "index cache '%s' is not a placed index cache of a Tesseract KV buffer", cache->name);
+    }
+    if (v.t != nullptr && v.t->shape.n_stream != 1) {
+        return tsr_fail(why, "index cache '%s': %u KV streams (M7: one, SW §8 R10)", cache->name, v.t->shape.n_stream);
+    }
+    kv->E = 128u;
+    kv->C = env.num_ch;
+    kv->LG = v.plane->geom.LG;
+    kv->bytes = v.plane->bytes;
+    *raw = v.plane->base_beat();
+    *mem = v.mem->base_beat();
+    return true;
+}
+
+// The shapes of the worst graph a context of this cache can build: the probe at T = T_MAX tokens, the reserve at the longest ubatch (the form
+// of its stores does not depend on the token count), n_new up to one new pool per four cells, n_kv = the cells of the cache, G up to 8 heads.
+// A cache whose worst shape the planners refuse stays on the host (patch 0003), and no later graph is bigger.
+static bool tsr_qsa_shapes_ok(const tsr_build_env & env, const tsr_k_kv & kv, uint32_t kv_size, std::string * why) {
+    namespace q = tsr::plan::qsa;
+    const tsr_kenv ke = tsr_kenv_of(env);
+    const uint32_t n_pool_max = (kv_size + 3u) / 4u, n_pool = (n_pool_max + 1u + 63u) / 64u * 64u;
+    tsr_kd_qsa_score s{};
+    s.kraw = { 0u, 8u };
+    s.qidx = { 0u, 8u * 8u };
+    s.score = { 0u, q::score_row_lines(kv_size) };
+    s.kv = kv;
+    s.kidx_src = 0u;
+    s.pdesc_src = 0u;
+    s.newp = s.newpos = s.knorm_w = 0u;
+    s.n_new = n_pool_max;
+    s.n_dims = 64u;
+    s.n_kv = kv_size;
+    s.T = std::max<uint32_t>(1u, env.cfg.t_max);
+    s.G = 8u;
+    tsr_rec r;
+    if (!tsr_k_qsa_score(ke, s, &r, why)) {
+        return false;
+    }
+    s.pool_only = true;
+    s.T = 512u;
+    if (!tsr_k_qsa_score(ke, s, &r, why)) {
+        return false;
+    }
+    tsr_kd_qsa_select e{};
+    e.mask = { 0u, q::score_lines(kv_size) };
+    e.score = { 0u, q::score_row_lines(kv_size) };
+    e.pdesc_src = e.pool_idxs = e.pool_cells = 0u;
+    e.k = 1u;
+    e.n_kv = kv_size;
+    e.T = std::max<uint32_t>(1u, env.cfg.t_max);
+    e.n_pool = n_pool;
+    return tsr_k_qsa_select(ke, e, &r, why);
+}
+
+// supports_op for one cache and its planes: the kinds are in the image, the cache is a placed (or placeable) index cache on the device, and the
+// worst shape of a context plans.
+static bool tsr_qsa_cache_ok(const tsr_build_env & env, const ggml_tensor * cache, std::string * why) {
+    if (!tsr_kind_in_image(env.kinds, opl::K_QSA_SCORE) || !tsr_kind_in_image(env.kinds, opl::K_QSA_SELECT)) {
+        return tsr_fail(why, "kind QSA_SCORE or QSA_SELECT is not in the booted image (%s)", env.image.c_str());
+    }
+    if (cache->ne[1] <= 0 || cache->ne[1] > (int64_t) UINT32_MAX || tsr_foreign_buffer(env, cache)) {
+        return tsr_fail(why, "index cache '%s' is not in a Tesseract buffer", cache->name);
+    }
+    tsr_k_kv kv;
+    uint32_t raw = 0, mem = 0;
+    return tsr_qsa_planes(env, true, cache, &kv, &raw, &mem, why) && tsr_qsa_shapes_ok(env, kv, (uint32_t) cache->ne[1], why);
+}
+
+// supports_op for the nodes of the indexer that no record of their own runs (tsr_qsa_match names them): the stores into the index cache, the
+// gathers of its rows, the rotation of the pooled key, and the score, the top-k and the selection. The first three are the same in both forms
+// (the pool-only form keeps the pooling on the device); the other three are device nodes only for a ubatch of at most T_MAX tokens, so an
+// op of more tokens stays on the CPU. Each is accepted by its producers; the group (tsr_build_fusion) takes them at graph_compute, and one it
+// did not take cannot be lowered: the cache's planes were placed on the device because the probe said yes (patch 0003).
+static bool tsr_qsa_node_probe(const tsr_build_env & env, const ggml_tensor * node, bool * handled, std::string * why) {
+    *handled = false;
+    const ggml_tensor * cache = nullptr;
+    uint32_t T = 0;
+    bool needs_full = false;
+    switch (node->op) {
+        case GGML_OP_SET_ROWS:
+            cache = tsr_idx_cache_of(node->src[2] != nullptr ? node->src[2] : node->view_src);
+            break;
+        case GGML_OP_GET_ROWS:
+            cache = tsr_idx_cache_of(node->src[0]);
+            break;
+        case GGML_OP_ROPE:
+            if (node->src[1] == nullptr || strstr(node->src[1]->name, "new_pool_pos") == nullptr) return false;
+            cache = tsr_pool_chain_cache(node->src[0]);
+            break;
+        case GGML_OP_LIGHTNING_INDEXER:
+            cache = tsr_score_cache(node);
+            T = (uint32_t) node->ne[1];
+            needs_full = true;
+            break;
+        case GGML_OP_TOP_K:
+            cache = tsr_score_cache(node->src[0]);
+            T = (uint32_t) node->ne[1];
+            needs_full = true;
+            break;
+        case GGML_OP_TOP_K_MASK:
+            cache = tsr_score_cache(node->src[2]);
+            T = (uint32_t) node->ne[1];
+            needs_full = true;
+            break;
+        default:
+            return false;
+    }
+    if (cache == nullptr) {
+        return false;
+    }
+    *handled = true;
+    if (needs_full && !tsr_qsa_full(env, T)) {
+        return tsr_fail(why, "%s of %u tokens: the device selects for at most T_MAX = %u tokens, the CPU runs the indexer of a longer ubatch",
+                        ggml_op_desc(node), T, env.cfg.t_max);
+    }
+    if (node->op == GGML_OP_TOP_K_MASK && (node->ne[0] <= 0 || node->ne[0] > (int64_t) tsr::plan::qsa::N_KV_MAX)) {
+        return tsr_fail(why, "TOP_K_MASK of %lld cells: QSA_SELECT takes at most %u", (long long) node->ne[0], tsr::plan::qsa::N_KV_MAX);
+    }
+    return tsr_qsa_cache_ok(env, cache, why);
+}
+
+bool tsr_lower_qsa(const tsr_build_env & env, bool probe, const tsr_qsa_group & grp, tsr_rec * score, tsr_rec * sel, std::string * why) {
+    const tsr_qsa_region & r = grp.r;
+    *score = tsr_rec();
+    *sel = tsr_rec();
+    tsr_qsa_dev dev;
+    tsr_qsa_areas A;
+    const uint32_t n_pool = grp.pool_only ? 0u : r.n_pool;
+    if (probe) {
+        A.pdesc = A.score = A.mask = A.msum = 0u;
+        const tsr_qsa_layout L = tsr_qsa_layout_of(r.T, r.n_kv, n_pool, r.n_new, !grp.pool_only);
+        A.score_stride = L.score_stride;
+        A.mask_stride = L.mask_stride;
+    } else if (!env.qsa_area || !env.qsa_area(r.T, r.n_kv, n_pool, r.n_new, !grp.pool_only, &A)) {
+        return tsr_fail(why, "no device area for the indexer records (%u tokens, %u cells)", r.T, r.n_kv);
+    }
+    // The inputs the records read and the raw keys are read from the area: ggml-alloc may give their memory to another tensor once the
+    // absorbed nodes that read them have run, and the records run later (the backend copies them before the launch, tsr-qsa.h)
+    dev.addr = [&](const ggml_tensor * t, uint32_t * h) {
+        if (!probe) {
+            const ggml_tensor * mine[] = { r.new_pool_idxs, r.new_pool_pos, r.pool_cells, r.pool_idxs, r.k_raw };
+            const uint32_t to[] = { A.newp, A.newpos, A.pcells, A.pidxs, A.kraw };
+            for (int i = 0; i < 5; ++i) {
+                if (t == mine[i]) {
+                    *h = to[i];
+                    return true;
+                }
+            }
+        }
+        return tsr_addr(env, probe, t, t->name, h, nullptr);
+    };
+    if (r.k_raw->nb[1] != 4 * 128) {
+        return tsr_fail(why, "the raw keys '%s' are not dense rows of 128 values", r.k_raw->name);
+    }
+    if (!tsr_qsa_planes(env, probe, r.cache, &dev.kv, &dev.raw_plane, &dev.mem_plane, why)) {
+        return false;
+    }
+    if (probe) {
+        if (!tsr_index_input(env, true, r.k_idxs, GGML_TYPE_I64, r.T, "cell indices", &dev.kidx_src, why)) {
+            return false;
+        }
+    } else {
+        dev.kidx_src = A.kidx;
+    }
+    // the preload entries of the records alone (as in a list cut just before them): the cell indices and the descriptor
+    const uint64_t pre = ((uint64_t) opl::PRE_KVIDX_BYTES * r.T + opl::PRE_ALIGN - 1) / opl::PRE_ALIGN +
+                         ((uint64_t) (grp.pool_only ? 4u * opl::PDESC_HDR_WORDS : opl::pdesc_bytes(r.T)) + opl::PRE_ALIGN - 1) / opl::PRE_ALIGN;
+    if (pre > opl::PRE_MAX_LINES) {
+        return tsr_fail(why, "the indexer of %u tokens: its cell indices and descriptor need %llu preload lines (at most %u): use a smaller -ub", r.T,
+                        (unsigned long long) pre, opl::PRE_MAX_LINES);
+    }
+    dev.pdesc_src = A.pdesc;
+    dev.score = { A.score, A.score_stride };
+    dev.mask = { A.mask, A.mask_stride };
+    dev.pool_only = grp.pool_only;
+    return tsr_qsa_lower(tsr_kenv_of(env), r, dev, score, sel, why);
+}
+
+// The CPY record that copies the raw keys into the area, at the first absorbed node that reads them
+bool tsr_lower_qsa_kraw(const tsr_build_env & env, bool probe, const tsr_qsa_group & grp, tsr_rec * out, std::string * why) {
+    const tsr_qsa_region & r = grp.r;
+    *out = tsr_rec();
+    tsr_rows S;
+    if (!tsr_f32_rows(env, probe, r.k_raw, "raw keys", &S, why)) {
+        return false;
+    }
+    tsr_qsa_areas A;
+    if (probe) {
+        A.kraw = 0u;
+    } else if (!env.qsa_area || !env.qsa_area(r.T, r.n_kv, grp.pool_only ? 0u : r.n_pool, r.n_new, !grp.pool_only, &A)) {
+        return tsr_fail(why, "no device area for the indexer records (%u tokens, %u cells)", r.T, r.n_kv);
+    }
+    out->kind = opl::K_CPY;
+    out->n_args = opl::cpy::NARGS;
+    const opl::cpy_args w{ A.kraw, tsr::plan::qsa::ROW_LINES, S.h, S.stride, tsr::plan::qsa::ROW_LINES, (uint32_t) S.rows };
+    opl::put_args(w, out->args);
+    if (!tsr_kind_in_image(env.kinds, out->kind)) {
+        return tsr_fail(why, "kind %s is not in the booted image (%s)", tsr_kind_name(out->kind), env.image.c_str());
+    }
+    return tsr_plan_ok(env, *out, why);
+}
+
+// The groups of a graph. A pooled store that no group takes is refused with the matcher's reason (graph_compute stops there: the cache lives on
+// the device, so no other backend can take the store).
+static void tsr_qsa_find_groups(const tsr_build_env & env, const ggml_cgraph * cg, tsr_fusion * f) {
+    const int n = cg->n_nodes;
+    std::vector<char> taken((size_t) n, 0);
+    ggml_cgraph * g = const_cast<ggml_cgraph *>(cg);
+    const auto free_region = [&](const tsr_qsa_region & r, std::initializer_list<int> heads) {
+        for (int k : r.absorbed) {
+            if (std::find(heads.begin(), heads.end(), k) != heads.end()) continue;
+            if (f->into[k] >= 0 || f->with[k] >= 0 || taken[k]) return false;
+        }
+        return true;
+    };
+    if (!tsr_kind_in_image(env.kinds, opl::K_QSA_SCORE)) {
+        return;
+    }
+    // the full form: at the TOP_K_MASK of a ubatch of at most T_MAX tokens
+    if (tsr_kind_in_image(env.kinds, opl::K_QSA_SELECT)) {
+        for (int i = 0; i < n; ++i) {
+            const ggml_tensor * node = cg->nodes[i];
+            if (node->op != GGML_OP_TOP_K_MASK || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !tsr_qsa_full(env, (uint32_t) node->ne[1])) {
+                continue;
+            }
+            tsr_qsa_group grp;
+            std::string why;
+            if (!tsr_qsa_match(g, i, &grp.r, &why)) {
+                f->qsa_refused.push_back({ i, why });
+                continue;
+            }
+            int li = -1;
+            for (int k : grp.r.absorbed) {
+                if (cg->nodes[k]->op == GGML_OP_LIGHTNING_INDEXER) li = k;
+            }
+            if (li < 0 || !free_region(grp.r, { li, i })) {
+                f->qsa_refused.push_back({ i, "a node of the region belongs to another group" });
+                continue;
+            }
+            grp.head_score = li;
+            grp.head_sel = i;
+            for (int k : grp.r.absorbed) {         // the first absorbed node that reads the raw keys (graph order)
+                if (grp.kraw_at < 0 && (cg->nodes[k]->src[0] == grp.r.k_raw || cg->nodes[k]->src[1] == grp.r.k_raw)) grp.kraw_at = k;
+            }
+            tsr_rec a, b;
+            if (grp.kraw_at < 0 || !tsr_lower_qsa(env, true, grp, &a, &b, &why)) {
+                if (grp.kraw_at < 0) why = "no node of the region reads the raw keys";
+                f->qsa_refused.push_back({ i, why });
+                continue;
+            }
+            const int32_t gi = (int32_t) f->qsas.size();
+            f->qsa_score_of[li] = f->qsa_sel_of[i] = gi;
+            f->qsa_kraw_of[grp.kraw_at] = gi;
+            for (int k : grp.r.absorbed) {
+                taken[k] = 1;
+                if (k != li && k != i) f->into[k] = i;
+            }
+            f->qsas.push_back(std::move(grp));
+            f->n_pairs++;
+        }
+    }
+    // the pool-only form: at a pooled store no full group took, in a ubatch of more tokens than T_MAX
+    for (int i = 0; i < n; ++i) {
+        const ggml_tensor * node = cg->nodes[i];
+        if (node->op != GGML_OP_SET_ROWS || node->view_src == nullptr || node->view_offs != 136 || taken[i] || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            tsr_idx_cache_of(node->view_src) == nullptr) {
+            continue;
+        }
+        tsr_qsa_group grp;
+        std::string why;
+        if (!tsr_qsa_match_pool(g, i, &grp.r, &why)) {
+            f->qsa_refused.push_back({ i, why });
+            continue;
+        }
+        if (tsr_qsa_full(env, grp.r.T)) {
+            f->qsa_refused.push_back({ i, "the layer's TOP_K_MASK did not form a group" });
+            continue;
+        }
+        if (!free_region(grp.r, { i })) {
+            f->qsa_refused.push_back({ i, "a node of the region belongs to another group" });
+            continue;
+        }
+        grp.pool_only = true;
+        grp.head_score = i;
+        for (int k : grp.r.absorbed) {
+            if (grp.kraw_at < 0 && (cg->nodes[k]->src[0] == grp.r.k_raw || cg->nodes[k]->src[1] == grp.r.k_raw)) grp.kraw_at = k;
+        }
+        if (grp.kraw_at < 0) {
+            f->qsa_refused.push_back({ i, "no node of the region reads the raw keys" });
+            continue;
+        }
+        tsr_rec a, b;
+        if (!tsr_lower_qsa(env, true, grp, &a, &b, &why)) {
+            f->qsa_refused.push_back({ i, why });
+            continue;
+        }
+        const int32_t gi = (int32_t) f->qsas.size();
+        f->qsa_score_of[i] = gi;
+        f->qsa_kraw_of[grp.kraw_at] = gi;
+        for (int k : grp.r.absorbed) {
+            taken[k] = 1;
+            if (k != i) f->into[k] = i;
+        }
+        f->qsas.push_back(std::move(grp));
+        f->n_pairs++;
+    }
+    // the pooled keys the CPU's indexer reads: the GET_ROWS of the cache's pooled half (byte 136) that no full group absorbed (it may lie in another
+    // split than the stores; the stores of an earlier split have run). The host fills its result after the launch.
+    for (int j = 0; j < n; ++j) {
+        const ggml_tensor * x = cg->nodes[j];
+        if (x->op == GGML_OP_GET_ROWS && !taken[j] && (x->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && x->src[0] != nullptr && x->src[0]->view_src != nullptr &&
+            x->src[0]->view_offs == 136 && tsr_idx_cache_of(x->src[0]) != nullptr) {
+            f->qsa_gathers.push_back(j);
+        }
+    }
+}
+
 bool tsr_lower_m7(const tsr_build_env & env, bool probe, const ggml_tensor * node, const ggml_tensor * fused, tsr_rec * out,
                   std::string * why) {
     *out = tsr_rec();
@@ -2440,6 +2844,18 @@ bool tsr_lower_m7(const tsr_build_env & env, bool probe, const ggml_tensor * nod
         if (handled) {
             return tsr_fail(why, "op %s belongs to a PLE gate chain that did not fuse into one record (the graph differs from llama.cpp's "
                                  "build_ple: docs/design/06-software-verification.md SW-123)", ggml_op_desc(node));
+        }
+    }
+    {                                             // the nodes of a k-pool layer's indexer that no record of their own runs (SW-125, SW-126)
+        bool handled = false;
+        std::string ignore;
+        const bool r = tsr_qsa_node_probe(env, node, &handled, probe ? why : &ignore);
+        if (handled && probe) {
+            return r;
+        }
+        if (handled) {
+            return tsr_fail(why, "op %s ('%s') belongs to the indexer of a k-pool layer that did not form a QSA group (the graph differs from "
+                                 "llama.cpp's build_qsa_sel: docs/design/06-software-verification.md SW-125)", ggml_op_desc(node), node->name);
         }
     }
     switch (node->op) {
@@ -4026,6 +4442,9 @@ tsr_fusion tsr_build_fusion(const tsr_build_env & env, const ggml_cgraph * cg) {
     f.hc_mix_of.assign(n, -1);
     f.hc_post_of.assign(n, -1);
     f.ple_of.assign(n, -1);
+    f.qsa_score_of.assign(n, -1);
+    f.qsa_sel_of.assign(n, -1);
+    f.qsa_kraw_of.assign(n, -1);
     for (int i = 0; i < n; ++i) {            // the Qwen4 groups (tsr_hc_mix_match, tsr_hc_post_match, tsr_ple_gate_match): before the pairs, which skip members
         const auto free_of = [&](std::initializer_list<int> m) {
             for (int k : m) {
@@ -4074,6 +4493,7 @@ tsr_fusion tsr_build_fusion(const tsr_build_env & env, const ggml_cgraph * cg) {
             f.n_pairs++;
         }
     }
+    tsr_qsa_find_groups(env, cg, &f);         // the indexer of the k-pool layers (SW-125): before the pairs, which skip members
     for (int i = 0; i < n; ++i) {
         const ggml_tensor * node = cg->nodes[i];
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || f.into[i] >= 0 || f.conv_concat[i] >= 0 ||

@@ -77,6 +77,8 @@
 #include "tsr-kvbuf.h"
 #include "tsr-msum.h"
 #include "tsr-opl.h"
+#include "tsr-qsa-match.h"
+#include "tsr-qsa.h"
 #include "tsr-rec.h"
 
 // An expert weight tensor as MUL_MAT_ID addresses it (SW-60): the device format, the W_OFF of expert 0 and the
@@ -92,6 +94,17 @@ struct tsr_moe_w {
 struct tsr_tloc {
     uint32_t ch = 0;
     uint64_t off = 0;     // channel byte offset
+};
+
+// The device area of the QSA records, as handles (tsr-qsa.h tsr_qsa_layout_of): the scores, the f32 mask, the descriptor and the mask summary
+// (the same for every layer of a graph), and the lines between two rows of the scores and of the mask.
+struct tsr_qsa_areas {
+    uint32_t score = tsr::opl::HANDLE_NONE, mask = tsr::opl::HANDLE_NONE, pdesc = tsr::opl::HANDLE_NONE, msum = tsr::opl::HANDLE_NONE;
+    uint32_t kidx = tsr::opl::HANDLE_NONE, newp = tsr::opl::HANDLE_NONE, newpos = tsr::opl::HANDLE_NONE, pcells = tsr::opl::HANDLE_NONE;
+    uint32_t pidxs = tsr::opl::HANDLE_NONE, kraw = tsr::opl::HANDLE_NONE;
+    uint32_t score_stride = 0, mask_stride = 0;
+    uint32_t ch = 0;
+    tsr_qsa_layout layout;
 };
 
 struct tsr_build_env {
@@ -135,6 +148,9 @@ struct tsr_build_env {
     // op sequence use it at a time: its users write it, read it back and are done before the next user starts (SW-76).
     // False when the device has no room for it.
     std::function<bool(uint64_t bytes, tsr_tloc *)> scratch;
+    // Build mode: the handles of the device area of the indexer records (QSA_SCORE, QSA_SELECT) of a graph with T tokens and n_kv cells,
+    // the layout tsr_qsa_layout_of puts there. False when the area is not there or too small.
+    std::function<bool(uint32_t T, uint32_t n_kv, uint32_t n_pool, uint32_t n_new, bool full, tsr_qsa_areas *)> qsa_area;
     // The PLE convolution group (SW-120) writes its result into its last node's tensor directly, or through the device scratch and
     // a CPY when that tensor overlaps the window the record reads (ggml-alloc has freed the window by then). TSR_PLE_CONV_HOP=1
     // takes the second form always (a test of it).
@@ -381,6 +397,37 @@ bool tsr_lower_hc_post(const tsr_build_env & env, bool probe, const ggml_cgraph 
 bool tsr_lower_ple_gate(const tsr_build_env & env, bool probe, const ggml_cgraph * cg, const tsr_ple_gate_group & g, tsr_rec * out,
                         std::string * why);
 
+// The indexer of a Qwen4 sparse-attention layer (SW-124 to SW-126). Full form (a ubatch of at most T_MAX tokens): the raw store, the pooling, the
+// pooled store, the score and the selection are two records, QSA_SCORE at the LIGHTNING_INDEXER node and QSA_SELECT at the TOP_K_MASK node, and the
+// FLASH_ATTN that reads the selection takes the mask summary of the layer's descriptor. Pool-only form (more tokens: the selection runs on the CPU):
+// the stores and the pooling are one QSA_SCORE record at the pooled store, and the GET_ROWS of the pooled keys, which the CPU's indexer reads, is
+// filled by the host after the launch (tsr_fusion::qsa_gathers). The members are the nodes of the matched region (tsr_qsa_match).
+struct tsr_qsa_group {
+    bool pool_only = false;
+    tsr_qsa_region r;
+    int kraw_at = -1;          // the absorbed node that first reads the raw keys: a CPY record copies them into the area there
+    int head_score = -1;       // the node at which QSA_SCORE is emitted
+    int head_sel = -1;         // the node at which QSA_SELECT is emitted (full form)
+};
+// The inputs of the full form's records of a graph that the backend reads before every launch to make the descriptor and the mask summary (tsr-qsa.h
+// tsr_qsa_build): llama.cpp's pool lists and mask, and the positions of the new pools when the pooled key is rotated with IMROPE (the device rotates
+// with section 0 only, so the sections 0 to 2 of every position must be equal). The layers share them.
+struct tsr_qsa_set {
+    bool full = true;                                   // the full form (every list below) or the stores alone (kidx, newp and newpos only)
+    const ggml_tensor * pool_cells = nullptr, * pool_idxs = nullptr, * pool_mask = nullptr, * tail_idxs = nullptr;
+    const ggml_tensor * new_pool_pos = nullptr;         // IMROPE only: the positions to check
+    const ggml_tensor * pos = nullptr, * new_pool_idxs = nullptr, * k_idxs = nullptr, * cache = nullptr;   // the positions, the lists of the new pools, the cells of the tokens
+    uint32_t T = 0, n_kv = 0, n_pool = 0, n_new = 0, K = 0;
+};
+tsr_qsa_set tsr_qsa_set_of(const tsr_qsa_region & r, bool full);
+// Whether a ubatch of T tokens takes the full form (the device selects) or the pool-only form: T <= T_MAX. QSA_SCORE scores one query row per token in
+// a ring block, the descriptor and the mask summary of every row are preload entries (SW §7.5).
+bool tsr_qsa_full(const tsr_build_env & env, uint32_t T);
+// The records of a group. probe: supports_op's question (handles 0). The second record is left empty in the pool-only form.
+bool tsr_lower_qsa(const tsr_build_env & env, bool probe, const tsr_qsa_group & g, tsr_rec * score, tsr_rec * sel, std::string * why);
+// The CPY record that copies the raw keys of the group into the area (emitted at group.kraw_at: ggml-alloc may reuse their memory before the records run)
+bool tsr_lower_qsa_kraw(const tsr_build_env & env, bool probe, const tsr_qsa_group & g, tsr_rec * out, std::string * why);
+
 struct tsr_fusion {
     std::vector<int32_t> with, into, softcap_mid, softcap_tail;
     // The Qwen4 groups, by the index of the head node (the DSV4_HC_PRE, the DSV4_HC_POST, the last MUL of the gate): -1 for none; the members have
@@ -389,6 +436,13 @@ struct tsr_fusion {
     std::vector<tsr_hc_mix_group> hc_mixes;
     std::vector<tsr_hc_post_group> hc_posts;
     std::vector<tsr_ple_gate_group> ples;
+    // The indexer groups (tsr_qsa_group), by the index of the node at which a record is emitted (-1 for none; both heads of a full group name it)
+    std::vector<int32_t> qsa_score_of, qsa_sel_of, qsa_kraw_of;
+    std::vector<tsr_qsa_group> qsas;
+    // The GET_ROWS nodes of pooled keys of an index cache that no full group absorbed (the CPU's indexer reads their results): the host fills them after the launch
+    std::vector<int32_t> qsa_gathers;
+    // A pooled store of an index cache that no group took (the indexer's graph is not what the matcher knows): its node and why
+    std::vector<std::pair<int, std::string>> qsa_refused;
     // SW-97: the structure of a logit soft cap behind the MUL_MAT i (SCALE, TANH, SCALE: tsr_softcap_shape, each node free to move
     // to the MUL_MAT's position), whether or not the image has the fused kind: a head stored in row blocks lowers the chain per
     // block. -1 for none. softcap_mid / softcap_tail above are set only when the image has MUL_MAT_SOFTCAP.

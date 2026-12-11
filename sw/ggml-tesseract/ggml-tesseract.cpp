@@ -337,8 +337,14 @@ struct tsr_plan_list {
     uint64_t prof_plan = 0;                // TSR_DUMP_PLAN: the plan this list belongs to (0: none) and its index there
     int32_t  prof_list = -1;
 };
+// The GET_ROWS of the pooled keys of a layer whose selection runs on the CPU: the host fills its result after the launch.
+struct tsr_qsa_gather {
+    const ggml_tensor * node = nullptr, * cache = nullptr, * cells = nullptr;
+};
 struct tsr_plan {
     std::vector<tsr_plan_list> lists;
+    std::vector<tsr_qsa_set> qsa_sets;           // the descriptors to make before each launch of the plan
+    std::vector<tsr_qsa_gather> qsa_gathers;     // the pooled keys to gather after it
     std::vector<const ggml_tensor *> fa_nodes;   // re-registered as mask readers on every reuse
     std::vector<tsr_msum_ref> fa_refs;           // the words the lists carry
     std::vector<tsr_gdn_cell> gdn_cells;         // the state gathers of GATED_DELTA_NET nodes and what the build decided (SW-82)
@@ -413,6 +419,10 @@ struct tsr_device {
     // the top of IO before a graph is lowered (tsr_sink_prepare). A window that was replaced stays reserved: cached plans name it.
     uint32_t sink_ch = 0;
     uint64_t sink_off = 0, sink_size = 0;
+    // The area of the indexer records (QSA_SCORE, QSA_SELECT; tsr-qsa.h tsr_qsa_layout_of): taken before a graph that has such records is
+    // lowered (tsr_qsa_prepare), replaced by a larger one when needed (the plans are then rebuilt); a replaced window stays reserved.
+    uint32_t qsa_ch = 0;
+    uint64_t qsa_off = 0, qsa_size = 0;
     // SW-115: the snapshot slots of the replay GATED_DELTA_NET layers. One window of the device (grown by a new, larger one that
     // replaces it: every slot is then lost and the plans are rebuilt) holds n_pend states per state cache tensor, assigned in
     // order of first use. `snap_use` of the launch is decided before the graph is keyed. TSR_GDN_SNAP=0 turns the slots off.
@@ -1867,6 +1877,24 @@ static void tsr_msum_on_write(tsr_device * d, tsr_buffer_ctx * b, const ggml_ten
     if (m == nullptr) {
         return tsr_mask_store(d).nomask((uint32_t) q->ne[1], (uint32_t) k->ne[1]);
     }
+    if (m->view_src != nullptr && m->view_src->op == GGML_OP_TOP_K_MASK && k->ne[2] > 0 && m->ne[0] > 0 && m->ne[1] > 0) {
+        // the selection of a k-pool layer's indexer (qwen4exp): QSA_SELECT writes its f32 mask and the backend its descriptor and mask summary before every
+        // launch, into the one area of the graph (tsr_qsa_produce); both are the same for every layer, only the mask's contents differ and the records
+        // order the layers by the area's hazards
+        const tsr_qsa_layout L = tsr_qsa_layout_of((uint32_t) m->ne[1], (uint32_t) m->ne[0], 0u, 0u, true);      // the offsets of these parts do not depend on the pools
+        if (L.msum_off + L.msum_bytes > d->qsa_size) {
+            return tsr_msum_ref();
+        }
+        tsr_msum_ref ref;
+        ref.valid = true;
+        ref.n_q = (uint32_t) m->ne[1];
+        ref.n_kv = (uint32_t) m->ne[0];
+        ref.msum_handle = tsr_dram_handle(d->qsa_ch, d->qsa_off + L.msum_off);
+        ref.mask_handle = tsr_dram_handle(d->qsa_ch, d->qsa_off + L.mask_off);
+        ref.msum_range = { d->qsa_ch, d->qsa_off + L.msum_off, d->qsa_off + L.msum_off + L.msum_bytes };
+        ref.copy_range = { d->qsa_ch, d->qsa_off + L.mask_off, d->qsa_off + L.mask_off + L.mask_bytes };
+        return ref;
+    }
     if (m->view_src != nullptr || m->data == nullptr || k->ne[2] <= 0) {
         return tsr_msum_ref();
     }
@@ -3295,6 +3323,191 @@ static bool tsr_read_i32(tsr_device * d, const ggml_tensor * t, std::vector<int3
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------
+// SW-125, SW-126: the indexer of a k-pool layer (Qwen4). The records QSA_SCORE and QSA_SELECT read a descriptor of the ubatch's pools (which
+// the records' preload copies at the launch) and QSA_SELECT writes the f32 mask FLASH_ATTN reads; the backend makes the descriptor and the mask
+// summary of FLASH_ATTN from llama.cpp's inputs (tsr_qsa_build) before every launch of the graph, into one area of the device that all the
+// layers share (tsr-qsa.h tsr_qsa_layout_of).
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+// The bytes the indexer records of a graph need (0: none): the full form at a TOP_K_MASK of at most T_MAX tokens, the stores alone at a raw
+// store of any token count.
+static uint64_t tsr_graph_qsa_bytes(const tsr_device * d, const ggml_cgraph * cg) {
+    uint64_t need = 0;
+    int64_t n_new = 0;                       // the new pools of the graph (the pooled stores' rows)
+    for (int i = 0; i < cg->n_nodes; ++i) {
+        const ggml_tensor * n = cg->nodes[i];
+        if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && n->op == GGML_OP_SET_ROWS && n->view_src != nullptr && n->view_offs == 136 && n->src[0] != nullptr &&
+            strncmp(n->view_src->name, "cache_idx_k_l", 13) == 0) {
+            n_new = std::max<int64_t>(n_new, n->src[0]->ne[1]);
+        }
+    }
+    if (n_new <= 0 || n_new >= (1ll << 24)) {
+        return 0;
+    }
+    for (int i = 0; i < cg->n_nodes; ++i) {
+        const ggml_tensor * n = cg->nodes[i];
+        if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        if (n->op == GGML_OP_TOP_K_MASK && n->ne[0] > 0 && n->ne[0] < (1ll << 24) && n->ne[1] > 0 && n->ne[1] <= (int64_t) d->cfg.t_max && n->src[3] != nullptr &&
+            n->src[3]->ne[1] > 0 && n->src[3]->ne[1] < (1ll << 24)) {
+            need = std::max(need, tsr_qsa_layout_of((uint32_t) n->ne[1], (uint32_t) n->ne[0], (uint32_t) n->src[3]->ne[1], (uint32_t) n_new, true).total);
+        } else if (n->op == GGML_OP_SET_ROWS && n->view_src != nullptr && n->view_offs == 0 && n->src[1] != nullptr && n->src[1]->ne[0] > 0 &&
+                   n->src[1]->ne[0] < (1ll << 20) && strncmp(n->view_src->name, "cache_idx_k_l", 13) == 0) {
+            need = std::max(need, tsr_qsa_layout_of((uint32_t) n->src[1]->ne[0], 1u, 0u, (uint32_t) n_new, false).total);
+        }
+    }
+    return need;
+}
+
+// The area of at least `bytes` bytes. A larger one replaces it and bumps the placement epoch (the cached plans name the old one). Called before a
+// graph is keyed and lowered. Callers hold dev->mtx.
+static bool tsr_qsa_prepare(tsr_device * d, uint64_t bytes) {
+    if (bytes <= d->qsa_size) {
+        return true;
+    }
+    const uint64_t want = tsr_pad(std::max<uint64_t>({ bytes, 2 * d->qsa_size, 1ull << 20 }), 1ull << 16);
+    uint64_t off = 0;
+    uint32_t ch = 0;
+    if (!tsr_take_top_window(d, want, &ch, &off)) {
+        return false;
+    }
+    d->qsa_ch = ch;
+    d->qsa_off = off;
+    d->qsa_size = want;
+    d->plan_epoch++;
+    TSR_DBG(1, "indexer area: %.2f MiB at ch%u+0x%09" PRIx64 "\n", tsr_mib(want), ch, off);
+    return true;
+}
+
+// The bytes of a tensor of this device's compute buffers or of a host buffer, as the next launch sees them.
+static bool tsr_read_tensor(tsr_device * d, const ggml_tensor * t, void * out, size_t n) {
+    ggml_backend_buffer_t gb = t->buffer;
+    if (gb == nullptr || t->data == nullptr || t->view_src != nullptr || ggml_nbytes(t) < n) {
+        return false;
+    }
+    if (!tsr_is_our_buffer(d, gb)) {
+        if (!ggml_backend_buffer_is_host(gb)) {
+            return false;
+        }
+        memcpy(out, t->data, n);
+        return true;
+    }
+    tsr_buffer_ctx * b = tsr_buf(gb);
+    const uint64_t addr = tsr_vaddr(t->data);
+    if (b->mode == tsr_bmode::LINEAR) {
+        tsr_read(d, b->ch, b->io_off + (addr - b->base), out, n);
+    } else if (b->mode == tsr_bmode::HOSTED) {
+        memcpy(out, b->host + (addr - b->base), n);
+    } else {
+        return false;
+    }
+    return true;
+}
+
+// The descriptor and the mask summary of this ubatch, from the inputs llama.cpp wrote (the layers share them), into the area. A ubatch the device
+// cannot take (a row of pool_mask that is not one run, a cell outside the cache, positions of an image) stops the process: the cache lives on the
+// device, so no other backend can run the layer's stores.
+static void tsr_qsa_produce(tsr_device * d, const tsr_qsa_set & s) {
+    const tsr_qsa_layout L = tsr_qsa_layout_of(s.T, s.n_kv, s.full ? s.n_pool : 0u, s.n_new, s.full);
+    // the copies of the inputs the records read (tsr-qsa.h): the cells of the tokens, the lists of the new pools and their positions, and the
+    // pool lists of the selection
+    std::vector<int64_t> kidx((size_t) s.T);
+    std::vector<int32_t> newp(4ull * s.n_new), newpos((size_t) s.n_new), cells(s.full ? s.n_pool : 0), idxs(s.full ? 4ull * s.n_pool : 0), tail(s.full ? 3ull * s.T : 0), npos;
+    std::vector<uint16_t> mask(s.full ? (size_t) s.n_pool * s.T : 0);
+    bool ok = tsr_read_tensor(d, s.k_idxs, kidx.data(), kidx.size() * 8) && tsr_read_tensor(d, s.new_pool_idxs, newp.data(), newp.size() * 4) &&
+              tsr_read_tensor(d, s.pos, newpos.data(), newpos.size() * 4);
+    if (ok && s.full) {
+        ok = tsr_read_tensor(d, s.pool_cells, cells.data(), cells.size() * 4) && tsr_read_tensor(d, s.pool_idxs, idxs.data(), idxs.size() * 4) &&
+             tsr_read_tensor(d, s.pool_mask, mask.data(), mask.size() * 2) && tsr_read_tensor(d, s.tail_idxs, tail.data(), tail.size() * 4);
+    }
+    if (ok && s.new_pool_pos != nullptr) {
+        npos.resize(4ull * s.n_new);
+        ok = tsr_read_tensor(d, s.new_pool_pos, npos.data(), npos.size() * 4);
+    }
+    if (ok) {
+        const uint64_t base = d->qsa_off;
+        tsr_write(d, d->qsa_ch, base + L.kidx_off, kidx.data(), kidx.size() * 8);
+        tsr_write(d, d->qsa_ch, base + L.newp_off, newp.data(), newp.size() * 4);
+        tsr_write(d, d->qsa_ch, base + L.newpos_off, newpos.data(), newpos.size() * 4);
+        if (s.full) {
+            tsr_write(d, d->qsa_ch, base + L.pcells_off, cells.data(), cells.size() * 4);
+            tsr_write(d, d->qsa_ch, base + L.pidxs_off, idxs.data(), idxs.size() * 4);
+        }
+    }
+    if (!s.full) {
+        if (!ok) {
+            GGML_ABORT("tesseract: the inputs of the stores into the index cache of a k-pool layer cannot be read from their buffers; keep the indexer on "
+                       "the CPU with TSR_KINDS=all,-QSA_SCORE");
+        }
+        return;
+    }
+    if (!ok) {
+        GGML_ABORT("tesseract: the inputs of the indexer of a k-pool layer (the pool lists, the mask, the new pools' positions) cannot be read from "
+                   "their buffers; keep the indexer on the CPU with TSR_KINDS=all,-QSA_SCORE");
+    }
+    tsr_qsa_inputs in;
+    in.n_kv = s.n_kv;
+    in.n_pool = s.n_pool;
+    in.n_tokens = s.T;
+    in.k = s.K;
+    in.pool_cells = cells.data();
+    in.pool_idxs = idxs.data();
+    in.pool_mask = mask.data();
+    in.tail_idxs = tail.data();
+    in.new_pool_pos = npos.empty() ? nullptr : npos.data();
+    in.n_new = s.n_new;
+    tsr_qsa_desc desc;
+    std::string why;
+    if (!tsr_qsa_build(in, tsr_dram_handle(d->qsa_ch, d->qsa_off + L.mask_off), &desc, &why)) {
+        GGML_ABORT("tesseract: the indexer of a k-pool layer cannot run this ubatch on the device: %s (the device takes a sequence that grew from an empty "
+                   "cache, or several sequences whose pools interleave, and text positions; keep the indexer on the CPU with TSR_KINDS=all,-QSA_SCORE)",
+                   why.c_str());
+    }
+    if (tsr_debug_level() >= 2) {
+        for (size_t t = 0; t < desc.rows.size() && t < 4; ++t) {
+            const tsr_qsa_row & r = desc.rows[t];
+            fprintf(stderr, "[tesseract] indexer row %zu: %s p0 %u nv %u a %u n_tail %u, mask %d, all_linear %d\n", t, r.linear ? "linear" : "general", r.p0, r.nv, r.a,
+                    r.n_tail, (int) desc.mask, (int) desc.all_linear);
+        }
+    }
+    tsr_write(d, d->qsa_ch, d->qsa_off + L.pdesc_off, desc.words.data(), desc.words.size() * 4);
+    tsr_write(d, d->qsa_ch, d->qsa_off + L.msum_off, desc.msum.data(), desc.msum.size() * 4);
+}
+
+// The GET_ROWS of the pooled keys of a layer whose selection runs on the CPU: the CPU's indexer reads its result, and the device holds the
+// pooled keys in the planes of the index cache (QSA_SCORE wrote the new ones). The host reads the cache back (the planes as ggml's q8_0 rows,
+// AT §4.6) and gathers the rows of the pool cells.
+static const ggml_tensor * tsr_base_tensor(const ggml_tensor * t) {
+    return t->view_src != nullptr ? t->view_src : t;
+}
+static void tsr_qsa_gather_run(tsr_device * d, const tsr_qsa_gather & t) {
+    const ggml_tensor * cache = t.cache;
+    tsr_buffer_ctx * b = tsr_buf(cache->buffer);
+    const int64_t n_pool = t.node->ne[1], kv_size = cache->ne[1];
+    std::vector<int32_t> cells((size_t) n_pool);
+    tsr_tloc dst;
+    if (b->mode != tsr_bmode::KV || !b->kv || t.node->ne[0] != 128 || t.node->type != GGML_TYPE_F32 || !tsr_read_tensor(d, t.cells, cells.data(), cells.size() * 4) ||
+        !tsr_tensor_loc(d, t.node, &dst)) {
+        GGML_ABORT("tesseract: the pooled keys '%s' of a layer whose selection runs on the CPU cannot be gathered from the index cache '%s'", t.node->name,
+                   cache->name);
+    }
+    std::vector<uint8_t> rows((size_t) ggml_nbytes(cache));
+    b->kv->get(tsr_vaddr(cache->data), rows.data(), rows.size());
+    const size_t row_b = (size_t) cache->nb[1], half = row_b / 2;
+    std::vector<float> out((size_t) 128 * (size_t) n_pool, 0.0f);
+    const ggml_type_traits * tr = ggml_get_type_traits(GGML_TYPE_Q8_0);
+    for (int64_t p = 0; p < n_pool; ++p) {
+        const int32_t c = cells[(size_t) p];
+        if (c >= 0 && c < kv_size) {
+            tr->to_float(rows.data() + (size_t) c * row_b + half, out.data() + (size_t) 128 * p, 128);
+        }
+    }
+    tsr_write(d, dst.ch, dst.off, out.data(), out.size() * 4);
+}
+
+
 static tsr_build_env tsr_env_of(tsr_device * d) {
     if (!d->m7cfg_ok) {
         d->m7cfg = tsr_plan_cfg_m7(d);   // one CFG3 read per device
@@ -3321,6 +3534,29 @@ static tsr_build_env tsr_env_of(tsr_device * d) {
     e.moe_w_probe = [d](const ggml_tensor * w) { return tsr_moe_weight_ok(d, w); };
     e.scratch = [d](uint64_t bytes, tsr_tloc * l) { return tsr_scratch_window(d, bytes, l); };
     e.read_i32 = [d](const ggml_tensor * t, std::vector<int32_t> * v) { return tsr_read_i32(d, t, v); };
+    e.qsa_area = [d](uint32_t T, uint32_t n_kv, uint32_t n_pool, uint32_t n_new, bool full, tsr_qsa_areas * a) {
+        const tsr_qsa_layout L = tsr_qsa_layout_of(T, n_kv, n_pool, n_new, full);
+        if (L.total > d->qsa_size) {
+            return false;
+        }
+        const auto h = [&](uint64_t o) { return tsr_dram_handle(d->qsa_ch, d->qsa_off + o); };
+        *a = tsr_qsa_areas();
+        a->layout = L;
+        a->ch = d->qsa_ch;
+        a->pdesc = h(L.pdesc_off);
+        a->score = full ? h(L.score_off) : a->pdesc;
+        a->mask = full ? h(L.mask_off) : a->pdesc;
+        a->msum = full ? h(L.msum_off) : a->pdesc;
+        a->kidx = h(L.kidx_off);
+        a->newp = h(L.newp_off);
+        a->newpos = h(L.newpos_off);
+        a->pcells = full ? h(L.pcells_off) : a->kidx;
+        a->pidxs = full ? h(L.pidxs_off) : a->kidx;
+        a->kraw = h(L.kraw_off);
+        a->score_stride = L.score_stride;
+        a->mask_stride = L.mask_stride;
+        return true;
+    };
     e.sink = [d](uint64_t bytes, tsr_tloc * l) {
         if (bytes > d->sink_size) {
             return false;
@@ -3880,6 +4116,28 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
     g.env.snap_use = snap_use;
     g.fusion = tsr_build_fusion(g.env, cgraph);
     d->build_dynamic = false;
+    if (!g.fusion.qsa_refused.empty()) {
+        const auto & r = g.fusion.qsa_refused[0];
+        GGML_ABORT("tesseract: the indexer of a k-pool layer (node '%s') cannot run on the device: %s (the cache of the layer lives on the device; "
+                   "keep the indexer on the CPU with TSR_KINDS=all,-QSA_SCORE)", cgraph->nodes[r.first]->name, r.second.c_str());
+    }
+    for (const tsr_qsa_group & q : g.fusion.qsas) {          // SW-125: the sets of inputs (the layers share them) and the pooled keys the host gathers
+        const tsr_qsa_set set = tsr_qsa_set_of(q.r, !q.pool_only);
+        bool known = false;
+        for (const tsr_qsa_set & o : g.plan.qsa_sets) {
+            known = known || (o.k_idxs == set.k_idxs && o.new_pool_idxs == set.new_pool_idxs && o.full == set.full && o.pool_mask == set.pool_mask);
+        }
+        if (!known) {
+            g.plan.qsa_sets.push_back(set);
+        }
+    }
+    for (int j : g.fusion.qsa_gathers) {
+        const ggml_tensor * x = cgraph->nodes[j];
+        g.plan.qsa_gathers.push_back({ x, tsr_base_tensor(x->src[0]), x->src[1] });
+    }
+    for (const tsr_qsa_set & q : g.plan.qsa_sets) {         // before any launch of the graph
+        tsr_qsa_produce(d, q);
+    }
     std::vector<char> absorbed(cgraph->n_nodes, 0);
     std::vector<int32_t> host_of(cgraph->n_nodes, -1);    // TSR_DUMP_PLAN: the node whose record carries an absorbed node
     std::vector<int32_t> window_of(cgraph->n_nodes, -1);   // a CONCAT of an SSM_CONV group: that SSM_CONV
@@ -3902,6 +4160,19 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
             absorbed[(size_t) m] = 1;
             host_of[(size_t) m] = i;
         }
+    }
+    for (const tsr_qsa_group & q : g.fusion.qsas) {      // SW-125: the nodes of an indexer region run in its records, at the heads
+        const int head = q.pool_only ? q.head_score : q.head_sel;
+        for (int m : q.r.absorbed) {
+            absorbed[(size_t) m] = 1;
+            host_of[(size_t) m] = head;
+        }
+        absorbed[(size_t) q.head_score] = 0;
+        if (q.head_sel >= 0) absorbed[(size_t) q.head_sel] = 0;
+    }
+    for (int j : g.fusion.qsa_gathers) {
+        absorbed[(size_t) j] = 1;                            // the host fills its result after the launch (tsr_qsa_gather_run)
+        host_of[(size_t) j] = j;
     }
     for (int i = 0; i < cgraph->n_nodes; i++) {          // the state gather and the state CPY of a GATED_DELTA_NET on its cache cell
         const tsr_gdn_cell & c = g.fusion.gdn_cell[(size_t) i];
@@ -4016,6 +4287,15 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
             a_next++;
         }
         seg.cur_node = i;
+        if (g.fusion.qsa_kraw_of[i] >= 0 && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {      // SW-125: the raw keys into the area, before their memory is reused
+            tsr_rec r;
+            std::string why;
+            if (!tsr_lower_qsa_kraw(g.env, false, g.fusion.qsas[(size_t) g.fusion.qsa_kraw_of[i]], &r, &why)) {
+                GGML_ABORT("tesseract: the raw keys of the indexer group at '%s' cannot be copied on the device: %s", node->name, why.c_str());
+            }
+            tsr_seg_add_rec(d, seg, r, std::string(node->name) + " (QSA raw keys)", nullptr, true);
+            TSR_DBG(1, "%-11s %-32s\n", "CPY", node->name);
+        }
         if (window_of[i] >= 0 && (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) {
             tsr_rec recs[2];
             uint32_t nr = 0;
@@ -4162,6 +4442,19 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
             TSR_DBG(1, "%-11s %-32s (%s, %zu record(s))\n", tsr_kind_name(r.kind), node->name, gc.in_place ? "state in place" : "state group",
                     1 + r.more.size());
             tsr_dump_node(d, seg, node);
+            continue;
+        }
+        if (g.fusion.qsa_score_of[i] >= 0 || g.fusion.qsa_sel_of[i] >= 0) {       // SW-125, SW-126: the records of an indexer group
+            const bool is_sel = g.fusion.qsa_sel_of[i] >= 0;
+            const tsr_qsa_group & q = g.fusion.qsas[(size_t) (is_sel ? g.fusion.qsa_sel_of[i] : g.fusion.qsa_score_of[i])];
+            tsr_rec a, b;
+            std::string why;
+            if (!tsr_lower_qsa(g.env, false, q, &a, &b, &why)) {
+                GGML_ABORT("tesseract: the indexer group at '%s' cannot run on the device: %s", node->name, why.c_str());
+            }
+            const char * what = is_sel ? "QSA_SELECT" : q.pool_only ? "QSA_SCORE (stores)" : "QSA_SCORE";
+            tsr_seg_add_rec(d, seg, is_sel ? b : a, std::string(node->name) + " (" + what + ")", nullptr, true);
+            TSR_DBG(1, "%-11s %-32s\n", what, node->name);
             continue;
         }
         const int32_t k = g.fusion.with[i];
@@ -4336,6 +4629,9 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
         tsr_dump_node(d, seg, mul != nullptr ? mul : node);
     }
     tsr_flush(d, seg);
+    for (const tsr_qsa_gather & q : g.plan.qsa_gathers) {
+        tsr_qsa_gather_run(d, q);
+    }
     d->st_replay_a += g.plan.n_replay_a;
     d->st_replay_tokens += g.plan.replay_tokens;
     if (tsr_prof::on()) {
@@ -4543,6 +4839,10 @@ static enum ggml_status tsr_backend_graph_compute(ggml_backend_t backend, ggml_c
         GGML_ABORT("tesseract: no device memory for the sinks of the replay GATED_DELTA_NET records (%.2f MiB)",
                    tsr_mib(tsr_graph_sink_bytes(cgraph)));
     }
+    if (const uint64_t qsa_bytes = tsr_graph_qsa_bytes(d, cgraph); qsa_bytes != 0 && !tsr_qsa_prepare(d, qsa_bytes)) {
+        GGML_ABORT("tesseract: no device memory for the area of the indexer records of a k-pool layer (%.2f MiB): use a smaller -c or -ub",
+                   tsr_mib(qsa_bytes));
+    }
     uint64_t key = tsr_graph_key(cgraph, d->plan_epoch);
     if (!reps.empty()) {
         key = tsr_graph_key_values(key, reps);
@@ -4595,8 +4895,14 @@ static enum ggml_status tsr_backend_graph_compute(ggml_backend_t backend, ggml_c
         d->st_replay_a += it->second.n_replay_a;
         d->st_replay_tokens += it->second.replay_tokens;
         TSR_DBG(1, "graph %p (%d nodes): cached plan, %zu list(s)\n", (void *) cgraph, cgraph->n_nodes, it->second.lists.size());
+        for (const tsr_qsa_set & q : it->second.qsa_sets) {        // SW-125: the descriptor of this ubatch's pools
+            tsr_qsa_produce(d, q);
+        }
         for (const tsr_plan_list & L : it->second.lists) {
             tsr_run_list(d, L);
+        }
+        for (const tsr_qsa_gather & q : it->second.qsa_gathers) {
+            tsr_qsa_gather_run(d, q);
         }
         d->st_plan_hits++;
     } else {

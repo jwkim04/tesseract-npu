@@ -67,7 +67,7 @@ int qsa_score_ref(const dram_view & d, const uint32_t a[25], const uint8_t * pre
     const uint64_t cells = tsr_kv_plane_cells(&g);
     if (n_kv > cells) return QSA_BAD_RECORD;
     if ((a[qs::KIDX] & 7u) != 0u || uint64_t(a[qs::KIDX]) + 8ull * T > pre_bytes) return QSA_BAD_RECORD;
-    if ((a[qs::PDESC] & 63u) != 0u || uint64_t(a[qs::PDESC]) + opl::pdesc_bytes(T) > pre_bytes) return QSA_BAD_RECORD;
+    if ((a[qs::PDESC] & 63u) != 0u || uint64_t(a[qs::PDESC]) + opl::pdesc_score_bytes(T, fl) > pre_bytes) return QSA_BAD_RECORD;
     // every raw-store index first (the kernel refuses before any push)
     for (uint32_t t = 0; t < T; ++t) {
         const uint8_t * p = pre + a[qs::KIDX] + 8u * t;

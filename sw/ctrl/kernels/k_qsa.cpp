@@ -407,7 +407,7 @@ TSR_HOT uint32_t idx_at(const volatile uint32_t * p, uint32_t i) {
     if (const uint32_t st = pq::score_plan(w, ctx.pl, &f)) return ctx.fail(st);
     const uint32_t T = f.T, G = f.G, n_new = f.n_new, n_kv = f.n_kv, LG = f.lg, C = f.C, pf = ctx.push_flags;
     if (!ctx.pre_ok(w[qs::KIDX], T, 3u, opl::PRE_KVIDX_ALIGN - 1u) ||
-        !ctx.pre_ok(w[qs::PDESC], opl::PDESC_HDR_WORDS + opl::PDESC_ROW_WORDS * T, 2u, opl::PRE_PDESC_ALIGN - 1u))
+        !ctx.pre_ok(w[qs::PDESC], opl::PDESC_HDR_WORDS + (f.scoring ? opl::PDESC_ROW_WORDS * T : 0u), 2u, opl::PRE_PDESC_ALIGN - 1u))
         return ctx.fail(opl::RET_BAD_RECORD);
     const uint32_t cells = at::kv_cells(C, LG);
     // every raw-store index first (nothing is pushed for a record with a bad one)

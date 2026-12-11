@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdio>
 
+#include "tsr/plan.hpp"
 #include "tsr_ref_at.h"
 
 namespace opl = tsr::opl;
@@ -130,4 +131,37 @@ bool tsr_qsa_build(const tsr_qsa_inputs & in, uint32_t mask_h, tsr_qsa_desc * ou
         }
     }
     return true;
+}
+
+tsr_qsa_layout tsr_qsa_layout_of(uint32_t T, uint32_t n_kv, uint32_t n_pool, uint32_t n_new, bool full) {
+    namespace q = tsr::plan::qsa;
+    const auto pad = [](uint64_t n) { return (n + 63u) & ~uint64_t(63u); };
+    tsr_qsa_layout L;
+    L.score_stride = q::score_row_lines(n_kv);
+    L.mask_stride = q::score_lines(n_kv);
+    L.kraw_stride = q::ROW_LINES;
+    uint64_t o = 0;
+    const auto part = [&](uint64_t * off, uint64_t * bytes, uint64_t n) {
+        *off = o;
+        *bytes = pad(n);
+        o += *bytes;
+    };
+    if (full) {
+        part(&L.score_off, &L.score_bytes, uint64_t(T) * L.score_stride * 64u);
+        part(&L.mask_off, &L.mask_bytes, uint64_t(T) * L.mask_stride * 64u);
+    }
+    part(&L.pdesc_off, &L.pdesc_bytes, full ? tsr::opl::pdesc_bytes(T) : 4u * tsr::opl::PDESC_HDR_WORDS);
+    if (full) {
+        part(&L.msum_off, &L.msum_bytes, tsr::opl::msum_bytes(T));
+    }
+    part(&L.kidx_off, &L.kidx_bytes, 8ull * T);
+    part(&L.newp_off, &L.newp_bytes, 16ull * n_new);
+    part(&L.newpos_off, &L.newpos_bytes, 4ull * n_new);
+    if (full) {
+        part(&L.pcells_off, &L.pcells_bytes, 4ull * n_pool);
+        part(&L.pidxs_off, &L.pidxs_bytes, 16ull * n_pool);
+    }
+    part(&L.kraw_off, &L.kraw_bytes, uint64_t(T) * q::ROW_LINES * 64u);
+    L.total = o;
+    return L;
 }

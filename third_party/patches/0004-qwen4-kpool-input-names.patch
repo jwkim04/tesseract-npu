@@ -1,0 +1,33 @@
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 215b78acb..2f293999c 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -795,6 +795,11 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+     ggml_set_input(inp->pool_idxs);
+     ggml_set_input(inp->pool_mask);
+     ggml_set_input(inp->tail_idxs);
++    // named so that a backend that runs the indexer can find its inputs and the pooled key's positions
++    ggml_set_name(inp->pool_cells, "kpool_pool_cells");
++    ggml_set_name(inp->pool_idxs,  "kpool_pool_idxs");
++    ggml_set_name(inp->pool_mask,  "kpool_pool_mask");
++    ggml_set_name(inp->tail_idxs,  "kpool_tail_idxs");
+ 
+     // set_input fills them all, so keep them allocated even when no op reads them
+     ggml_build_forward_expand(gf, inp->pool_cells);
+@@ -809,13 +814,16 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+ 
+     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
+     ggml_set_input(inp->new_pool_idxs);
++    ggml_set_name(inp->new_pool_idxs, "kpool_new_pool_idxs");
+     // one view for all layers: each view of a host input is a separate upload
+     inp->new_pool_flat = ggml_reshape_1d(ctx0, inp->new_pool_idxs, kpool*inp->n_new);
+     // one scatter row per new pool, each a distinct rep row (see kpool_build_state)
+     inp->new_pool_rep = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, inp->n_new);
+     ggml_set_input(inp->new_pool_rep);
++    ggml_set_name(inp->new_pool_rep, "kpool_new_pool_rep");
+     inp->new_pool_pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4*inp->n_new);
+     ggml_set_input(inp->new_pool_pos);
++    ggml_set_name(inp->new_pool_pos, "kpool_new_pool_pos");
+ 
+     return (llm_graph_input_kpool *) res->add_input(std::move(inp));
+ }

@@ -59,6 +59,11 @@ struct tsr_qsa_region {
 // implement.
 bool tsr_qsa_match(ggml_cgraph * g, int i_sel, tsr_qsa_region * out, std::string * why);
 
+// The region of the stores alone (the form for a ubatch of more tokens than T_MAX, whose selection runs on the CPU): the nodes from the
+// layer's raw store to the pooled store at graph node i_store (a SET_ROWS into the pooled half of the index cache), without the
+// query, the score and the selection (q, pool_*, tail_idxs, sel stay unset). tsr_qsa_lower then gives QSA_SCORE in the POOL_ONLY form.
+bool tsr_qsa_match_pool(ggml_cgraph * g, int i_store, tsr_qsa_region * out, std::string * why);
+
 // What the backend gives the lowering of a matched region: the device addresses and the areas the records use.
 //   addr         the handle of a tensor's first byte on the device (false: it is not addressable in place)
 //   kv           the geometry of the index cache's two planes (E = 128; tsr_kv_view of the cache: plane = RAW, mem = MEM)
@@ -75,7 +80,7 @@ struct tsr_qsa_dev {
     bool pool_only = false, skip_score = false;
 };
 
-// The two records of a matched region: QSA_SCORE (placed at the LIGHTNING_INDEXER node: the query chain's records come before it)
+// The records of a matched region (the pool-only region has QSA_SCORE only, *select is then empty): QSA_SCORE (placed at the LIGHTNING_INDEXER node: the query chain's records come before it)
 // and QSA_SELECT (at the TOP_K_MASK node). False with *why when a tensor has no address or an encoder refuses (the planners').
 bool tsr_qsa_lower(const tsr_kenv & env, const tsr_qsa_region & r, const tsr_qsa_dev & dev, tsr_rec * score, tsr_rec * select,
                    std::string * why);

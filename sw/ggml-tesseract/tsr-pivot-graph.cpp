@@ -214,6 +214,7 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
     std::vector<char> absorbed((size_t) n, 0);
     std::vector<char> epilogue((size_t) n, 0);                    // a MUL_MAT whose SCALE / softcap partner may fuse
     std::vector<int> mixer_up((size_t) n, -1);                    // the MUL_MAT of an HC_MIX group (the first weight MUL_MAT's partner): its up matrix
+    std::vector<char> qsa_score((size_t) n, 0), qsa_sel((size_t) n, 0);   // the LIGHTNING_INDEXER and the TOP_K_MASK of an indexer region (PV-19)
     std::vector<int32_t> router_experts((size_t) n, 0);           // a SOFT_MAX that heads a router chain: its expert count
     std::vector<int64_t> replay_body((size_t) n, 0);              // the first node of the gathers of a replay layer: the cost of its replay
     std::vector<std::pair<int, int>> spans;
@@ -288,6 +289,22 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
                 lo = std::min(lo, k);
             }
             spans.push_back({ lo, i });
+            break;
+        }
+        case GGML_OP_TOP_K_MASK: {          // SW-125, SW-126: the indexer of a sparse-attention layer is two records, QSA_SCORE at the score and QSA_SELECT here
+            // A TOP_K_MASK in a split is on the device (the backend takes it only for a ubatch of at most T_MAX tokens), so its region is a group
+            tsr_qsa_region r;
+            std::string why;
+            if (!tsr_qsa_match(const_cast<ggml_cgraph *>(cg), i, &r, &why)) break;
+            int li = -1;
+            for (int k : r.absorbed) {
+                absorbed[k] = 1;
+                if (nodes[k]->op == GGML_OP_LIGHTNING_INDEXER) li = k;
+            }
+            if (li < 0) break;
+            absorbed[li] = absorbed[i] = 0;
+            qsa_score[li] = 1;
+            qsa_sel[i] = 1;
             break;
         }
         case GGML_OP_SOFT_MAX: {
@@ -494,10 +511,22 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
         }
         int64_t beats = 0;
         int64_t replay = 0;
+        bool is_qsa_score = false, is_qsa_sel = false;
         for (int i : g->unit_nodes[(size_t) u]) {
             replay = std::max(replay, replay_body[(size_t) i]);
+            is_qsa_score = is_qsa_score || qsa_score[(size_t) i] != 0;
+            is_qsa_sel = is_qsa_sel || qsa_sel[(size_t) i] != 0;
         }
-        if (replay > 0) {
+        if (is_qsa_sel) {
+            x.cls = TSR_PIVOT_BLOCK;                    // the selection runs on the control core (QSA_SELECT)
+            x.body = C::QSA_SELECT_BODY;
+        } else if (is_qsa_score) {
+            x.cls = TSR_PIVOT_ATTN;                     // QSA_SCORE: ATTQK over the pooled keys on the MVM unit, the scores on the VU
+            x.front = C::QSA_SCORE_FRONT;
+            x.mvm = C::QSA_SCORE_MVM;
+            x.back = C::QSA_SCORE_BACK;
+            x.issue = TSR_PIVOT_ISSUE_SHORT;
+        } else if (replay > 0) {
             x.cls = TSR_PIVOT_BLOCK;
             x.body = replay;
             x.movable = true;

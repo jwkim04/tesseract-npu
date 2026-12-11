@@ -58,62 +58,15 @@ bool is_leaf_input(const ggml_tensor * t, ggml_type ty) { return t != nullptr &&
 
 }  // namespace
 
-bool tsr_qsa_match(ggml_cgraph * g, int i_sel, tsr_qsa_region * out, std::string * why) {
-    *out = tsr_qsa_region();
-    matcher m{ g, why, {} };
-    const ggml_tensor * sel = i_sel >= 0 && i_sel < ggml_graph_n_nodes(g) ? ggml_graph_node(g, i_sel) : nullptr;
-    if (!m.op(sel, GGML_OP_TOP_K_MASK, "the selection")) return false;
-    const ggml_tensor * keep = sel->src[0], * top_k = sel->src[1], * score = sel->src[2], * pidx = sel->src[3], * tail = sel->src[4];
-    if (!m.fill(keep, 0.0f, "the keep value") || !m.op(top_k, GGML_OP_TOP_K, "the top-k") || top_k->src[0] != score ||
-        !m.op(score, GGML_OP_LIGHTNING_INDEXER, "the score")) {
-        return m.fail("the selection is not TOP_K_MASK(FILL 0, TOP_K(score), score) of a LIGHTNING_INDEXER", "", 0);
-    }
-    if (!is_leaf_input(pidx, GGML_TYPE_I32) || !is_leaf_input(tail, GGML_TYPE_I32) || pidx->ne[0] != 4 || tail->ne[0] != 3) {
-        return m.fail("the pool lists of the selection are not I32 graph inputs of 4 and 3 cells per entry", "", 0);
-    }
-    if (sel->type != GGML_TYPE_F16) return m.fail("the selection's mask is not F16 (FLASH_ATTN's mask)", "", 0);
-    out->sel = sel;
-    out->pool_idxs = pidx;
-    out->tail_idxs = tail;
-    out->n_kv = (uint32_t) sel->ne[0];
-    out->T = (uint32_t) sel->ne[1];
-    out->K = (uint32_t) top_k->ne[0];
-    out->n_pool = (uint32_t) score->ne[0];
-    // the score
-    const ggml_tensor * q = score->src[0], * pooled = score->src[1], * weights = score->src[2], * pmask = score->src[3];
-    if (q == nullptr || q->op != GGML_OP_ROPE || q->type != GGML_TYPE_F32 || q->ne[0] != 128 || q->ne[2] != (int64_t) out->T ||
-        q->ne[3] != 1 || q->ne[1] < 1 || q->ne[1] > (int64_t) tsr::opl::qsas::G_MAX) {
-        return m.fail("the query is not the F32 ROPE result [128, G <= 8, T]", "", 0);
-    }
-    out->q = q;
-    out->G = (uint32_t) q->ne[1];
-    if (!m.fill(weights, 1.0f / sqrtf(128.0f), "the head weights")) return false;
-    out->w_head = pf32(weights, 0);
-    if (!is_leaf_input(pmask, GGML_TYPE_F16) || pmask->ne[0] != (int64_t) out->n_pool || pmask->ne[1] != (int64_t) out->T) {
-        return m.fail("the pool mask is not an F16 graph input [n_pool, T]", "", 0);
-    }
-    out->pool_mask = pmask;
-    // the pooled keys: a RESHAPE of GET_ROWS(view of the cache's pooled half, pool_cells)
-    const ggml_tensor * gp = m.skip_views(pooled);
-    if (!m.op(gp, GGML_OP_GET_ROWS, "the pooled gather")) return false;
-    const ggml_tensor * pview = gp->src[0], * pcells = gp->src[1];
-    if (pview == nullptr || pview->op != GGML_OP_VIEW || pview->view_src == nullptr || pview->view_offs != 136 || gp->type != GGML_TYPE_F32 ||
-        !is_leaf_input(pcells, GGML_TYPE_I32) || pcells->ne[0] != (int64_t) out->n_pool) {
-        return m.fail("the pooled gather does not read the pooled half (byte 136) of the cache by the pool cells", "", 0);
-    }
-    m.in_region.insert(pview);
-    const ggml_tensor * cache = pview->view_src;
-    if (strncmp(cache->name, "cache_idx_k_l", 13) != 0 || cache->type != GGML_TYPE_Q8_0 || cache->ne[0] != 256) {
-        return m.fail("the index cache '%s' is not a q8_0 cache_idx_k_l<n> of E = 256", cache->name, 0);
-    }
-    out->cache = cache;
-    out->pool_cells = pcells;
+namespace {
+
+// The stores into the index cache and the pooling chain of the region (the part before the score), then the views the region
+// absorbs and the check that no node outside the region reads one of its nodes. The raw and pooled stores are the SET_ROWS nodes
+// before graph node i_limit that write the cache; sel is the selection (a node with a reader outside the region) or nullptr.
+bool match_stores(matcher & m, ggml_cgraph * g, const ggml_tensor * cache, int i_limit, const ggml_tensor * sel, tsr_qsa_region * out) {
     // the other nodes of the region are found by walking back from the stores that write the cache; collect the nodes before the score
-    int i_score = -1;
-    for (int i = 0; i < i_sel; ++i) if (ggml_graph_node(g, i) == score) i_score = i;
-    if (i_score < 0) return m.fail("the score is not before the selection", "", 0);
     const ggml_tensor * raw_store = nullptr, * pool_store = nullptr;
-    for (int i = 0; i < i_score; ++i) {
+    for (int i = 0; i < i_limit; ++i) {
         const ggml_tensor * n = ggml_graph_node(g, i);
         if (n->op != GGML_OP_SET_ROWS || n->view_src == nullptr) continue;
         const ggml_tensor * base = n->view_src;
@@ -125,6 +78,7 @@ bool tsr_qsa_match(ggml_cgraph * g, int i_sel, tsr_qsa_region * out, std::string
     if (raw_store == nullptr || pool_store == nullptr) return m.fail("the cache has no raw store and pooled store before the score", "", 0);
     m.in_region.insert(raw_store);
     m.in_region.insert(pool_store);
+    if (out->T == 0) out->T = (uint32_t) raw_store->src[1]->ne[0];
     // the raw store: SET_ROWS(cache view, RESHAPE(CONCAT(k_raw, FILL 0)), k_idxs)
     {
         const ggml_tensor * packed = m.skip_views(raw_store->src[0]);
@@ -240,23 +194,103 @@ bool tsr_qsa_match(ggml_cgraph * g, int i_sel, tsr_qsa_region * out, std::string
     return true;
 }
 
+}  // namespace
+
+bool tsr_qsa_match(ggml_cgraph * g, int i_sel, tsr_qsa_region * out, std::string * why) {
+    *out = tsr_qsa_region();
+    matcher m{ g, why, {} };
+    const ggml_tensor * sel = i_sel >= 0 && i_sel < ggml_graph_n_nodes(g) ? ggml_graph_node(g, i_sel) : nullptr;
+    if (!m.op(sel, GGML_OP_TOP_K_MASK, "the selection")) return false;
+    const ggml_tensor * keep = sel->src[0], * top_k = sel->src[1], * score = sel->src[2], * pidx = sel->src[3], * tail = sel->src[4];
+    if (!m.fill(keep, 0.0f, "the keep value") || !m.op(top_k, GGML_OP_TOP_K, "the top-k") || top_k->src[0] != score ||
+        !m.op(score, GGML_OP_LIGHTNING_INDEXER, "the score")) {
+        return m.fail("the selection is not TOP_K_MASK(FILL 0, TOP_K(score), score) of a LIGHTNING_INDEXER", "", 0);
+    }
+    if (!is_leaf_input(pidx, GGML_TYPE_I32) || !is_leaf_input(tail, GGML_TYPE_I32) || pidx->ne[0] != 4 || tail->ne[0] != 3) {
+        return m.fail("the pool lists of the selection are not I32 graph inputs of 4 and 3 cells per entry", "", 0);
+    }
+    if (sel->type != GGML_TYPE_F16) return m.fail("the selection's mask is not F16 (FLASH_ATTN's mask)", "", 0);
+    out->sel = sel;
+    out->pool_idxs = pidx;
+    out->tail_idxs = tail;
+    out->n_kv = (uint32_t) sel->ne[0];
+    out->T = (uint32_t) sel->ne[1];
+    out->K = (uint32_t) top_k->ne[0];
+    out->n_pool = (uint32_t) score->ne[0];
+    // the score
+    const ggml_tensor * q = score->src[0], * pooled = score->src[1], * weights = score->src[2], * pmask = score->src[3];
+    if (q == nullptr || q->op != GGML_OP_ROPE || q->type != GGML_TYPE_F32 || q->ne[0] != 128 || q->ne[2] != (int64_t) out->T ||
+        q->ne[3] != 1 || q->ne[1] < 1 || q->ne[1] > (int64_t) tsr::opl::qsas::G_MAX) {
+        return m.fail("the query is not the F32 ROPE result [128, G <= 8, T]", "", 0);
+    }
+    out->q = q;
+    out->G = (uint32_t) q->ne[1];
+    if (!m.fill(weights, 1.0f / sqrtf(128.0f), "the head weights")) return false;
+    out->w_head = pf32(weights, 0);
+    if (!is_leaf_input(pmask, GGML_TYPE_F16) || pmask->ne[0] != (int64_t) out->n_pool || pmask->ne[1] != (int64_t) out->T) {
+        return m.fail("the pool mask is not an F16 graph input [n_pool, T]", "", 0);
+    }
+    out->pool_mask = pmask;
+    // the pooled keys: a RESHAPE of GET_ROWS(view of the cache's pooled half, pool_cells)
+    const ggml_tensor * gp = m.skip_views(pooled);
+    if (!m.op(gp, GGML_OP_GET_ROWS, "the pooled gather")) return false;
+    const ggml_tensor * pview = gp->src[0], * pcells = gp->src[1];
+    if (pview == nullptr || pview->op != GGML_OP_VIEW || pview->view_src == nullptr || pview->view_offs != 136 || gp->type != GGML_TYPE_F32 ||
+        !is_leaf_input(pcells, GGML_TYPE_I32) || pcells->ne[0] != (int64_t) out->n_pool) {
+        return m.fail("the pooled gather does not read the pooled half (byte 136) of the cache by the pool cells", "", 0);
+    }
+    m.in_region.insert(pview);
+    const ggml_tensor * cache = pview->view_src;
+    if (strncmp(cache->name, "cache_idx_k_l", 13) != 0 || cache->type != GGML_TYPE_Q8_0 || cache->ne[0] != 256) {
+        return m.fail("the index cache '%s' is not a q8_0 cache_idx_k_l<n> of E = 256", cache->name, 0);
+    }
+    out->cache = cache;
+    out->pool_cells = pcells;
+    // the other nodes of the region are found by walking back from the stores that write the cache; collect the nodes before the score
+    int i_score = -1;
+    for (int i = 0; i < i_sel; ++i) if (ggml_graph_node(g, i) == score) i_score = i;
+    if (i_score < 0) return m.fail("the score is not before the selection", "", 0);
+    return match_stores(m, g, cache, i_score, sel, out);
+}
+
+bool tsr_qsa_match_pool(ggml_cgraph * g, int i_store, tsr_qsa_region * out, std::string * why) {
+    *out = tsr_qsa_region();
+    matcher m{ g, why, {} };
+    const ggml_tensor * store = i_store >= 0 && i_store < ggml_graph_n_nodes(g) ? ggml_graph_node(g, i_store) : nullptr;
+    if (store == nullptr || store->op != GGML_OP_SET_ROWS || store->view_src == nullptr || store->view_offs != 136) {
+        return m.fail("the node is not the pooled store of an index cache", "", 0);
+    }
+    const ggml_tensor * cache = store->view_src;
+    while (cache->view_src != nullptr) cache = cache->view_src;
+    if (strncmp(cache->name, "cache_idx_k_l", 13) != 0 || cache->type != GGML_TYPE_Q8_0 || cache->ne[0] != 256) {
+        return m.fail("the index cache '%s' is not a q8_0 cache_idx_k_l<n> of E = 256", cache->name, 0);
+    }
+    out->cache = cache;
+    out->n_kv = (uint32_t) cache->ne[1];       // the cells of one stream: QSA_SCORE POOL_ONLY reads n_kv only to check its record
+    out->G = 1;
+    if (!match_stores(m, g, cache, i_store + 1, nullptr, out)) return false;
+    return true;
+}
+
 bool tsr_qsa_lower(const tsr_kenv & env, const tsr_qsa_region & r, const tsr_qsa_dev & dev, tsr_rec * score, tsr_rec * select,
                    std::string * why) {
     auto no = [why](const char * w) {
         if (why != nullptr) *why = std::string("QSA lowering: ") + w;
         return false;
     };
+    // the pool-only region has the stores and the pooling and no query, score or selection
+    const bool pool = r.q == nullptr;
     uint32_t kraw = 0, qidx = 0, newp = 0, newpos = 0, knorm = 0, pidx = 0, pcell = 0;
-    if (!dev.addr(r.k_raw, &kraw) || !dev.addr(r.q, &qidx) || !dev.addr(r.new_pool_idxs, &newp) || !dev.addr(r.new_pool_pos, &newpos) ||
-        !dev.addr(r.k_norm, &knorm) || !dev.addr(r.pool_idxs, &pidx) || !dev.addr(r.pool_cells, &pcell)) {
+    if (!dev.addr(r.k_raw, &kraw) || (!pool && !dev.addr(r.q, &qidx)) || !dev.addr(r.new_pool_idxs, &newp) || !dev.addr(r.new_pool_pos, &newpos) ||
+        !dev.addr(r.k_norm, &knorm) || (!pool && (!dev.addr(r.pool_idxs, &pidx) || !dev.addr(r.pool_cells, &pcell)))) {
         return no("a tensor of the region is not addressable on the device");
     }
     // rows of the key and the query: per token the nb[1] / nb[2] bytes, in lines
-    if (r.k_raw->nb[1] % 64 != 0 || r.q->nb[2] % 64 != 0 || r.k_raw->nb[1] < 512) return no("the key or query rows are not whole lines");
+    if (r.k_raw->nb[1] % 64 != 0 || (!pool && r.q->nb[2] % 64 != 0) || r.k_raw->nb[1] < 512) return no("the key or query rows are not whole lines");
     tsr_kd_qsa_score s{};
     s.score = dev.score;
     s.kraw = { kraw, (uint32_t) (r.k_raw->nb[1] / 64) };
-    s.qidx = { qidx, (uint32_t) (r.q->nb[2] / 64) };
+    if (!pool) s.qidx = { qidx, (uint32_t) (r.q->nb[2] / 64) };
     s.kv = dev.kv;
     s.raw_plane = dev.raw_plane;
     s.mem_plane = dev.mem_plane;
@@ -275,7 +309,7 @@ bool tsr_qsa_lower(const tsr_kenv & env, const tsr_qsa_region & r, const tsr_qsa
     s.n_kv = r.n_kv;
     s.T = r.T;
     s.G = r.G;
-    s.pool_only = dev.pool_only;
+    s.pool_only = dev.pool_only || pool;
     s.skip_score = dev.skip_score;
     tsr_kd_qsa_select e{};
     e.mask = dev.mask;
@@ -287,5 +321,9 @@ bool tsr_qsa_lower(const tsr_kenv & env, const tsr_qsa_region & r, const tsr_qsa
     e.n_pool = r.n_pool;
     e.pool_idxs = pidx;
     e.pool_cells = pcell;
+    if (pool) {
+        *select = tsr_rec();
+        return tsr_k_qsa_score(env, s, score, why);
+    }
     return tsr_k_qsa_score(env, s, score, why) && tsr_k_qsa_select(env, e, select, why);
 }

@@ -22,7 +22,8 @@ add_test(NAME ggml_tesseract_units COMMAND test-tsr-backend-units)
 # when it exists (fusion, dependencies of views, the preload table, the plan key, supports_op against
 # the planners), else they test the ggml-free parts only.
 if (TARGET ggml-base)
-    target_sources(test-tsr-backend-units PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tsr-build.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tsr-weights.cpp)
+    target_sources(test-tsr-backend-units PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tsr-build.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tsr-weights.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/tsr-qsa-match.cpp)
     target_include_directories(test-tsr-backend-units PRIVATE
         ${TESSERACT_ROOT}/third_party/llama.cpp/ggml/include ${TESSERACT_ROOT}/third_party/llama.cpp/ggml/src)
     target_link_libraries(test-tsr-backend-units PRIVATE ggml-base)
@@ -51,7 +52,7 @@ add_test(NAME ggml_tesseract_pivot COMMAND test-tsr-pivot)
 # Tesseract Pivot's ggml adapter (tsr-pivot-graph: units from nodes, the order constraints, the costs, the node validator) on
 # shape-only graphs in llama.cpp's node order (Gemma 4 26B-A4B and Qwen3.8 27B layers): needs ggml-base, like the builder tests.
 if (TARGET ggml-base)
-    add_executable(test-tsr-pivot-graph tests/test-tsr-pivot-graph.cpp tsr-pivot-graph.cpp tsr-build.cpp tsr-weights.cpp)
+    add_executable(test-tsr-pivot-graph tests/test-tsr-pivot-graph.cpp tsr-pivot-graph.cpp tsr-build.cpp tsr-weights.cpp tsr-qsa-match.cpp)
     target_link_libraries(test-tsr-pivot-graph PRIVATE tsr_lower ggml-base)
     target_include_directories(test-tsr-pivot-graph PRIVATE
         ${TESSERACT_ROOT}/third_party/llama.cpp/ggml/include ${TESSERACT_ROOT}/third_party/llama.cpp/ggml/src)

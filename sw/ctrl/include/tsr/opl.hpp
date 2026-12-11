@@ -522,6 +522,11 @@ constexpr uint32_t MASK = 0, MASK_STRIDE = 1, SCORE = 2, SCORE_STRIDE = 3, PDESC
 constexpr uint32_t PDESC_MAGIC = 0x43445351u, PDESC_MASK = 1u, PDESC_HDR_WORDS = 8u, PDESC_ROW_WORDS = 8u;
 constexpr uint32_t PDESC_LINEAR = 1u;
 constexpr uint32_t pdesc_bytes(uint32_t n_q) { return 4u * (PDESC_HDR_WORDS + PDESC_ROW_WORDS * n_q); }
+// The bytes of the descriptor that a QSA_SCORE record's preload entry must cover: the rows only when the record scores (it reads them then); with
+// FLAG_POOL_ONLY or FLAG_SKIP_SCORE the descriptor is not read and the entry is its header, so that a ubatch of many tokens fits the preload area.
+constexpr uint32_t pdesc_score_bytes(uint32_t n_q, uint32_t flags) {
+    return (flags & (qsas::FLAG_POOL_ONLY | qsas::FLAG_SKIP_SCORE)) != 0u ? 4u * PDESC_HDR_WORDS : pdesc_bytes(n_q);
+}
 
 // ---------------------------------------------------------------------------------------------
 // Layouts
@@ -983,7 +988,7 @@ constexpr uint32_t check_args(uint32_t kind, const uint32_t * a, uint32_t n_args
             ok = (a[qsas::FLAGS] & ~qsas::FLAGS_KNOWN) == 0u &&
                  pre_range_ok(a[qsas::KIDX], uint64_t(PRE_KVIDX_BYTES) * (a[qsas::T_HEADS] & 0xFFFFu), PRE_KVIDX_ALIGN,
                               pre_lines) &&
-                 pre_range_ok(a[qsas::PDESC], pdesc_bytes(a[qsas::T_HEADS] & 0xFFFFu), PRE_PDESC_ALIGN, pre_lines);
+                 pre_range_ok(a[qsas::PDESC], pdesc_score_bytes(a[qsas::T_HEADS] & 0xFFFFu, a[qsas::FLAGS]), PRE_PDESC_ALIGN, pre_lines);
             break;
         case K_QSA_SELECT:
             ok = a[qsel::FLAGS] == 0u && pre_range_ok(a[qsel::PDESC], pdesc_bytes(a[qsel::T]), PRE_PDESC_ALIGN, pre_lines);
