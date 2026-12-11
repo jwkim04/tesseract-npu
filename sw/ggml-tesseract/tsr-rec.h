@@ -32,7 +32,7 @@ struct tsr_pre_ref {
 struct tsr_rec {
     uint32_t kind = tsr::opl::K_NOP;
     uint32_t n_args = 0;
-    uint32_t args[tsr::opl::fa::NARGS] = {};   // the longest kind (FLASH_ATTN, 22 words)
+    uint32_t args[tsr::opl::qsas::NARGS] = {};   // the longest kind (QSA_SCORE, 25 words)
     std::vector<tsr_pre_ref> pre;
     uint64_t aux = 0;                          // kind_ranges' aux: GET_ROWS source rows
     // SET_ROWS_KV: its plane and the indices it writes (the FA_NEW of a FLASH_ATTN reading the plane).

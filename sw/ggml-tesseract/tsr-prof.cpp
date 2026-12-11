@@ -134,6 +134,8 @@ const std::vector<kind_spec> & kind_specs() {
         { opl::K_MUL_MAT_BEGIN, { "X:h", "X_STRIDE:s", "Y:h", "Y_STRIDE:s", "W_OFF:b", "FMT:n", "N:n", "K:n", "T:n", "ADD:h", "ADD_STRIDE:s", "FLAGS:x" } },
         { opl::K_MUL_MAT_END, { "BEGIN:n" } },
         { opl::K_FILL, { "DST:h", "DST_STRIDE:s", "N:n", "ROWS:n", "VALUE:f" } },
+        { opl::K_QSA_SCORE, { "SCORE:h", "SCORE_STRIDE:s", "KRAW:h", "KRAW_STRIDE:s", "QIDX:h", "QIDX_STRIDE:s", "RAW_PLANE:b", "MEM_PLANE:b", "GEOM:x", "KIDX:p", "NEWP:h", "NEWPOS:h", "N_NEW:n", "KNORM_W:h", "EPS:f", "INV_D:f", "ROPE_TS:f", "ROPE_M:f", "ROPE_FS:f", "ROPE_DIMS:x", "W_HEAD:f", "PDESC:p", "N_KV:n", "T_HEADS:x", "FLAGS:x" } },
+        { opl::K_QSA_SELECT, { "MASK:h", "MASK_STRIDE:s", "SCORE:h", "SCORE_STRIDE:s", "PDESC:p", "K:n", "N_KV:n", "T:n", "POOL_IDXS:h", "POOL_CELLS:h", "N_POOL:n", "FLAGS:x" } },
         { opl::K_MUL_MAT_ID, { "DST:h", "DST_STRIDE:s", "X:h", "X_SLOT_STRIDE:s", "X_TOK_STRIDE:s", "IDS:h", "IDS_STRIDE:n", "W_OFF:b", "EXP_STRIDE:b", "FMT:n", "N:n", "K:n", "T:n", "N_USED:n", "N_EXPERT:n", "SCALE:h", "FLAGS:x" } },
         { opl::K_SOFTPLUS, { "DST:h", "DST_STRIDE:s", "SRC:h", "SRC_STRIDE:s", "N:n", "ROWS:n" } },
         { opl::K_SSM_CONV, { "DST:h", "DST_TOKEN_STRIDE:s", "X:h", "X_TOKEN_STRIDE:s", "STATE_IN:h", "STATE_OUT:h", "W:h", "N_CH:n", "D_CONV:n", "N_TOKENS:n", "N_SEQS:n", "FLAGS:x" } },

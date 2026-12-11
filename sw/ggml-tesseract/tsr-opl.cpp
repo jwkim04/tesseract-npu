@@ -256,6 +256,41 @@ void tsr_opl_builder::kind_ranges(uint32_t kind, const uint32_t * a, uint64_t au
             wr.push_back(tsr_rows_of(a[f::DST], a[f::ROWS], a[f::DST_STRIDE], tsr_f32_lines(a[f::N])));
             return;
         }
+        case opl::K_QSA_SCORE: {
+            // reads the key and query rows, the new-pool lists, the norm weight and both planes; writes both planes and the
+            // score rows (SW-125)
+            namespace q = opl::qsas;
+            const uint32_t T = a[q::T_HEADS] & 0xFFFFu, G = a[q::T_HEADS] >> 16, nn = a[q::N_NEW], nk = a[q::N_KV];
+            const bool scoring = (a[q::FLAGS] & (q::FLAG_POOL_ONLY | q::FLAG_SKIP_SCORE)) == 0u;
+            rd.push_back(tsr_rows_of(a[q::KRAW], T, a[q::KRAW_STRIDE], 8u));
+            if (scoring) {
+                rd.push_back(tsr_rows_of(a[q::QIDX], T, a[q::QIDX_STRIDE], 8u * G));
+            }
+            if (nn != 0u) {
+                rd.push_back(tsr_rows_of(a[q::NEWP], 1, 0, (uint32_t) std::min<uint64_t>(((uint64_t) nn + 3u) / 4u + 1u, UINT32_MAX)));
+                rd.push_back(tsr_rows_of(a[q::NEWPOS], 1, 0, (uint32_t) std::min<uint64_t>(((uint64_t) nn + 15u) / 16u + 1u, UINT32_MAX)));
+                rd.push_back(tsr_rows_of(a[q::KNORM_W], 1, 0, 8u));
+            }
+            tsr_plane_ranges(num_ch_, a[q::RAW_PLANE], a[q::GEOM], rd);
+            tsr_plane_ranges(num_ch_, a[q::MEM_PLANE], a[q::GEOM], rd);
+            tsr_plane_ranges(num_ch_, a[q::RAW_PLANE], a[q::GEOM], wr);
+            tsr_plane_ranges(num_ch_, a[q::MEM_PLANE], a[q::GEOM], wr);
+            if (scoring) {
+                const uint32_t rl = ((nk + 15u) >> 4) + (((nk + 15u) >> 4) + 15u) / 16u;
+                wr.push_back(tsr_rows_of(a[q::SCORE], T, a[q::SCORE_STRIDE], rl));
+            }
+            return;
+        }
+        case opl::K_QSA_SELECT: {
+            // reads the score rows and the pool lists; writes the mask rows (SW-126)
+            namespace q = opl::qsel;
+            const uint32_t T = a[q::T], ml = (a[q::N_KV] + 15u) >> 4, rl = ml + (ml + 15u) / 16u, np = a[q::N_POOL];
+            rd.push_back(tsr_rows_of(a[q::SCORE], T, a[q::SCORE_STRIDE], rl));
+            rd.push_back(tsr_rows_of(a[q::POOL_IDXS], 1, 0, (uint32_t) std::min<uint64_t>(((uint64_t) np + 3u) / 4u + 1u, UINT32_MAX)));
+            rd.push_back(tsr_rows_of(a[q::POOL_CELLS], 1, 0, (uint32_t) std::min<uint64_t>(((uint64_t) np + 15u) / 16u + 1u, UINT32_MAX)));
+            wr.push_back(tsr_rows_of(a[q::MASK], T, a[q::MASK_STRIDE], ml));
+            return;
+        }
         case opl::K_MOE_ROUTE: {
             // reads the logits rows; writes the first line of each ids row and the packed weights (SW §7.5)
             namespace r = opl::moer;

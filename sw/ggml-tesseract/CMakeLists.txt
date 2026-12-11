@@ -87,6 +87,18 @@ set_tests_properties(ggml_tesseract_opl_launch PROPERTIES ENVIRONMENT "TSR_DEVIC
 set_tests_properties(ggml_tesseract_opl_launch_mock PROPERTIES ENVIRONMENT
     "TSR_DEVICE=mock;TSR_SIM_RACE=fatal;TSR_MOCK_DMA_ALIGN=64;TSR_MOCK_DMA_CHUNK_KIB=64")
 
+# The matcher of Qwen4's indexer region (tsr-qsa-match): graphs built with ggml as llama.cpp's build_qsa_sel builds them, the
+# nodes the QSA kinds replace, and the refusals. Needs ggml-base only (no device).
+if (TARGET ggml-base)
+    add_executable(test-tsr-qsa-match tests/test-tsr-qsa-match.cpp tsr-qsa-match.cpp)
+    target_link_libraries(test-tsr-qsa-match PRIVATE tsr_lower tsr_ref ggml-base)
+    target_include_directories(test-tsr-qsa-match PRIVATE ${TESSERACT_ROOT}/third_party/llama.cpp/ggml/include ${TESSERACT_ROOT}/sw/ctrl/include)
+    target_compile_features(test-tsr-qsa-match PRIVATE cxx_std_17)
+    target_compile_options(test-tsr-qsa-match PRIVATE -Wall -Wextra)
+    set_target_properties(test-tsr-qsa-match PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME ggml_tesseract_qsa_match COMMAND test-tsr-qsa-match)
+endif()
+
 # The framework-free encoders of every kind (tsr-kinds.h) and the reference executor (sw/ctrl/ref/opl_ref.hpp, tsr_opl_ref): lists built
 # with the encoders run on the device (TSR_DEVICE, default sim) and compared bit for bit with opl_exec and with the per-kind
 # references called directly; a decoder layer of Qwen2.5-0.5B's shape as one list; negative controls. No ggml.

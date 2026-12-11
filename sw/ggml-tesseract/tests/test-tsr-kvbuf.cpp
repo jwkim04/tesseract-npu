@@ -783,9 +783,82 @@ void test_msum_promotion() {
 
 }  // namespace
 
+
+
+// ---------------------------------------------------------------------------------------------
+// KV: the index cache `cache_idx_k_l<n>` (E = 256: raw 128 | pooled 128) as two planes (AT-23)
+// ---------------------------------------------------------------------------------------------
+void test_kv_idx() {
+    const uint32_t C = 4, kv = 300, ns = 2, E = 256;
+    fake_dev dev(C, 16u << 20);
+    tsr_range_alloc heap;
+    heap.init(1u << 20, (16u << 20) - (1u << 20), 4096);
+    tsr_kvbuf kb(C, &heap, dev.reader(), dev.writer());
+    kb.set_window_bytes(40000);
+    const tsr_kv_shape sh = shape_of("cache_idx_k_l3", E, kv, ns, C);
+    CHECK(sh.idx && sh.which == TSR_KV_K && sh.row_bytes == 272 && sh.plane_bytes == 5ull * 34 * 64);        // E = 128 planes, LG 5
+    CHECK(!shape_of("cache_k_l3", E, kv, ns, C).idx && shape_of("cache_k_l3", E, kv, ns, C).plane_bytes == 5ull * 68 * 64);
+    const uint64_t va = 0x4000000000000000ull;
+    const size_t nbytes = (size_t) ns * kv * sh.row_bytes;
+    kb.add("cache_idx_k_l3", va, nbytes, sh);
+    CHECK(kb.place(nullptr));
+    const tsr_kv_tensor & t = kb.tensors()[0];
+    CHECK(t.planes.size() == 4 && t.planes[0].which == TSR_KV_V && t.planes[1].which == TSR_KV_K && t.planes[2].stream == 1 &&
+          t.planes[0].geom.E == 128 && t.planes[1].geom.E == 128 && t.planes[0].bytes == sh.plane_bytes);
+    tsr_kv_view v;
+    CHECK(kb.resolve(va + 272ull * kv + 5 * 272 + 7, &v) && v.stream == 1 && v.cell0 == 5 && v.byte_in_row == 7 && v.plane == &t.planes[2] &&
+          v.mem == &t.planes[3]);
+    kb.clear(0);
+    std::mt19937 rng(77);
+    std::vector<uint8_t> mirror(nbytes, 0);
+    auto rnd_rows = [&](size_t off, size_t n) {              // random q8_0 blocks in the byte range (whole blocks of 34)
+        for (size_t i = 0; i < n; ++i) mirror[off + i] = (uint8_t) rng();
+    };
+    auto check_all = [&]() {
+        std::vector<uint8_t> got(nbytes);
+        kb.get(va, got.data(), nbytes);
+        CHECK(got == mirror);
+        // the planes against pack_row of the halves
+        for (uint32_t st = 0; st < ns; ++st) {
+            for (uint32_t h = 0; h < 2; ++h) {
+                const tsr_kv_plane & p = t.planes[2 * st + h];
+                std::vector<std::vector<uint8_t>> img(C, std::vector<uint8_t>((size_t) p.bytes, 0));
+                std::vector<uint8_t *> ptr(C);
+                for (uint32_t c = 0; c < C; ++c) ptr[c] = img[c].data();
+                for (uint32_t cell = 0; cell < kv; ++cell) {
+                    const uint8_t * row = mirror.data() + ((size_t) st * kv + cell) * 272 + 136 * h;
+                    tsr_kv_pack_row(p.which, &p.geom, ptr.data(), cell, (const tsr_block_q8_0 *) row);
+                }
+                for (uint32_t c = 0; c < C; ++c) CHECK(memcmp(img[c].data(), dev.mem[c].data() + p.off, (size_t) p.bytes) == 0);
+            }
+        }
+    };
+    // all rows, then random byte ranges (partial half-rows, ranges across streams), a memset
+    rnd_rows(0, nbytes);
+    kb.set(va, mirror.data(), nbytes);
+    check_all();
+    for (int i = 0; i < 40; ++i) {
+        const size_t off = rng() % nbytes, n = std::min<size_t>(1 + rng() % 900, nbytes - off);
+        if (i % 7 == 6) {
+            const uint8_t val = (uint8_t) rng();
+            memset(mirror.data() + off, val, n);
+            kb.fill(va + off, val, n);
+        } else {
+            rnd_rows(off, n);
+            kb.set(va + off, mirror.data() + off, n);
+        }
+        if (i % 10 == 9) check_all();
+    }
+    check_all();
+    std::vector<uint8_t> part(500);
+    kb.get(va + 1234, part.data(), part.size());
+    CHECK(memcmp(part.data(), mirror.data() + 1234, part.size()) == 0);
+}
+
 int main() {
     test_kv_names();
     test_kv_place();
+    test_kv_idx();
     const kv_case cases[] = {
         { 4, 128, 1000, 1, 4, 0 },          // Qwen-like, default window
         { 4, 128, 1000, 1, 2, 9000 },       // many small windows

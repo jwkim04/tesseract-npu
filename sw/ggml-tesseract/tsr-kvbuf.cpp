@@ -84,7 +84,8 @@ bool tsr_kv_identify(const char * name, bool is_q8_0, const int64_t ne[4], const
     }
     s.LG = tsr_kv_lg_min(s.kv_size, num_ch);
     if (s.LG >= (1u << 16))                             return no("LG >= 2^16 (GEOM's LG field)");
-    const tsr_kv_geom g = { s.E, s.C, s.LG };
+    s.idx = s.which == TSR_KV_K && strncmp(name, "cache_idx_", 10) == 0 && s.E == 256u;
+    const tsr_kv_geom g = { s.idx ? 128u : s.E, s.C, s.LG };
     const uint64_t beats = tsr_kv_plane_beats(&g);
     if (beats >= (1ull << 28))                          return no("plane of 2^28 beats or more (a handle's beat field)");
     s.plane_bytes = beats * TSR_BEAT_BYTES;
@@ -142,13 +143,14 @@ bool tsr_kvbuf::place(std::string * err) {
     std::vector<uint64_t> taken;
     for (tsr_kv_tensor & t : tensors_) {
         t.planes.clear();
-        for (uint32_t s = 0; s < t.shape.n_stream; ++s) {
+        for (uint32_t s = 0; s < t.shape.n_stream * (t.shape.idx ? 2u : 1u); ++s) {
             tsr_kv_plane p;
-            p.which   = t.shape.which;
+            // an index cache: plane 2 s' is the RAW plane (V layout), 2 s' + 1 the MEM plane (K layout) of stream s'
+            p.which   = t.shape.idx ? ((s & 1u) == 0 ? TSR_KV_V : TSR_KV_K) : t.shape.which;
             p.layer   = t.shape.layer;
-            p.stream  = s;
+            p.stream  = t.shape.idx ? s / 2u : s;
             p.kv_size = t.shape.kv_size;
-            p.geom    = { t.shape.E, num_ch_, t.shape.LG };
+            p.geom    = { t.shape.idx ? 128u : t.shape.E, num_ch_, t.shape.LG };
             p.bytes   = t.shape.plane_bytes;
             if (!heap_->alloc_top(p.bytes, &p.off)) {
                 for (uint64_t o : taken) {
@@ -217,7 +219,8 @@ bool tsr_kvbuf::resolve(uint64_t addr, tsr_kv_view * out) const {
     const uint32_t s   = (uint32_t) (rel / sb);
     const uint64_t r   = rel % sb;
     out->t           = t;
-    out->plane       = &t->planes[s];
+    out->plane       = &t->planes[t->shape.idx ? 2u * s : s];
+    out->mem         = t->shape.idx ? &t->planes[2u * s + 1u] : nullptr;
     out->stream      = s;
     out->cell0       = (uint32_t) (r / t->shape.row_bytes);
     out->byte_in_row = (uint32_t) (r % t->shape.row_bytes);
@@ -303,6 +306,51 @@ void tsr_kvbuf::stream_access(const tsr_kv_tensor & t, const tsr_kv_plane & p, u
     }
 }
 
+void tsr_kvbuf::idx_access(const tsr_kv_tensor & t, uint32_t stream, uint64_t rel, size_t n, const uint8_t * src, uint8_t * dst,
+                           uint8_t value) {
+    if (n == 0) {
+        return;
+    }
+    const uint64_t rb = t.shape.row_bytes, hb = rb / 2u;      // 272, 136
+    const uint64_t c_lo = rel / rb, c_hi = ceil_div(rel + n, rb), nc = c_hi - c_lo;
+    tsr_kv_tensor half = t;                                    // the stream as a tensor of E = 128 (row 136 bytes), per half
+    half.shape.E = 128u;
+    half.shape.row_bytes = (size_t) hb;
+    half.shape.idx = false;
+    std::vector<uint8_t> buf((size_t) (nc * hb));
+    for (uint32_t h = 0; h < 2u; ++h) {
+        const tsr_kv_plane & p = t.planes[2u * stream + h];
+        half.shape.which = p.which;
+        // the access's bytes inside the half-rows [c_lo, c_hi): row c's half is the stream bytes [c rb + h hb, + hb)
+        bool covered = true;
+        for (uint64_t c = c_lo; c < c_hi && covered; ++c) {
+            const uint64_t a = c * rb + h * hb;
+            covered = rel <= a && a + hb <= rel + n;
+        }
+        if (dst != nullptr || !covered) {
+            stream_access(half, p, c_lo * hb, (size_t) (nc * hb), nullptr, buf.data(), 0);
+        }
+        for (uint64_t c = c_lo; c < c_hi; ++c) {
+            const uint64_t a = c * rb + h * hb;
+            const uint64_t lo = std::max<uint64_t>(a, rel), hi = std::min<uint64_t>(a + hb, rel + n);
+            if (lo >= hi) {
+                continue;
+            }
+            uint8_t * hbuf = buf.data() + (c - c_lo) * hb + (lo - a);
+            if (dst != nullptr) {
+                memcpy(dst + (lo - rel), hbuf, (size_t) (hi - lo));
+            } else if (src != nullptr) {
+                memcpy(hbuf, src + (lo - rel), (size_t) (hi - lo));
+            } else {
+                memset(hbuf, value, (size_t) (hi - lo));
+            }
+        }
+        if (dst == nullptr) {
+            stream_access(half, p, c_lo * hb, (size_t) (nc * hb), buf.data(), nullptr, 0);
+        }
+    }
+}
+
 void tsr_kvbuf::set(uint64_t addr, const void * src, size_t n) {
     const uint8_t * s8 = (const uint8_t *) src;
     while (n > 0) {
@@ -314,7 +362,8 @@ void tsr_kvbuf::set(uint64_t addr, const void * src, size_t n) {
         const uint64_t rel = addr - t->vaddr;
         const uint32_t s = (uint32_t) (rel / sb);
         const size_t k = (size_t) std::min<uint64_t>(n, sb - rel % sb);
-        stream_access(*t, t->planes[s], rel % sb, k, s8, nullptr, 0);
+        if (t->shape.idx) idx_access(*t, s, rel % sb, k, s8, nullptr, 0);
+        else stream_access(*t, t->planes[s], rel % sb, k, s8, nullptr, 0);
         addr += k;
         n -= k;
         s8 += k;
@@ -332,7 +381,8 @@ void tsr_kvbuf::get(uint64_t addr, void * dst, size_t n) {
         const uint64_t rel = addr - t->vaddr;
         const uint32_t s = (uint32_t) (rel / sb);
         const size_t k = (size_t) std::min<uint64_t>(n, sb - rel % sb);
-        stream_access(*t, t->planes[s], rel % sb, k, nullptr, d8, 0);
+        if (t->shape.idx) idx_access(*t, s, rel % sb, k, nullptr, d8, 0);
+        else stream_access(*t, t->planes[s], rel % sb, k, nullptr, d8, 0);
         addr += k;
         n -= k;
         d8 += k;
@@ -349,7 +399,8 @@ void tsr_kvbuf::fill(uint64_t addr, uint8_t value, size_t n) {
         const uint64_t rel = addr - t->vaddr;
         const uint32_t s = (uint32_t) (rel / sb);
         const size_t k = (size_t) std::min<uint64_t>(n, sb - rel % sb);
-        stream_access(*t, t->planes[s], rel % sb, k, nullptr, nullptr, value);
+        if (t->shape.idx) idx_access(*t, s, rel % sb, k, nullptr, nullptr, value);
+        else stream_access(*t, t->planes[s], rel % sb, k, nullptr, nullptr, value);
         addr += k;
         n -= k;
     }

@@ -33,6 +33,7 @@
 #include "rmsnorm_ref.hpp"
 #include "rope_ref.hpp"
 #include "tsr-kinds.h"
+#include "tsr-qsa.h"
 #include "tsr-wlayout.h"
 #include "tsr_ref.h"
 
@@ -148,7 +149,17 @@ struct run_result {
 
 static size_t cmp_bytes(uint32_t ch, uint64_t off, uint64_t n, int w) {
     const std::vector<uint8_t> d = W->dev_read(ch, off, (size_t) n);
-    return memcmp(d.data(), W->img[w][ch] + off, (size_t) n) != 0 ? 1u : 0u;
+    const bool diff = memcmp(d.data(), W->img[w][ch] + off, (size_t) n) != 0;
+    if (diff && getenv("TSR_KINDS_DEBUG")) {
+        for (uint64_t i = 0; i < n; i += 4)
+            if (memcmp(d.data() + i, W->img[w][ch] + off + i, 4) != 0) {
+                uint32_t a, b;
+                memcpy(&a, d.data() + i, 4);
+                memcpy(&b, W->img[w][ch] + off + i, 4);
+                fprintf(stderr, "    ch%u off 0x%" PRIx64 " word %" PRIu64 ": device 0x%08x, opl_exec 0x%08x\n", ch, off, i / 4, a, b);
+            }
+    }
+    return diff ? 1u : 0u;
 }
 
 // 1 per differing contiguous run (a row of a strided range, or the whole range)
@@ -1012,7 +1023,39 @@ static void neg_fa_new() {
 // ---------------------------------------------------------------------------------------------
 // Refusals
 // ---------------------------------------------------------------------------------------------
+static void test_qsa_refusals() {
+    std::string why;
+    tsr_k_kv kv;
+    CHECK(tsr_k_kv_geom(128, 256, W->C, &kv, &why), "geometry");
+    tsr_kd_qsa_score sc{};
+    sc.score = { H0(0x1000), 100 }; sc.kraw = { H0(0x2000), 8 }; sc.qidx = { H0(0x3000), 32 }; sc.kv = kv; sc.raw_plane = 64; sc.mem_plane = 128;
+    sc.kidx_src = H0(0x4000); sc.pdesc_src = H0(0x5000); sc.n_kv = 256; sc.T = 1; sc.G = 4;
+    tsr_rec r;
+    CHECK(tsr_k_qsa_score(W->kenv, sc, &r, &why) && r.kind == opl::K_QSA_SCORE && r.n_args == opl::qsas::NARGS, "a valid QSA_SCORE: %s", why.c_str());
+    tsr_kenv e3 = W->kenv;
+    e3.kinds &= ~(1ull << opl::K_QSA_SCORE);
+    CHECK(!tsr_k_qsa_score(e3, sc, &r, &why) && why.find("lacks the QSA_SCORE") != std::string::npos, "QSA_SCORE: a kind the image lacks: %s", why.c_str());
+    tsr_kd_qsa_score bad = sc;
+    bad.G = 9;
+    CHECK(!tsr_k_qsa_score(W->kenv, bad, &r, &why), "QSA_SCORE with 9 heads");
+    bad = sc; bad.kv.E = 256;
+    CHECK(!tsr_k_qsa_score(W->kenv, bad, &r, &why), "QSA_SCORE with E 256");
+    bad = sc; bad.T = W->cfg.t_max + 1;
+    CHECK(!tsr_k_qsa_score(W->kenv, bad, &r, &why), "QSA_SCORE scoring T_MAX + 1 tokens: %s", why.c_str());
+    bad.pool_only = true; bad.kraw.stride = 8;
+    CHECK(tsr_k_qsa_score(W->kenv, bad, &r, &why), "QSA_SCORE POOL_ONLY at T_MAX + 1 tokens: %s", why.c_str());
+    bad = sc; bad.n_new = 3;
+    CHECK(!tsr_k_qsa_score(W->kenv, bad, &r, &why), "QSA_SCORE with new pools and no lists");
+    tsr_kd_qsa_select se{};
+    se.mask = { H0(0x6000), 20 }; se.score = { H0(0x1000), 100 }; se.pdesc_src = H0(0x5000); se.k = 4; se.n_kv = 256; se.T = 1; se.n_pool = 64;
+    se.pool_idxs = H0(0x7000); se.pool_cells = H0(0x8000);
+    CHECK(tsr_k_qsa_select(W->kenv, se, &r, &why) && r.kind == opl::K_QSA_SELECT, "a valid QSA_SELECT: %s", why.c_str());
+    se.k = 0;
+    CHECK(!tsr_k_qsa_select(W->kenv, se, &r, &why), "QSA_SELECT K 0");
+}
+
 static void test_refusals() {
+    test_qsa_refusals();
     printf("refusals\n");
     std::string why;
     tsr_rec r;
@@ -1055,6 +1098,288 @@ static void test_refusals() {
     CHECK(!tsr_k_kv_geom(128, 16u * W->C * 65536u + 1u, W->C, &kv, &why) && why.find("does not fit") != std::string::npos,
           "KV plane with LG above 16 bits: %s", why.c_str());
     CHECK(tsr_k_kv_geom(128, 16u * W->C * 65535u, W->C, &kv, &why) && kv.LG == 65535u, "KV plane with LG 65535");
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// QSA_SCORE + QSA_SELECT (SW-125, SW-126): the planes, the lists and the descriptor of one Qwen4 sparse-attention layer; the device
+// against opl_exec on every range the two records write, and the refusals
+// ---------------------------------------------------------------------------------------------
+static void test_qsa(uint32_t T, uint32_t G, uint32_t n_kv, uint32_t n_new, bool general_row) {
+    if (T > W->cfg.t_max) return;      // the score takes T <= T_MAX
+    char what[160];
+    snprintf(what, sizeof(what), "QSA T %u G %u n_kv %u n_new %u%s", T, G, n_kv, n_new, general_row ? " general" : "");
+    const uint32_t C = W->C;
+    std::string why;
+    tsr_k_kv kv;
+    if (!tsr_k_kv_geom(128, n_kv, C, &kv, &why)) {
+        CHECK(false, "%s: %s", what, why.c_str());
+        return;
+    }
+    const uint32_t rp = (uint32_t) (W->alloc_heap(kv.bytes) / 64), mp = (uint32_t) (W->alloc_heap(kv.bytes) / 64);
+    const uint32_t n_old = n_kv / 2;
+    const tsr_kv_geom geo = { 128u, C, kv.LG };
+    std::vector<std::vector<uint8_t>> rb(C, std::vector<uint8_t>(kv.bytes, 0)), mb(C, std::vector<uint8_t>(kv.bytes, 0));
+    std::vector<uint8_t *> rpp(C), mpp(C);
+    for (uint32_t c = 0; c < C; ++c) { rpp[c] = rb[c].data(); mpp[c] = mb[c].data(); }
+    {
+        std::vector<uint8_t> qa((size_t) tsr_qa_lines(TSR_QA_A32, 128) * 64);
+        std::vector<float> h(128), pk(128);
+        for (uint32_t j = 0; j < n_old; ++j) {
+            for (auto & v : h) v = rnd_n(1.0f);
+            tsr_qact(TSR_QA_A32, h.data(), 128, qa.data());
+            tsr_ref_kvst(TSR_KV_V, &geo, rpp.data(), j, 1u, qa.data(), 0u, nullptr);
+            if ((j & 3u) == 0) for (auto & v : pk) v = rnd_n(1.0f);          // the pooled key is the same at the four cells of a pool
+            tsr_qact(TSR_QA_A32, pk.data(), 128, qa.data());
+            tsr_ref_kvst(TSR_KV_K, &geo, mpp.data(), j, 1u, qa.data(), 0u, nullptr);
+        }
+    }
+    for (uint32_t c = 0; c < C; ++c) {
+        W->put(c, (uint64_t) rp * 64, rb[c].data(), rb[c].size());
+        W->put(c, (uint64_t) mp * 64, mb[c].data(), mb[c].size());
+    }
+    const tsr_k_rows kraw = put_rows(W->alloc_io((uint64_t) T * 8 * 64), rnd_vec((size_t) T * 128, 1.0f), T, 128, 8);
+    const tsr_k_rows qidx = put_rows(W->alloc_io((uint64_t) T * 8 * G * 64), rnd_vec((size_t) T * 128 * G, 1.0f), T, 128 * G, 8 * G);
+    const uint32_t srow = tsr::plan::qsa::score_row_lines(n_kv);
+    const tsr_k_rows score = new_out(T, srow);
+    const tsr_k_rows mask = new_out(T, tsr_k_lines(n_kv));
+    std::vector<uint64_t> kidx(((T + 7u) / 8u) * 8u, 0);
+    for (uint32_t t = 0; t < T; ++t) kidx[t] = n_old + t;
+    const uint64_t kidx_off = W->alloc_io(kidx.size() * 8);
+    W->put(0, kidx_off, kidx.data(), kidx.size() * 8);
+    std::vector<int32_t> newp(4u * std::max(1u, n_new) + 64u, 0), newpos(std::max(1u, n_new) + 64u, 0);
+    for (uint32_t i = 0; i < n_new; ++i) {
+        const uint32_t b = 4u * (i % (n_old / 4u));
+        for (uint32_t k = 0; k < 4u; ++k) newp[4u * i + k] = (int32_t) (i % 5u == 4u ? b : b + k);   // every fifth entry is padding
+        newpos[i] = (int32_t) (n_old + 4u * i);
+    }
+    const uint64_t newp_off = W->alloc_io(newp.size() * 4), newpos_off = W->alloc_io(newpos.size() * 4);
+    W->put(0, newp_off, newp.data(), newp.size() * 4);
+    W->put(0, newpos_off, newpos.data(), newpos.size() * 4);
+    const uint64_t kn_off = W->alloc_io(8 * 64);
+    W->put_f32(kn_off, rnd_vec(128, 0.5f));
+    // pools for the general row: pool p = cells 4p .. 4p + 3
+    std::vector<int32_t> pidx(4u * 64u), pcell(64u);
+    for (uint32_t p = 0; p < 64u; ++p) {
+        for (uint32_t k = 0; k < 4u; ++k) pidx[4u * p + k] = (int32_t) (4u * p + k);
+        pcell[p] = (int32_t) (4u * p + 3u);
+    }
+    const uint64_t pidx_off = W->alloc_io(pidx.size() * 4), pcell_off = W->alloc_io(pcell.size() * 4);
+    W->put(0, pidx_off, pidx.data(), pidx.size() * 4);
+    W->put(0, pcell_off, pcell.data(), pcell.size() * 4);
+    // the descriptor: the rows a = 0 with nv pools; the last row general when asked
+    std::vector<uint32_t> pd(opl::PDESC_HDR_WORDS + opl::PDESC_ROW_WORDS * T, 0);
+    pd[0] = opl::PDESC_MAGIC; pd[1] = T; pd[2] = n_kv; pd[3] = opl::PDESC_MASK;
+    for (uint32_t t = 0; t < T; ++t) {
+        uint32_t * r = &pd[opl::PDESC_HDR_WORDS + opl::PDESC_ROW_WORDS * t];
+        const uint32_t nv = 6u + 7u * t;
+        if (general_row && t + 1u == T) { r[0] = 0; r[1] = 2; r[2] = nv; r[4] = 2; r[5] = 4u * 63u; r[6] = 4u * 63u + 1u; }
+        else { r[0] = opl::PDESC_LINEAR; r[2] = nv; r[3] = 0; r[4] = 3; }
+    }
+    const uint64_t pd_off = W->alloc_io(pd.size() * 4);
+    W->put(0, pd_off, pd.data(), pd.size() * 4);
+
+    tsr_kd_qsa_score sc{};
+    sc.score = score; sc.kraw = kraw; sc.qidx = qidx; sc.kv = kv; sc.raw_plane = rp; sc.mem_plane = mp; sc.kidx_src = H0(kidx_off);
+    sc.newp = H0(newp_off); sc.newpos = H0(newpos_off); sc.n_new = n_new; sc.knorm_w = H0(kn_off); sc.pdesc_src = H0(pd_off);
+    sc.n_dims = 64; sc.freq_base = 1.0e7f; sc.n_kv = n_kv; sc.T = T; sc.G = G;
+    tsr_kd_qsa_select se{};
+    se.mask = mask; se.score = score; se.pdesc_src = H0(pd_off); se.k = 4; se.n_kv = n_kv; se.T = T; se.n_pool = 64;
+    se.pool_idxs = H0(pidx_off); se.pool_cells = H0(pcell_off);
+    tsr_rec r1, r2;
+    if (!tsr_k_qsa_score(W->kenv, sc, &r1, &why) || !tsr_k_qsa_select(W->kenv, se, &r2, &why)) {
+        CHECK(false, "%s: encoder refused: %s", what, why.c_str());
+        return;
+    }
+    tsr_opl_builder b = new_builder();
+    if (!emit(b, r1, 0) || !emit(b, r2, 1)) return;
+    CHECK(b.n_ops() == 2 || b.n_joins() > 0, "%s: %u records", what, b.n_ops());
+    CHECK(b.op(1).dep0 == 0u || b.op(1).dep1 == 0u, "%s: QSA_SELECT does not depend on QSA_SCORE (the score rows)", what);
+    const run_result rr = run_list(b, what);
+    CHECK(rr.mism_exec == 0, "%s: %zu ranges differ", what, rr.mism_exec);
+    // the mask is a mask: every word is +0 or -inf
+    for (uint32_t t = 0; t < T && rr.dev_ok; ++t) {
+        const std::vector<uint8_t> row = W->dev_read(0, (uint64_t) (mask.h & 0x0FFFFFFFu) * 64 + (uint64_t) t * mask.stride * 64, (size_t) mask.stride * 64);
+        uint32_t zeros = 0;
+        for (uint32_t j = 0; j < 16u * mask.stride; ++j) {
+            uint32_t v;
+            memcpy(&v, row.data() + 4u * j, 4);
+            CHECK(v == 0u || v == 0xFF800000u, "%s: mask word %u of row %u is 0x%08x", what, j, t, v);
+            zeros += v == 0u;
+        }
+        const uint32_t nv = 6u + 7u * t;
+        CHECK(zeros >= std::min(nv, 4u) * 4u + 2u && zeros <= std::min(nv, 4u) * 4u + 3u + 12u,
+              "%s: row %u keeps %u cells", what, t, zeros);
+    }
+}
+
+static void test_qsa_kinds() {
+    printf("QSA_SCORE / QSA_SELECT\n");
+    test_qsa(1, 4, 512, 1, false);
+    test_qsa(1, 4, 512, 4, false);
+    test_qsa(2, 4, 1024, 7, false);
+    test_qsa(3, 2, 512, 3, true);
+    test_qsa(1, 1, 256, 0, false);
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// tsr_qsa_build: the descriptor and the mask summary from the kpool inputs of llama.cpp, then QSA_SELECT on the device with the
+// descriptor, against a brute-force top-K over the visible pools (the CPU's TOP_K / TOP_K_MASK semantics)
+// ---------------------------------------------------------------------------------------------
+struct qsa_scn {
+    uint32_t n_kv = 0, n_pool = 0, T = 0, K = 4;
+    std::vector<int32_t> cells, idxs, tail;
+    std::vector<uint16_t> mask;
+    std::vector<std::vector<uint32_t>> pools_of_row;     // the pools a row sees (for the oracle)
+};
+
+// llama.cpp's set_input_kpool for sequences given as lists of cells (position order). rows: (sequence, position) per token.
+static qsa_scn make_scn(const std::vector<std::vector<uint32_t>> & seq_cells, const std::vector<std::pair<uint32_t, uint32_t>> & rows,
+                        uint32_t n_kv, uint32_t n_pool_pad, uint32_t K) {
+    qsa_scn s;
+    s.n_kv = n_kv; s.n_pool = n_pool_pad; s.T = (uint32_t) rows.size(); s.K = K;
+    s.cells.assign(n_pool_pad, 0);
+    s.idxs.assign(4u * n_pool_pad, (int32_t) n_kv);
+    std::vector<uint32_t> start(seq_cells.size() + 1, 0);
+    uint32_t np = 0;
+    for (size_t q = 0; q < seq_cells.size(); ++q) {
+        start[q] = np;
+        for (size_t j = 0; j + 4 <= seq_cells[q].size() && np < n_pool_pad; j += 4, ++np) {
+            for (uint32_t k = 0; k < 4u; ++k) s.idxs[4u * np + k] = (int32_t) seq_cells[q][j + k];
+            s.cells[np] = (int32_t) seq_cells[q][j + 3];
+        }
+    }
+    s.mask.assign((size_t) s.T * n_pool_pad, 0xFC00u);
+    s.tail.assign(3u * s.T, (int32_t) n_kv);
+    s.pools_of_row.resize(s.T);
+    for (uint32_t t = 0; t < s.T; ++t) {
+        const uint32_t q = rows[t].first, pos = rows[t].second;       // the token is at position pos of sequence q
+        const uint32_t nv = (pos + 1u) / 4u, nt = (pos + 1u) % 4u;
+        for (uint32_t j = 0; j < nv; ++j) {
+            s.mask[(size_t) t * n_pool_pad + start[q] + j] = 0u;
+            s.pools_of_row[t].push_back(start[q] + j);
+        }
+        for (uint32_t k = 0; k < nt; ++k) s.tail[3u * t + k] = (int32_t) seq_cells[q][pos - k];
+    }
+    return s;
+}
+
+static void test_qsa_producer_case(const char * what, const qsa_scn & s, bool expect_linear, bool expect_fast) {
+    tsr_qsa_inputs in{};
+    in.n_kv = s.n_kv; in.n_pool = s.n_pool; in.n_tokens = s.T; in.k = s.K;
+    in.pool_cells = s.cells.data(); in.pool_idxs = s.idxs.data(); in.pool_mask = s.mask.data(); in.tail_idxs = s.tail.data();
+    tsr_qsa_desc d;
+    std::string why;
+    if (!tsr_qsa_build(in, 0x2000000u, &d, &why)) {
+        CHECK(false, "%s: %s", what, why.c_str());
+        return;
+    }
+    CHECK(d.all_linear == expect_linear, "%s: all_linear %d", what, (int) d.all_linear);
+    CHECK(!d.mask == expect_fast, "%s: the mask is %s", what, d.mask ? "needed" : "not needed");
+    CHECK(d.msum[0] == TSR_MSUM_MAGIC && d.msum[1] == s.T && d.msum[2] == s.n_kv && ((d.msum[3] & TSR_MSUM_GENERAL) != 0) == d.mask, "%s: msum header", what);
+    CHECK(d.words.size() == opl::PDESC_HDR_WORDS + (size_t) opl::PDESC_ROW_WORDS * s.T && d.words[0] == opl::PDESC_MAGIC, "%s: descriptor", what);
+    for (uint32_t t = 0; t < s.T; ++t) {
+        CHECK(d.rows[t].nv == s.pools_of_row[t].size(), "%s: row %u nv %u", what, t, d.rows[t].nv);
+        if (!d.mask) {
+            const uint32_t * q = &d.msum[TSR_MSUM_HDR_WORDS + TSR_MSUM_ROW_WORDS * t];
+            CHECK(q[0] == d.rows[t].a && q[1] == d.rows[t].a + 4u * d.rows[t].nv + d.rows[t].n_tail, "%s: FAST run of row %u", what, t);
+        }
+    }
+    // QSA_SELECT on the device: scores written here, the mask against the brute-force set
+    if (!d.mask) return;
+    const uint32_t Ls = tsr_k_lines(s.n_kv), srow = Ls + tsr_k_lines(Ls) + 1u, T = s.T;
+    const tsr_k_rows score = new_out(T, srow), mask = new_out(T, Ls);
+    std::vector<std::vector<uint32_t>> want(T, std::vector<uint32_t>(16u * Ls, 0xFF800000u));
+    for (uint32_t t = 0; t < T; ++t) {
+        std::vector<uint32_t> words(16u * Ls, 0u);
+        std::vector<uint32_t> sc(s.pools_of_row[t].size());
+        for (uint32_t j = 0; j < sc.size(); ++j) {
+            sc[j] = f2b(std::fabs(rnd_n(2.0f)) + (rnd_u(5) == 0 ? 0.0f : 0.0f));
+            const uint32_t pool = s.pools_of_row[t][j];
+            if (d.rows[t].linear) for (uint32_t k = 0; k < 4u; ++k) words[(uint32_t) s.idxs[4u * pool + k]] = sc[j];
+            else words[(uint32_t) s.cells[pool]] = sc[j];
+        }
+        if (!d.rows[t].linear)       // pools of the other sequences score high: the general path must not look at them
+            for (uint32_t pl = 0; pl < s.n_pool; ++pl)
+                if (std::find(s.pools_of_row[t].begin(), s.pools_of_row[t].end(), pl) == s.pools_of_row[t].end() && s.cells[pl] > 0)
+                    words[(uint32_t) s.cells[pl]] = f2b(1.0e20f);
+        std::vector<uint32_t> idx(sc.size());
+        for (uint32_t j = 0; j < idx.size(); ++j) idx[j] = j;
+        std::sort(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) { return sc[a] != sc[b] ? sc[a] > sc[b] : a < b; });
+        std::vector<bool> keep(sc.size(), idx.size() <= s.K);
+        for (uint32_t i = 0; i < std::min<size_t>(s.K, idx.size()); ++i) keep[idx[i]] = true;
+        for (uint32_t j = 0; j < sc.size(); ++j)
+            if (keep[j]) for (uint32_t k = 0; k < 4u; ++k) want[t][(uint32_t) s.idxs[4u * s.pools_of_row[t][j] + k]] = 0u;
+        for (uint32_t k = 0; k < d.rows[t].n_tail; ++k) want[t][d.rows[t].tail[k]] = 0u;
+        // rows as QSA_SCORE leaves them: the scored groups (linear: [floor16(a / 16), ...), else all) and their maxima
+        uint32_t g0 = 0, g1 = Ls;
+        if (d.rows[t].linear) { g0 = (d.rows[t].a >> 4) & ~15u; g1 = (d.rows[t].a + 4u * d.rows[t].nv + 15u) >> 4; }
+        if (g1 > g0) {
+            W->put(0, (uint64_t) (score.h & 0x0FFFFFFFu) * 64 + ((uint64_t) t * srow + g0) * 64, words.data() + 16u * g0, 64u * (g1 - g0));
+            std::vector<uint32_t> gm(((g1 + 15u) / 16u - g0 / 16u) * 16u, 0u);
+            for (uint32_t g = g0; g < g1; ++g) gm[g - g0] = tsr_ref_red_row(TSR_RED_KIND_MAX, TSR_RED_POST_NONE, words.data() + 16u * g, 16u, 0u, 0u);
+            W->put(0, (uint64_t) (score.h & 0x0FFFFFFFu) * 64 + ((uint64_t) t * srow + Ls + g0 / 16u) * 64, gm.data(), gm.size() * 4);
+        }
+    }
+    std::vector<uint32_t> pidx(s.idxs.begin(), s.idxs.end()), pcell(s.cells.begin(), s.cells.end());
+    const uint64_t pidx_off = W->alloc_io(pidx.size() * 4 + 64), pcell_off = W->alloc_io(pcell.size() * 4 + 64), pd_off = W->alloc_io(d.words.size() * 4 + 64);
+    W->put(0, pidx_off, pidx.data(), pidx.size() * 4);
+    W->put(0, pcell_off, pcell.data(), pcell.size() * 4);
+    W->put(0, pd_off, d.words.data(), d.words.size() * 4);
+    tsr_kd_qsa_select se{};
+    se.mask = mask; se.score = { score.h, srow }; se.pdesc_src = H0(pd_off); se.k = s.K; se.n_kv = s.n_kv; se.T = T; se.n_pool = s.n_pool;
+    se.pool_idxs = H0(pidx_off); se.pool_cells = H0(pcell_off);
+    tsr_rec r;
+    if (!tsr_k_qsa_select(W->kenv, se, &r, &why)) {
+        CHECK(false, "%s: encoder refused: %s", what, why.c_str());
+        return;
+    }
+    tsr_opl_builder b = new_builder();
+    if (!emit(b, r, 0)) return;
+    const run_result rr = run_list(b, what);
+    for (uint32_t t = 0; t < T && rr.dev_ok; ++t) {
+        const std::vector<uint8_t> row = W->dev_read(0, (uint64_t) (mask.h & 0x0FFFFFFFu) * 64 + (uint64_t) t * mask.stride * 64, (size_t) Ls * 64);
+        size_t bad = 0;
+        for (uint32_t c = 0; c < 16u * Ls; ++c) {
+            uint32_t v;
+            memcpy(&v, row.data() + 4u * c, 4);
+            bad += v != want[t][c];
+        }
+        CHECK(bad == 0, "%s: mask row %u has %zu words that differ from the brute-force set", what, t, bad);
+    }
+}
+
+static void test_qsa_producer() {
+    printf("tsr_qsa_build\n");
+    std::vector<uint32_t> one(240);
+    for (uint32_t i = 0; i < 240; ++i) one[i] = i;
+    // a single sequence from an empty cache: decode at 21 tokens (nv 5, tail 2) and prefill rows: LINEAR; K = 4: select on the device
+    test_qsa_producer_case("one sequence, decode 21", make_scn({ one }, { { 0, 20 } }, 2048, 64, 4), true, false);
+    test_qsa_producer_case("one sequence, rows 29..32", make_scn({ one }, { { 0, 29 }, { 0, 30 }, { 0, 31 }, { 0, 32 } }, 2048, 64, 4), true, false);
+    // nv <= K for every row: the FAST summary, no mask
+    test_qsa_producer_case("one sequence, short", make_scn({ one }, { { 0, 6 }, { 0, 14 } }, 2048, 64, 4), true, true);
+    // two sequences whose cells interleave: the second one's pools are not linear
+    std::vector<uint32_t> even, odd;
+    for (uint32_t i = 0; i < 120; ++i) { even.push_back(2u * i); odd.push_back(2u * i + 1u); }
+    test_qsa_producer_case("two interleaved sequences", make_scn({ even, odd }, { { 0, 63 }, { 1, 70 }, { 1, 71 } }, 2048, 128, 4), false, false);
+    // a sequence that does not start at cell 0 and has a gap
+    std::vector<uint32_t> hole;
+    for (uint32_t i = 0; i < 100; ++i) hole.push_back(i < 40 ? 10u + i : 100u + i);
+    test_qsa_producer_case("a sequence with a hole", make_scn({ hole }, { { 0, 60 } }, 2048, 64, 4), false, false);
+    // refusals
+    qsa_scn bad = make_scn({ one }, { { 0, 20 } }, 2048, 64, 4);
+    bad.mask[3] = 0x3C00u;                                    // 1.0
+    tsr_qsa_inputs in{};
+    in.n_kv = 2048; in.n_pool = 64; in.n_tokens = 1; in.k = 4;
+    in.pool_cells = bad.cells.data(); in.pool_idxs = bad.idxs.data(); in.pool_mask = bad.mask.data(); in.tail_idxs = bad.tail.data();
+    tsr_qsa_desc d;
+    std::string why;
+    CHECK(!tsr_qsa_build(in, 0, &d, &why), "a mask value of 1.0 is refused");
+    bad = make_scn({ one }, { { 0, 20 } }, 2048, 64, 4);
+    bad.mask[40] = 0u;                                         // a second run
+    in.pool_mask = bad.mask.data();
+    CHECK(!tsr_qsa_build(in, 0, &d, &why) && why.find("one run") != std::string::npos, "two runs are refused: %s", why.c_str());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1100,6 +1425,7 @@ int main() {
     if (want("rms")) test_rms_kinds();
     if (want("rope")) test_rope_kinds();
     if (want("fa")) test_fa_kinds();
+    if (want("qsa")) { test_qsa_kinds(); test_qsa_producer(); }
     if (want("layer")) {
         printf("layer\n");
         for (uint32_t T : { 1u, 5u, 17u }) test_layer(T);

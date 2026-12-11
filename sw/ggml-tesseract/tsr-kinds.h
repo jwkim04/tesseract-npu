@@ -231,6 +231,41 @@ struct tsr_kd_flash_attn {
     uint32_t msum_h = tsr::opl::HANDLE_NONE, mask_h = tsr::opl::HANDLE_NONE;
 };
 
+// QSA_SCORE (SW-125; opl.hpp qsas): Qwen4's indexer of one sparse-attention layer: the raw store of T keys into the RAW plane,
+// the pooled keys of the new pools into the MEM plane, and the per-cell scores of the T query rows over MEM.
+//   kraw / qidx   T rows of 128 / 128 G f32 (the raw keys, the normed and rotated query heads)
+//   score         T rows of L(n_kv) + L(L(n_kv)) lines: the scores, then the group maxima (stride >= that); not written with
+//                 pool_only / skip_score
+//   kv            the geometry of both planes: E = 128; raw_plane / mem_plane their base beats
+//   kidx_src      handle of T I64 cells of the new tokens (a preload source, written before the launch)
+//   newp / newpos handles of the device tensors new_pool_idxs (I32 [4, n_new]) and new_pool_pos (I32, the first n_new words)
+//   knorm_w       handle of the 128 f32 of the pooled key's norm weight (raw f32, L lines)
+//   pdesc_src     handle of the pool descriptor image (opl.hpp PDESC), a preload source
+//   rope: the NEOX rotation of the pooled key: n_dims of 128, TS = powf(freq_base, -2 / n_dims), attention factor, frequency scale
+struct tsr_kd_qsa_score {
+    tsr_k_rows score, kraw, qidx;
+    tsr_k_kv kv;
+    uint32_t raw_plane = 0, mem_plane = 0;
+    uint32_t kidx_src = tsr::opl::HANDLE_NONE;
+    uint32_t newp = tsr::opl::HANDLE_NONE, newpos = tsr::opl::HANDLE_NONE, n_new = 0;
+    uint32_t knorm_w = tsr::opl::HANDLE_NONE;
+    float eps = 1e-6f, w_head = 1.0f / 11.313708498984761f;
+    uint32_t n_dims = 64;
+    float freq_base = 10000.0f, attn_factor = 1.0f, freq_scale = 1.0f;
+    uint32_t pdesc_src = tsr::opl::HANDLE_NONE;
+    uint32_t n_kv = 0, T = 0, G = 0;
+    bool pool_only = false, skip_score = false;
+};
+
+// QSA_SELECT (SW-126; opl.hpp qsel): the mask of the best K pools of each token row. mask: T rows of L(n_kv) lines (the f32 mask
+// FLASH_ATTN reads as its MASK handle); score as above; pool_idxs / pool_cells the device tensors (I32 [4, n_pool], I32 [n_pool]).
+struct tsr_kd_qsa_select {
+    tsr_k_rows mask, score;
+    uint32_t pdesc_src = tsr::opl::HANDLE_NONE;
+    uint32_t k = 0, n_kv = 0, T = 0, n_pool = 0;
+    uint32_t pool_idxs = tsr::opl::HANDLE_NONE, pool_cells = tsr::opl::HANDLE_NONE;
+};
+
 // ---------------------------------------------------------------------------------------------
 // Encoders
 // ---------------------------------------------------------------------------------------------
@@ -245,6 +280,8 @@ bool tsr_k_rope(const tsr_kenv & env, const tsr_kd_rope & d, tsr_rec * out, std:
 bool tsr_k_cpy(const tsr_kenv & env, const tsr_kd_cpy & d, tsr_rec * out, std::string * why);
 bool tsr_k_set_rows_kv(const tsr_kenv & env, const tsr_kd_set_rows & d, tsr_rec * out, std::string * why);
 bool tsr_k_flash_attn(const tsr_kenv & env, const tsr_kd_flash_attn & d, tsr_rec * out, std::string * why);
+bool tsr_k_qsa_score(const tsr_kenv & env, const tsr_kd_qsa_score & d, tsr_rec * out, std::string * why);
+bool tsr_k_qsa_select(const tsr_kenv & env, const tsr_kd_qsa_select & d, tsr_rec * out, std::string * why);
 
 // Is a MUL_MAT record deferrable (SW §9.3): the image has MUL_MAT_BEGIN and MUL_MAT_END, the record is one T tile and has no
 // ACC_DST / addend problem for the planner. The builder then lowers it as BEGIN / END when emitted with defer = true.

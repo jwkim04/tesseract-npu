@@ -196,6 +196,10 @@ def shape_of(kind_name, a):
             return "%d rows of %d lines" % (a[5], a[4])
         if kind_name == "MOE_ROUTE":
             return "%d experts, top %d, T=%d" % (a[5], a[6], a[7])
+        if kind_name == "QSA_SCORE":
+            return "kv %d tokens %d heads %d new pools %d" % (a[22], a[23] & 0xFFFF, a[23] >> 16, a[12])
+        if kind_name == "QSA_SELECT":
+            return "kv %d tokens %d top %d" % (a[6], a[7], a[5])
         if kind_name == "SSM_CONV":
             return "%d ch, d_conv %d, T=%d" % (a[7], a[8], a[9])
         if kind_name == "GATED_DELTA_NET":
