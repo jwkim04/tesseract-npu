@@ -1,0 +1,90 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 4485e4436..3a9d5dbe4 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -670,6 +670,13 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
+             // but is still wrong for cases like --no-kv-offload.
+             ggml_backend_dev_t device_layer = model.dev_layer(node.il);
+ 
++            // the CPU keeps the fused top-k mask when the layer's device has no kernel for it: one node, where the unfused
++            // chain is about 22 nodes that the scheduler would scatter over both devices
++            if (probe.op == LLM_FUSED_OP_TOP_K_MASK && device_fused != nullptr &&
++                    ggml_backend_dev_type(device_fused) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++                continue;
++            }
++
+             if (device_fused != device_layer) {
+                 LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
+                         "is assigned to device %s (usually due to missing support)\n",
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 3866d5980..f46a551b9 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -16,6 +16,41 @@
+ // llama_memory_hybrid_idx
+ //
+ 
++// Whether the device of layer il can write a pooled key into the pooled part of a row of the indexer cache: the ggml_set_rows into
++// the view at byte offset (row - pooled) of the cache that kpool_access::scatter_pooled builds. The cache tensors are allocated
++// ahead of the graph, so a scheduler that finds this node unsupported has no other backend to give it to and stops. The probe uses
++// the cache's own name, type and shape, in a buffer of the device's type that holds nothing (as weight_buft_supported does).
++static bool idx_kpool_set_rows_supported(const llama_model & model, const llama_hparams & hp, int il, ggml_type type_k, uint32_t kv_size, uint32_t n_stream) {
++    ggml_init_params params = {
++        /*.mem_size   =*/ ggml_tensor_overhead()*8,
++        /*.mem_buffer =*/ NULL,
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr ctx_ptr { ggml_init(params) };
++    if (!ctx_ptr) {
++        return false;
++    }
++    ggml_context * ctx = ctx_ptr.get();
++
++    const int64_t n_embd_k = hp.n_embd_k_gqa(il);
++    const int64_t n_pooled = hp.indexer_head_size;
++
++    ggml_tensor * k = ggml_new_tensor_3d(ctx, type_k, n_embd_k, kv_size, n_stream);
++    ggml_format_name(k, "cache_idx_k_l%d", il);
++    ggml_tensor * pooled = ggml_view_2d(ctx, k, n_pooled, (int64_t) kv_size*n_stream, k->nb[1], ggml_row_size(k->type, n_embd_k - n_pooled));
++    ggml_tensor * values = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_pooled, 8);
++    ggml_tensor * idxs   = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 8);
++    ggml_tensor * op     = ggml_set_rows(ctx, pooled, values, idxs);
++
++    ggml_backend_dev_t dev = model.dev_layer(il);
++    k->buffer = ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev), 0);
++    const bool ok = ggml_backend_dev_supports_op(dev, op);
++    ggml_backend_buffer_free(k->buffer);
++    k->buffer = nullptr;
++
++    return ok;
++}
++
+ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+         const llama_model & model,
+                      bool   no_alloc,
+@@ -63,10 +98,24 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+         hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
+         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
+ 
++        // a k-pool indexer cache lives on the layers' device only if that device can scatter the pooled keys into it; else it stays in
++        // host memory and the CPU runs the indexer
++        bool offload_idx = offload;
++        if (offload_idx && model.hparams.indexer_kpool > 0) {
++            for (uint32_t il = 0; il < hparams_idx.n_layer() && offload_idx; ++il) {
++                if (hparams_idx.has_kv(il) && filter_idx(il)) {
++                    offload_idx = idx_kpool_set_rows_supported(model, hparams_idx, il, type_k, kv_size, unified ? 1 : n_seq_max);
++                }
++            }
++            if (!offload_idx) {
++                LLAMA_LOG_INFO("%s: the indexer KV cache stays in host memory: the device cannot scatter the pooled keys into it\n", __func__);
++            }
++        }
++
+         LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
+ 
+         return new llama_kv_cache(
+-            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
++            model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload_idx, unified,
+             kv_size, n_seq_max, n_swa, swa_type,
+             nullptr, filter_idx, nullptr, nullptr, "idx_");
+     }()) {}
