@@ -72,6 +72,11 @@ struct tsr_kv_shape {
     uint32_t LG = 0;          // tsr_kv_lg_min(kv_size, C)
     size_t   row_bytes = 0;   // E/32 * 34 (ggml q8_0 row)
     uint64_t plane_bytes = 0; // per channel: tsr_kv_plane_beats * 64
+    // Qwen4's index cache `cache_idx_k_l<n>` (AT-23): E = 256 = the raw key (128, blocks 0 .. 3 of a row) | the pooled key
+    // (128, blocks 4 .. 7). It is two planes of E = 128 per stream, RAW (V layout) and MEM (K layout: the pooled key at all
+    // four member cells of its pool); plane_bytes is one such plane. The raw half of a ggml row is byte-identical to the
+    // CPU's; the pooled half differs at the non-representative cells of a pool (AT-23).
+    bool     idx = false;
 };
 
 // A KV-cache tensor the device can hold (AT §4.1, §4.6, §12): the name above, ggml type q8_0
@@ -108,13 +113,14 @@ struct tsr_kv_tensor {
     uint64_t     vaddr = 0;     // virtual address of byte 0 (tensor->data)
     size_t       nbytes = 0;    // ggml nbytes = n_stream * kv_size * row_bytes
     tsr_kv_shape shape;
-    std::vector<tsr_kv_plane> planes;   // one per stream
+    std::vector<tsr_kv_plane> planes;   // one per stream; an index cache: RAW, MEM of stream 0, then of stream 1, ...
 };
 
 // Where an address of a KV buffer points (a view's data: view_src->data + view_offs).
 struct tsr_kv_view {
     const tsr_kv_tensor * t = nullptr;
-    const tsr_kv_plane  * plane = nullptr;   // the stream's plane
+    const tsr_kv_plane  * plane = nullptr;   // the stream's plane (an index cache: its RAW plane)
+    const tsr_kv_plane  * mem = nullptr;     // an index cache: the stream's MEM plane, else nullptr
     uint32_t stream = 0;
     uint32_t cell0 = 0;         // the cell (row) of the stream the address falls in
     uint32_t byte_in_row = 0;   // offset inside that row (0 for every view the device accepts)
@@ -162,6 +168,10 @@ private:
     // stream's ggml image (rel relative to the stream's first byte).
     void stream_access(const tsr_kv_tensor & t, const tsr_kv_plane & p, uint64_t rel, size_t n, const uint8_t * src,
                        uint8_t * dst, uint8_t value);
+    // The same for an index cache's stream (AT-23): whole ggml rows of 272 bytes are the raw half (RAW plane) and the pooled
+    // half (MEM plane); a partial half-row is read, patched and written back.
+    void idx_access(const tsr_kv_tensor & t, uint32_t stream, uint64_t rel, size_t n, const uint8_t * src, uint8_t * dst,
+                    uint8_t value);
 
     uint32_t num_ch_;
     tsr_range_alloc * heap_;

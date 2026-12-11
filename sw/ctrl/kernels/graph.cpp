@@ -167,6 +167,8 @@ constexpr kind_slot make_slot(uint32_t kind) {
     if (kind == opl::K_HC_MIX) return slot_for(&kind_hc_mix, opl::kind_nargs(kind));
     if (kind == opl::K_HC_POST) return slot_for(&kind_hc_post, opl::kind_nargs(kind));
     if (kind == opl::K_PLE_GATE) return slot_for(&kind_ple_gate, opl::kind_nargs(kind));
+    if (kind == opl::K_QSA_SCORE) return slot_for(&kind_qsa_score, opl::kind_nargs(kind));
+    if (kind == opl::K_QSA_SELECT) return slot_for(&kind_qsa_select, opl::kind_nargs(kind));
     if (kind == opl::K_SOFTPLUS) return slot_for(&kind_softplus, opl::kind_nargs(kind));
     if (kind == opl::K_SSM_CONV) return slot_for(&kind_ssm_conv, opl::kind_nargs(kind));
     if (kind == opl::K_GATED_DELTA_NET) return slot_for(&kind_gated_delta_net, opl::kind_nargs(kind));

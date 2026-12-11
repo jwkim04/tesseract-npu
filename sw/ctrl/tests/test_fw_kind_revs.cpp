@@ -30,6 +30,8 @@
 //                       ACC_DST, per-token addend rows, dense and strided y rows); the outputs are MUL_MAT's
 //         MUL_MAT_ID    the gate-up form (x shared by the slots, Q4_K) and the down form (x per slot, Q8_0, scale table)
 //         SOFTPLUS, SSM_CONV, GATED_DELTA_NET   small fixed records (SW §7.10)
+//         QSA_SCORE, QSA_SELECT   a layer of the indexer: the raw store, pooling and the score of linear and general rows,
+//                       POOL_ONLY, then the selection of the best pools (K 2 and K 6) of linear and general rows
 //         FILL          a state cell row, a decode row, one word, strided rows, a two-tile op; values 0, 1.0, -0, a NaN with a
 //                       payload and an infinity (a raw store)
 //       GATED_DELTA_NET has two paths (SW-78), chosen from CAPS, so its table has two rows. The default row is the run
@@ -140,6 +142,8 @@ const char * const WATCH[] = {
     "fill_run(",
     // the Qwen4 kinds: one general function each
     "hc_mix_run(", "hc_post_run(", "ple_gate_run(",
+    // the QSA kinds: one general function each, no fast entry
+    "qsa_score_run(", "qsa_select_run(",
     // GATED_DELTA_NET's token block pipeline (the fused path, SW-70) and the two token steps of the head by head
     // pipeline (SW-78): the composition and the fused GDN op
     "gdn_run_tok(", "gdn_step_composed(", "gdn_step_fused(",
@@ -1263,6 +1267,76 @@ void corpus_set_rows(launch_ctx & c) {
     }
 }
 
+// The QSA kinds (SW-125, SW-126): RAW (V layout, vB) and MEM (K layout, kB) planes of E = 128 as make_planes builds them; the
+// score and mask rows hold 0xA5 bytes before the launch, so a word the kinds skip shows in the digest.
+void corpus_qsa(launch_ctx & c) {
+    struct qc { const char * what; uint32_t T, G, n_kv, n_new, K; bool general; bool pool_only; };
+    static const qc cases[] = {
+        { "QSA_SCORE + QSA_SELECT, T 1, G 4, 3 new pools, K 2", 1, 4, 512, 3, 2, false, false },
+        { "QSA_SCORE + QSA_SELECT, T 2, G 4, 5 new pools, K 3, a general row", 2, 4, 512, 5, 3, true, false },
+        { "QSA_SCORE POOL_ONLY, T 7, 18 new pools", 7, 4, 512, 18, 2, false, true },
+    };
+    for (const qc & q : cases) {
+        planes p = make_planes(c, 128, q.n_kv, q.n_kv / 2u);
+        const uint32_t Ls = L16(q.n_kv), srow = Ls + L16(Ls) + 1u, T = q.T, G = q.G;
+        const uint32_t kraw = c.take(uint64_t(T) * 9u), qidx = c.take(uint64_t(T) * (8u * G + 1u)), score = c.take(uint64_t(T) * srow),
+                       mask = c.take(uint64_t(T) * (Ls + 1u)), newp = c.take(16u), newpos = c.take(4u), knorm = c.take(8u),
+                       pidx = c.take(16u), pcell = c.take(4u), pdh = c.take(16u, 0), kidxh = c.take(L16(2u * T), 0);
+        put_f32_rows(c.sim, &c.r, kraw, T, 9u, 128, 1.0f);
+        put_f32_rows(c.sim, &c.r, qidx, T, 8u * G + 1u, 128u * G, 1.0f);
+        put_f32_rows(c.sim, &c.r, knorm, 1, 8u, 128, 1.0f);
+        std::vector<uint32_t> np(16u * 16u, 0u), npos(16u * 4u, 0u), pi(16u * 16u), pc(16u * 4u);
+        for (uint32_t i = 0; i < q.n_new; ++i) {
+            for (uint32_t k = 0; k < 4u; ++k) np[4u * i + k] = i % 4u == 3u ? 4u * i : 4u * i + k;      // every fourth entry is padding
+            npos[i] = 40u + 4u * i;
+        }
+        for (uint32_t i = 0; i < 64u; ++i) {
+            for (uint32_t k = 0; k < 4u; ++k) pi[4u * i + k] = 4u * i + k;
+            pc[i] = 4u * i + 3u;
+        }
+        auto wr = [&](uint32_t h, const std::vector<uint32_t> & v) {
+            tsr_sim_dram_write(c.sim, h >> 28, uint64_t(h & 0x0FFFFFFFu) * LINE, v.data(), v.size() * 4u);
+        };
+        wr(newp, np); wr(newpos, npos); wr(pidx, pi); wr(pcell, pc);
+        std::vector<uint32_t> kidx(L16(2u * T) * 16u, 0u);
+        for (uint32_t t = 0; t < T; ++t) kidx[2u * t] = q.n_kv / 2u + t;
+        wr(kidxh, kidx);
+        std::vector<uint32_t> pd(opl::PDESC_HDR_WORDS + opl::PDESC_ROW_WORDS * T, 0u);
+        pd[0] = opl::PDESC_MAGIC; pd[1] = T; pd[2] = q.n_kv; pd[3] = opl::PDESC_MASK;
+        for (uint32_t t = 0; t < T; ++t) {
+            uint32_t * r = &pd[opl::PDESC_HDR_WORDS + opl::PDESC_ROW_WORDS * t];
+            if (q.general && t + 1u == T) { r[0] = 0; r[1] = 1; r[2] = 7; r[4] = 1; r[5] = 4u * 20u; }
+            else { r[0] = opl::PDESC_LINEAR; r[2] = 5u + 4u * t; r[3] = t; r[4] = 2; }
+        }
+        pd.resize(16u * 16u, 0u);
+        wr(pdh, pd);
+        opl::writer w(opl::F_STOP_ON_ERROR, 0x5153u);
+        const uint32_t pre_k = w.pre_kv_idx(kidxh, T), pre_pd = w.pre_pdesc(pdh, T);
+        opl::qsa_score_args sa{};
+        sa.score = score; sa.score_stride = srow; sa.kraw = kraw; sa.kraw_stride = 9u; sa.qidx = qidx; sa.qidx_stride = 8u * G + 1u;
+        sa.raw_plane = p.vB; sa.mem_plane = p.kB; sa.geom = opl::geom_word(2u, p.LG); sa.kidx = pre_k; sa.newp = newp; sa.newpos = newpos;
+        sa.n_new = q.n_new; sa.knorm_w = knorm; sa.eps = 0x358637BDu; sa.inv_d = 0x3C000000u; sa.rope_ts = 0x3F5413CDu;
+        sa.rope_m = 0x3F800000u; sa.rope_fs = 0x3F800000u; sa.rope_dims = 64u | (128u << 16); sa.w_head = 0x3DB504F3u; sa.pdesc = pre_pd;
+        sa.n_kv = q.n_kv; sa.t_heads = T | (G << 16); sa.flags = q.pool_only ? opl::qsas::FLAG_POOL_ONLY : 0u;
+        const uint32_t s = w.add_qsa_score(sa);
+        if (!q.pool_only) {
+            opl::qsa_select_args se{};
+            se.mask = mask; se.mask_stride = Ls + 1u; se.score = score; se.score_stride = srow; se.pdesc = pre_pd; se.k = q.K; se.n_kv = q.n_kv;
+            se.t = T; se.pool_idxs = pidx; se.pool_cells = pcell; se.n_pool = 64u;
+            w.add_qsa_select(se, { s });
+        }
+        std::vector<region> out;
+        plane_regions(c, p, out);
+        if (!q.pool_only) {
+            rows_region(out, score, T, srow, srow);
+            rows_region(out, mask, T, Ls + 1u, Ls);
+        }
+        run(c, q.pool_only ? opl::K_QSA_SCORE : opl::K_QSA_SELECT, q.what, w, out, false,
+            q.pool_only ? general_path("qsa_score_run(") : general_path("qsa_select_run("));
+    }
+}
+
+
 void corpus_fa(launch_ctx & c) {
     struct fc {
         const char * what;
@@ -1540,6 +1614,7 @@ int main(int argc, char ** argv) {
         corpus_fill(c);
         c.r = corpus_base;
         corpus_hc(c);
+        corpus_qsa(c);
     });
     // The composed path of GATED_DELTA_NET (SW-78): a simulator without CAPS bit 8, the same PRNG state, the corpus of
     // revision 1. Its softplus / ssm_conv digests are the default run's and are not recorded.

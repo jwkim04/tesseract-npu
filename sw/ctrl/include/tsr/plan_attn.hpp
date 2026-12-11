@@ -300,3 +300,5 @@ static_assert(fa_u200_total(64, 2, 7, 1, 4096, 64) != 0u && fa_u200_total(128, 8
 }  // namespace plan
 
 }  // namespace tsr
+
+#include "tsr/plan_qsa.hpp"   // the QSA planners (they use plan::attn)

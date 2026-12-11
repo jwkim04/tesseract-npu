@@ -232,13 +232,15 @@ The argument words of each kind are in [SW](design/06-software-verification.md) 
 | 0x22 | FILL | 1 | `k_elem.cpp` | Stores one f32 word into every element of f32 rows, without reading them (SW-109). |
 | 0x23 | HC_MIX | 1 | `k_hc.cpp` | The hyper-connection mixer of Qwen4: grouped RMS norm, the two weight products, SiLU, the sigmoid gate and the sum over the streams (SW-122). |
 | 0x24 | HC_POST | 1 | `k_hc.cpp` | The hyper-connection combine: every stream adds the block output scaled by 2 sigmoid(inject) (SW-122). |
+| 0x25 | QSA_SCORE | 1 | `k_qsa.cpp` | The indexer of a Qwen4 sparse-attention layer: the raw key store, the pooled keys of the new pools and the per-cell scores of the query rows (SW-125). |
+| 0x26 | QSA_SELECT | 1 | `k_qsa.cpp` | The best pools of each token row and the f32 attention mask FLASH_ATTN reads (SW-126). |
 | 0x27 | PLE_GATE | 1 | `k_hc.cpp` | The gate of the per-layer embedding of Qwen4: dot product, signed square root, sigmoid, and the value times the gate (SW-123). |
 | 0x2D | SOFTPLUS | 1 | `gdn_kinds.cpp` | log(1 + exp(x)) of the gate tensors of a Gated DeltaNet layer (SW §7.10, SW-69). |
 | 0x2E | SSM_CONV | 1 | `gdn_kinds.cpp` | The causal convolution of a Gated DeltaNet layer with its rolling state, optionally followed by SILU (SW-68). |
 | 0x2F | GATED_DELTA_NET | 2 | `gdn_kinds.cpp` | The delta-rule recurrence of a Gated DeltaNet layer (SW-67). On a device with `CAPS` bit 8 it uses the fused path (SW-78). |
 
-Kind numbers 0x25, 0x26 and 0x28 to 0x2C are unassigned and 0x30 to 0x3F are test kinds. The signature of this
-table (27 kinds) is `0x2605`.
+Kind numbers 0x28 to 0x2C are unassigned and 0x30 to 0x3F are test kinds. The signature of this
+table (29 kinds) is `0xTBDx`.
 
 ## Releases
 

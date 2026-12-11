@@ -449,6 +449,59 @@ bool tsr_k_set_rows_kv(const tsr_kenv & env, const tsr_kd_set_rows & d, tsr_rec 
     return finish(env, out, why);
 }
 
+bool tsr_k_qsa_score(const tsr_kenv & env, const tsr_kd_qsa_score & d, tsr_rec * out, std::string * why) {
+    *out = tsr_rec();
+    namespace qs = opl::qsas;
+    if (d.T == 0 || d.G == 0 || d.n_kv == 0 || d.kv.E != 128u || d.kv.LG == 0 || d.n_dims == 0) {
+        return kfail(why, "QSA_SCORE: T %u, G %u, n_kv %u, E %u, LG %u, n_dims %u", d.T, d.G, d.n_kv, d.kv.E, d.kv.LG, d.n_dims);
+    }
+    if (d.kv.C != env.num_ch) {
+        return kfail(why, "QSA_SCORE: the plane geometry has %u channels, the device %u", d.kv.C, env.num_ch);
+    }
+    if (d.kidx_src == opl::HANDLE_NONE || d.pdesc_src == opl::HANDLE_NONE || d.raw_plane % 64u != 0 || d.mem_plane % 64u != 0) {
+        return kfail(why, "QSA_SCORE: no cell indices or descriptor, or a plane that is not 4 KiB aligned");
+    }
+    if (d.n_new != 0 && (d.newp == opl::HANDLE_NONE || d.newpos == opl::HANDLE_NONE || d.knorm_w == opl::HANDLE_NONE)) {
+        return kfail(why, "QSA_SCORE: %u new pools without their lists or the norm weight", d.n_new);
+    }
+    const bool scoring = !d.pool_only && !d.skip_score;
+    if (!rows_ok("kraw", d.kraw, d.T, 8u, why) || (scoring && !rows_ok("qidx", d.qidx, d.T, 8u * d.G, why)) ||
+        (scoring && !rows_ok("score", d.score, d.T, tsr::plan::qsa::score_row_lines(d.n_kv), why))) {
+        return false;
+    }
+    out->kind = opl::K_QSA_SCORE;
+    out->n_args = qs::NARGS;
+    const uint32_t ts = bits(powf(d.freq_base, -2.0f / (float) d.n_dims));
+    const opl::qsa_score_args w{ d.score.h, d.score.stride, d.kraw.h, d.kraw.stride, d.qidx.h, d.qidx.stride, d.raw_plane, d.mem_plane,
+                                 d.kv.geom_word(), 0u, d.newp, d.newpos, d.n_new, d.knorm_w, bits(d.eps), bits(1.0f / 128.0f), ts,
+                                 bits(d.attn_factor), bits(d.freq_scale), d.n_dims | (128u << 16), bits(d.w_head), 0u, d.n_kv,
+                                 d.T | (d.G << 16), (d.pool_only ? qs::FLAG_POOL_ONLY : 0u) | (d.skip_score ? qs::FLAG_SKIP_SCORE : 0u) };
+    opl::put_args(w, out->args);
+    out->pre.push_back({ qs::KIDX, d.kidx_src, opl::PRE_KVIDX_BYTES * d.T });
+    out->pre.push_back({ qs::PDESC, d.pdesc_src, opl::pdesc_bytes(d.T) });
+    return finish(env, out, why);
+}
+
+bool tsr_k_qsa_select(const tsr_kenv & env, const tsr_kd_qsa_select & d, tsr_rec * out, std::string * why) {
+    *out = tsr_rec();
+    namespace ql = opl::qsel;
+    if (d.T == 0 || d.k == 0 || d.n_kv == 0 || d.n_pool == 0 || d.pdesc_src == opl::HANDLE_NONE || d.pool_idxs == opl::HANDLE_NONE ||
+        d.pool_cells == opl::HANDLE_NONE) {
+        return kfail(why, "QSA_SELECT: T %u, K %u, n_kv %u, n_pool %u or a missing handle", d.T, d.k, d.n_kv, d.n_pool);
+    }
+    if (!rows_ok("mask", d.mask, d.T, tsr::plan::qsa::score_lines(d.n_kv), why) ||
+        !rows_ok("score", d.score, d.T, tsr::plan::qsa::score_row_lines(d.n_kv), why)) {
+        return false;
+    }
+    out->kind = opl::K_QSA_SELECT;
+    out->n_args = ql::NARGS;
+    const opl::qsa_select_args w{ d.mask.h, d.mask.stride, d.score.h, d.score.stride, 0u, d.k, d.n_kv, d.T, d.pool_idxs, d.pool_cells,
+                                  d.n_pool, 0u };
+    opl::put_args(w, out->args);
+    out->pre.push_back({ ql::PDESC, d.pdesc_src, opl::pdesc_bytes(d.T) });
+    return finish(env, out, why);
+}
+
 bool tsr_k_fa_mask_build(const tsr_kenv & env, uint32_t E, uint32_t D, uint32_t G, float scale, uint32_t n_q, uint32_t n_kv,
                          uint32_t f32_h, const uint16_t * mask, size_t mask_stride, uint32_t pos0, tsr_k_fa_mask * out,
                          std::string * why) {
