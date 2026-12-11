@@ -401,6 +401,78 @@ static void run_src0_from_device(int64_t K, int64_t N1, int64_t T, int64_t K2, i
            "F32 src0 produced on the device", K, N1, T, K2, N2, T2, g_fail == fail0 ? "ok" : "FAILED");
 }
 
+typedef bool (*plan_counters_fn)(ggml_backend_dev_t, uint64_t *, size_t);
+
+// SW-127: a 1-D F32 tensor of a weight buffer used as a matrix of one row (the shared-expert gate of llama.cpp's MoE layers) is converted
+// at graph_compute, once. The plan of a graph that uses it is kept and runs again while the weight is the one it saw; the weight written
+// again (any write to its buffer) makes the next compute build a new plan that reads the new bytes.
+static void run_raw_weight_plan_cache() {
+    g_cases++;
+    const int fail0 = g_fail;
+    const bool forced = getenv("TSR_FORCE_HOST") != nullptr && atoi(getenv("TSR_FORCE_HOST")) != 0;
+    const int64_t K = 256, T = 1;
+    ggml_init_params ip = { ggml_tensor_overhead() * 8 + ggml_graph_overhead(), nullptr, true };
+    ggml_context * cw = ggml_init(ip);
+    ggml_context * ca = ggml_init(ip);
+    ggml_tensor * v = ggml_new_tensor_1d(cw, GGML_TYPE_F32, K);               // RAW in the weight buffer
+    ggml_tensor * x = ggml_new_tensor_2d(ca, GGML_TYPE_F32, K, T);
+    ggml_tensor * y = ggml_mul_mat(ca, v, x);                                 // [1, T]
+    ggml_backend_buffer_t bw = ggml_backend_alloc_ctx_tensors(cw, g_tsr);
+    ggml_backend_buffer_set_usage(bw, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_buffer_t ba = ggml_backend_alloc_ctx_tensors(ca, g_tsr);
+    CHECK(ggml_backend_supports_op(g_tsr, y), "raw weight plan: not supported");
+    ggml_backend_dev_t dev = ggml_backend_get_device(g_tsr);
+    plan_counters_fn counters = (plan_counters_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev),
+                                                                                      "ggml_backend_tesseract_plan_counters");
+    CHECK(counters != nullptr, "raw weight plan: no plan counter hook");
+    ggml_cgraph * g = ggml_new_graph(ca);
+    ggml_build_forward_expand(g, y);
+
+    auto vf = rand_f32(K);
+    ggml_backend_tensor_set(v, vf.data(), 0, K * 4);
+    uint64_t c0[3] = {}, c[3] = {};
+    if (counters) counters(dev, c0, 3);
+    const auto run = [&](int rep) {
+        const auto xf = rand_f32(K * T);
+        ggml_backend_tensor_set(x, xf.data(), 0, xf.size() * 4);
+        ggml_backend_graph_compute(g_tsr, g);
+        std::vector<float> yd((size_t) T);
+        ggml_backend_tensor_get(y, yd.data(), 0, yd.size() * 4);
+        std::vector<uint8_t> vb(K * 4);
+        memcpy(vb.data(), vf.data(), vb.size());
+        const auto yr = ref_mm(GGML_TYPE_F32, vb.data(), 1, K, xf.data(), T);
+        size_t first;
+        CHECK(count_bit_mismatch(yd, yr, &first) == 0, "raw weight plan: run %d differs from the reference", rep);
+        if (counters) counters(dev, c, 3);
+    };
+    run(0);
+    const uint64_t builds0 = c[1] - c0[1];
+    CHECK(builds0 == 1 && c[0] - c0[0] == 0, "raw weight plan: the first compute built %" PRIu64 " plan(s), %" PRIu64 " hit(s)", builds0, c[0] - c0[0]);
+    run(1);
+    run(2);
+    if (!forced) {
+        CHECK(c[0] - c0[0] == 2 && c[1] - c0[1] == 1 && c[2] - c0[2] == 0,
+              "raw weight plan: the plan was not kept: %" PRIu64 " hits, %" PRIu64 " builds, %" PRIu64 " not kept", c[0] - c0[0], c[1] - c0[1], c[2] - c0[2]);
+    }
+    // the weight is written again: the next compute reads the new bytes (a plan that kept the old conversion would not)
+    vf = rand_f32(K, -2.0f, 2.0f);
+    ggml_backend_tensor_set(v, vf.data(), 0, K * 4);
+    const uint64_t hits_before = c[0], builds_before = c[1];
+    run(3);
+    if (!forced) {
+        CHECK(c[0] == hits_before && c[1] == builds_before + 1, "raw weight plan: after the weight was written the compute should build a plan");
+    }
+    run(4);
+    if (!forced) {
+        CHECK(c[0] == hits_before + 1 && c[1] == builds_before + 1, "raw weight plan: the new plan was not kept");
+    }
+    ggml_backend_buffer_free(ba);
+    ggml_backend_buffer_free(bw);
+    ggml_free(ca);
+    ggml_free(cw);
+    printf("  %-40s K=%" PRId64 " T=%" PRId64 "  %s\n", "raw 1-D weight, cached plan", K, T, g_fail == fail0 ? "ok" : "FAILED");
+}
+
 // memset_tensor / clear on LINEAR (ANY) and PLACED (WEIGHTS) buffers, partial-row update of a
 // complete native weight (read-modify-write), and that the device uses the updated weight.
 static void run_memset_clear() {
@@ -809,6 +881,7 @@ int main() {
     run_src0_from_device(256, 64, 5, 64, 3);
     run_src0_from_device(128, 17, 32, 32, 3);         // h via scratch + fixup, then src0
     run_memset_clear();
+    run_raw_weight_plan_cache();
     check_supports_op();
     check_output_head_placement();
     run_hosted_buffers();

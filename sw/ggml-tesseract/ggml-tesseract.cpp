@@ -321,10 +321,20 @@ struct tsr_lazy_entry {
     uint64_t exp_ch_bytes = 0;    // one expert, per channel
 };
 
+// A lazily converted weight a plan was built on: its conversion in the WEIGHT heap and the generation of its source buffer the
+// conversion was made from. The plan names the heap offset, and stays valid while the conversion is the one it saw (SW-127).
+struct tsr_buffer_ctx;
+struct tsr_lazy_dep {
+    tsr_lazy_key key;
+    uint64_t w_off = 0;
+    const tsr_buffer_ctx * buf = nullptr;
+    uint64_t gen = 0;
+};
+
 // a graph's cached plan (SW §8 R7, §9.3 "cached per graph identity"): the op lists one
 // graph_compute of it launched, in order. A plan is kept only when its build was static (no staged
-// MUL_MAT, no lazily converted weight), so running its lists again is exactly what a rebuild would
-// launch; the inputs that change per token (positions, KV indices, masks) reach the device through
+// MUL_MAT), and it is used while the lazily converted weights it names are current (SW-127), so running its lists again is exactly
+// what a rebuild would launch; the inputs that change per token (positions, KV indices, masks) reach the device through
 // the lists' preload tables.
 struct tsr_buffer_ctx;
 struct tsr_plan_list {
@@ -348,6 +358,7 @@ struct tsr_plan {
     std::vector<const ggml_tensor *> fa_nodes;   // re-registered as mask readers on every reuse
     std::vector<tsr_msum_ref> fa_refs;           // the words the lists carry
     std::vector<tsr_gdn_cell> gdn_cells;         // the state gathers of GATED_DELTA_NET nodes and what the build decided (SW-82)
+    std::vector<tsr_lazy_dep> lazy_deps;         // the lazily converted weights the lists address (SW-127)
     // SW-112: the counts of pending tokens (rs_rep_n) the plan was built for: the replay GATED_DELTA_NET records depend on them
     // (the graph key mixes them in, a hit compares them again); the replay records the plan holds and the tokens they replay
     std::vector<int32_t> rep;
@@ -453,7 +464,8 @@ struct tsr_device {
     // epoch (bumped whenever a buffer is freed or a weight / lazily converted weight moves).
     std::map<uint64_t, tsr_plan> plans;
     uint64_t plan_epoch = 1, plan_stamp = 0;
-    bool     build_dynamic = false;     // the build in progress staged a MUL_MAT or converted a weight
+    bool     build_dynamic = false;     // the build in progress staged a MUL_MAT (host transfers between launches)
+    std::map<tsr_lazy_key, tsr_lazy_dep> build_lazy;   // the lazily converted weights the build in progress addressed
     tsr::plan::dev_cfg m7cfg = {};      // the planner's device view with the M7 fields (CFG3 PCAP, CAPS)
     bool     m7cfg_ok = false;
 
@@ -2633,14 +2645,18 @@ struct tsr_wref {
 static tsr_wref tsr_lazy_weight(tsr_device * d, tsr_segment & seg, tsr_buffer_ctx * b, uint32_t src_ch, uint64_t src_off,
                                 const uint8_t * host, enum ggml_type type, uint32_t N, uint32_t K, const char * name,
                                 uint32_t n_exp = 1) {
-    d->build_dynamic = true;    // a plan that converts weights is rebuilt every time (R7)
     if (seg.written.count(b)) {
         tsr_flush(d, seg, "weight conversion: src0 is produced by the pending list");
     }
     const tsr_lazy_key key = { b->id, src_off, (int) type, N, K, n_exp };
     const uint32_t fmt = tsr_dev_fmt_for_type(type);
     auto it = d->lazy.find(key);
+    // SW-127: the plan in the making depends on this conversion; a conversion that is already current costs it nothing
+    const auto note = [&](const tsr_lazy_entry & e) {
+        d->build_lazy[key] = { key, e.w_off, b, e.gen };
+    };
     if (it != d->lazy.end() && it->second.gen == b->gen) {
+        note(it->second);
         return { it->second.fmt, it->second.w_off, it->second.exp_ch_bytes, n_exp };
     }
     if (it == d->lazy.end()) {
@@ -2684,6 +2700,7 @@ static tsr_wref tsr_lazy_weight(tsr_device * d, tsr_segment & seg, tsr_buffer_ct
         }
     }
     it->second.gen = b->gen;
+    note(it->second);
     TSR_DBG(1, "lazy   %-28s %-6s [%6u x %6u%s] -> %s W_OFF=0x%09" PRIx64 " (from %s%u+0x%09" PRIx64 ", gen %" PRIu64 ")\n",
             name, ggml_type_name(type), N, K, n_exp > 1 ? (" x " + std::to_string(n_exp)).c_str() : "",
             fmt == TSR_FMT_Q8_0 ? "Q8_0" : "Q4_K", it->second.w_off,
@@ -3811,6 +3828,18 @@ static bool tsr_plan_masks_hold(tsr_device * d, const tsr_plan & p) {
     return true;
 }
 
+// SW-127: a plan names the heap offsets of the weights that a build converted lazily. It holds while each of them is still the
+// conversion the plan saw, made from the bytes its source buffer holds now (any write to the buffer moves its generation).
+static bool tsr_plan_lazy_holds(const tsr_device * d, const tsr_plan & p) {
+    for (const tsr_lazy_dep & dep : p.lazy_deps) {
+        const auto it = d->lazy.find(dep.key);
+        if (it == d->lazy.end() || it->second.w_off != dep.w_off || it->second.gen != dep.gen || dep.buf->gen != dep.gen) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // The plan of a graph with a GATED_DELTA_NET state gather (SW-82) holds while the ids of the gather say what the build
 // decided: the identity (every sequence keeps its cache cell, the record works on the cell in place) or not (the gather and
 // the copy run). The ids change with the sequences, not with the shape of the graph, so the graph key does not see them.
@@ -4116,6 +4145,7 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
     g.env.snap_use = snap_use;
     g.fusion = tsr_build_fusion(g.env, cgraph);
     d->build_dynamic = false;
+    d->build_lazy.clear();
     if (!g.fusion.qsa_refused.empty()) {
         const auto & r = g.fusion.qsa_refused[0];
         GGML_ABORT("tesseract: the indexer of a k-pool layer (node '%s') cannot run on the device: %s (the cache of the layer lives on the device; "
@@ -4659,6 +4689,9 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
         }
         d->plans.erase(lru);
     }
+    for (const auto & kv : d->build_lazy) {
+        g.plan.lazy_deps.push_back(kv.second);
+    }
     g.plan.used = ++d->plan_stamp;
     d->plans[key] = std::move(g.plan);
 }
@@ -4895,7 +4928,7 @@ static enum ggml_status tsr_backend_graph_compute(ggml_backend_t backend, ggml_c
         }
     }
     auto it = d->plans.find(key);
-    if (it != d->plans.end() && it->second.rep == reps && tsr_plan_masks_hold(d, it->second) && tsr_plan_state_holds(d, it->second)) {
+    if (it != d->plans.end() && it->second.rep == reps && tsr_plan_lazy_holds(d, it->second) && tsr_plan_masks_hold(d, it->second) && tsr_plan_state_holds(d, it->second)) {
         it->second.used = ++d->plan_stamp;
         d->st_replay_a += it->second.n_replay_a;
         d->st_replay_tokens += it->second.replay_tokens;
@@ -5405,6 +5438,25 @@ static bool tsr_hook_counters(ggml_backend_dev_t dev, uint64_t * out, size_t n) 
     return true;
 }
 
+// Hook "ggml_backend_tesseract_plan_counters" (tests/test-ggml-tesseract.cpp, SW-127): the plan cache of the device since it was opened:
+// out[0] graph_compute calls that ran a cached plan, [1] that built a plan, [2] of those builds the ones not kept (a staged MUL_MAT).
+// n words are filled (at most 3); false if the device is not open.
+static bool tsr_hook_plan_counters(ggml_backend_dev_t dev, uint64_t * out, size_t n) {
+    if (dev == nullptr || out == nullptr) {
+        return false;
+    }
+    tsr_device * d = (tsr_device *) dev->context;
+    std::lock_guard<std::mutex> lock(d->mtx);
+    if (d->tp == nullptr) {
+        return false;
+    }
+    const uint64_t v[3] = { d->st_plan_hits, d->st_plan_misses, d->st_plan_dynamic };
+    for (size_t i = 0; i < n && i < 3; ++i) {
+        out[i] = v[i];
+    }
+    return true;
+}
+
 // Test hook "ggml_backend_tesseract_gdn_counters" (tests/test-tsr-mtp.cpp, SW-112): out[0] GATED_DELTA_NET records launched, [1] of them on
 // their state cache cell, [2] replay records (the pending tokens) launched, [3] the tokens they replayed, summed over the layers. [0] and
 // [1] count with TSR_STATS=1 only. SW-115: [4] the layer steps that took their pending tokens from a snapshot slot, [5] the layer steps
@@ -5431,6 +5483,9 @@ static void * tsr_reg_get_proc_address(ggml_backend_reg_t reg, const char * name
     GGML_UNUSED(reg);
     if (name != nullptr && strcmp(name, "ggml_backend_tesseract_gdn_counters") == 0) {
         return (void *) tsr_hook_gdn_counters;
+    }
+    if (name != nullptr && strcmp(name, "ggml_backend_tesseract_plan_counters") == 0) {
+        return (void *) tsr_hook_plan_counters;
     }
     if (name != nullptr && strcmp(name, "ggml_backend_tesseract_counters") == 0) {
         return (void *) tsr_hook_counters;
