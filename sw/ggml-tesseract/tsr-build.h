@@ -335,7 +335,8 @@ struct tsr_gdn_cell {
 // one HC_MIX record takes the mixer (at the DSV4_HC_PRE node, T = 1: the inject words go to the line of the SCALE's tensor where its inject view
 // reads them), one HC_POST record the combine (at the DSV4_HC_POST node), one PLE_GATE record the gate chain (at the last MUL; the REPEAT is not a
 // member: the record reads its result, the first stream's row of each token). The members are the nodes before the head that have no other
-// user. Shapes only; the device, the addresses and the weights are the lowering's.
+// user in the whole graph (the use counts of the graph the split views) and are no output; no node between them and the head writes what the record
+// reads or lies on what it writes. Shapes only; the device, the addresses and the weights are the lowering's.
 struct tsr_hc_mix_group {
     int rms = -1, mul = -1, mm_down = -1, scale = -1, silu = -1, mm_up = -1, pre = -1;
 };

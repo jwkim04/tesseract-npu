@@ -44,6 +44,10 @@
 #include <functional>
 #include <string>
 #include "ggml.h"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "ggml-impl.h"       // struct ggml_cgraph: the split of a scheduler is a view of the graph, with the graph's use counts
+#pragma GCC diagnostic pop
 #include "tsr-build.h"
 #include "tsr-kinds.h"
 #include "tsr-weights.h"
@@ -3780,6 +3784,19 @@ static void test_encoders_agree() {
 // ---------------------------------------------------------------------------------------------
 // The Qwen4 groups (SW-122, SW-123): graphs shaped as llama.cpp's qwen4exp builds them (build_hc_mix, build_hc_combine, build_ple)
 // ---------------------------------------------------------------------------------------------
+// The split of a scheduler: a view of the graph's nodes [i0, i1) that shares its use counts (ggml_graph_view, which ggml-base does not export).
+static ggml_cgraph q4_graph_view(ggml_cgraph * g, int i0, int i1) {
+    ggml_cgraph v = *g;
+    v.size = 0;
+    v.n_nodes = i1 - i0;
+    v.n_leafs = 0;
+    v.nodes = g->nodes + i0;
+    v.grads = nullptr;
+    v.grad_accs = nullptr;
+    v.leafs = nullptr;
+    v.uid = 0;
+    return v;
+}
 static uint64_t g_q4_bump = 0x1000000;
 static ggml_tensor * q4_at(ggml_tensor * t) {                // a node of the graph gets its own lines of fake device memory; views keep their base's
     if (t->view_src == nullptr && t->data == nullptr) {
@@ -3805,9 +3822,16 @@ struct q4_mix_opts {
     bool bad_scale = false;          // the SCALE is not 1/hc... as a bias: SCALE with a bias
     bool no_inject = false;          // down matrix of n_lo rows (the final mixer's form: not a group)
     float pre = 0.0f;                // the scale of the DSV4_HC_PRE node (0: 1/hc; llama.cpp passes 1/hc, a test takes another so that the two scales can be told apart)
+    float eps = 1e-6f;               // the RMS_NORM's epsilon (the record carries it)
+    int hazard = 0;                  // a node between the members and the head whose result lies on: 1 x, 2 the down weight, 3 the product, 4 the mixed row
+                                     // (the mixer); 5 the block's output, 6 the inject words, 7 the combined streams (the combine)
+    bool gate_view = false;          // the head reads the gate through a VIEW of the matrix product, not a RESHAPE
+    bool read_inj = false;           // the last node of the graph reads the inject words (the crop of the last layer is such a reader)
+    bool extra_last = false;         // the node that reads a member is the last of the graph (a split that does not hold it)
+    bool hz_alias = false;           // the hazard node's result lies on its target's bytes (the allocator reuses the memory of dead tensors); else elsewhere
 };
 struct q4_mix {
-    ggml_tensor * x, * gamma, * rms, * mul, * down, * sc, * lo, * inj, * silu, * up, * pre, * sig, * w, * post, * blk, * extra = nullptr;
+    ggml_tensor * x, * gamma, * wd, * wu, * rms, * mul, * down, * sc, * lo, * inj, * silu, * up, * pre, * sig, * w, * post, * blk, * extra = nullptr;
     ggml_cgraph * g;
     int ipre, irms, imul, idown, isc, isilu, iup, isig, iw, ipost;
 };
@@ -3820,7 +3844,9 @@ static void make_q4_mix(gctx * c, const q4_mix_opts & o, q4_mix * out) {
     ggml_tensor * wu = ggml_new_tensor_2d(c->ctx, o.wtype, o.n_lo, hc * n);
     wd->data = fake_at(0x30000000);
     wu->data = fake_at(0x38000000);
-    m.rms = q4_at(ggml_rms_norm(c->ctx, m.x, 1e-6f));
+    m.wd = wd;
+    m.wu = wu;
+    m.rms = q4_at(ggml_rms_norm(c->ctx, m.x, o.eps));
     m.mul = q4_at(ggml_mul(c->ctx, m.rms, m.gamma));
     ggml_tensor * xn2 = ggml_reshape_2d(c->ctx, m.mul, hc * n, nt);
     m.down = q4_at(ggml_mul_mat(c->ctx, wd, xn2));
@@ -3829,7 +3855,8 @@ static void make_q4_mix(gctx * c, const q4_mix_opts & o, q4_mix * out) {
     m.inj = o.no_inject ? nullptr : ggml_view_2d(c->ctx, m.sc, hc, nt, m.sc->nb[1], (size_t) o.n_lo * 4);
     m.silu = q4_at(ggml_silu(c->ctx, m.lo));
     m.up = q4_at(ggml_mul_mat(c->ctx, wu, m.silu));
-    m.pre = q4_at(ggml_dsv4_hc_pre_gated(c->ctx, ggml_reshape_3d(c->ctx, xn2, n, hc, nt), ggml_reshape_3d(c->ctx, m.up, n, hc, nt), o.pre != 0.0f ? o.pre : 1.0f / (float) hc));
+    ggml_tensor * gate3 = o.gate_view ? ggml_view_3d(c->ctx, m.up, n, hc, nt, (size_t) n * 4, (size_t) hc * n * 4, 0) : ggml_reshape_3d(c->ctx, m.up, n, hc, nt);
+    m.pre = q4_at(ggml_dsv4_hc_pre_gated(c->ctx, ggml_reshape_3d(c->ctx, xn2, n, hc, nt), gate3, o.pre != 0.0f ? o.pre : 1.0f / (float) hc));
     m.blk = q4_at(ggml_scale(c->ctx, m.pre, 0.5f));          // the block (attention or MoE) stands in as one op
     m.sig = m.w = m.post = nullptr;
     ggml_tensor * tail = m.blk;
@@ -3840,9 +3867,24 @@ static void make_q4_mix(gctx * c, const q4_mix_opts & o, q4_mix * out) {
         tail = m.post;
     }
     m.g = ggml_new_graph(c->ctx);
+    if (o.hazard != 0) {                                      // the graph's order: the members before the hazard node, the head and the rest after it
+        ggml_tensor * hz = ggml_scale(c->ctx, q4_leaf(c, 16, 1, "hz_in"), 1.0f);
+        const ggml_tensor * target = o.hazard == 1 ? m.x : o.hazard == 2 ? m.wd : o.hazard == 3 ? m.sc : o.hazard == 4 ? m.pre : o.hazard == 5 ? m.blk :
+                                     o.hazard == 6 ? m.inj : m.post;
+        if (o.hazard <= 2) {
+            ggml_build_forward_expand(m.g, m.mul);
+        } else if (o.hazard <= 4) {
+            ggml_build_forward_expand(m.g, m.sc);
+        } else {
+            ggml_build_forward_expand(m.g, m.blk);
+            ggml_build_forward_expand(m.g, m.w);
+        }
+        hz->data = o.hz_alias ? target->data : fake_at(0x70000000 + 0x1000u * (uint64_t) o.hazard);
+        ggml_build_forward_expand(m.g, hz);
+    }
     if (o.read_rms) {
         m.extra = q4_at(ggml_scale(c->ctx, m.rms, 3.0f));
-        ggml_build_forward_expand(m.g, m.extra);
+        if (!o.extra_last) ggml_build_forward_expand(m.g, m.extra);
     }
     if (o.read_product) {
         m.extra = q4_at(ggml_scale(c->ctx, m.sc, 3.0f));
@@ -3853,6 +3895,11 @@ static void make_q4_mix(gctx * c, const q4_mix_opts & o, q4_mix * out) {
         ggml_build_forward_expand(m.g, m.extra);
     }
     ggml_build_forward_expand(m.g, tail);
+    if (o.read_rms && o.extra_last) ggml_build_forward_expand(m.g, m.extra);
+    if (o.read_inj) {
+        m.extra = q4_at(ggml_scale(c->ctx, m.inj, 3.0f));
+        ggml_build_forward_expand(m.g, m.extra);
+    }
     m.ipre = node_index(m.g, m.pre);
     m.irms = node_index(m.g, m.rms);
     m.imul = node_index(m.g, m.mul);
@@ -3876,7 +3923,9 @@ static void test_qwen4_hc_groups() {
     int variant = 0;
     for (q4_mix_opts base : { q4_mix_opts{ 2048, 4, 256, 1, GGML_TYPE_Q8_0 }, q4_mix_opts{ 256, 4, 64, 1, GGML_TYPE_F32 },
                               q4_mix_opts{ 256, 3, 32, 1, GGML_TYPE_Q8_0 } }) {
-        base.pre = variant++ == 1 ? 0.3f : 0.0f;
+        base.pre = variant == 1 ? 0.3f : 0.0f;
+        base.eps = variant == 1 ? 1e-5f : variant == 2 ? 1e-7f : 1e-6f;       // the epsilon is the RMS_NORM's own
+        variant++;
         const float s_pre = base.pre != 0.0f ? base.pre : 1.0f / (float) base.hc;
         gctx c;
         q4_mix m;
@@ -3892,7 +3941,7 @@ static void test_qwen4_hc_groups() {
         CHECK(r.kind == opl::K_HC_MIX && r.n_args == hm::NARGS && r.more.empty());
         // the words, from the tensors' addresses
         CHECK(r.args[hm::DST] == q4_h(m.pre) && r.args[hm::X] == q4_h(m.x) && r.args[hm::X_STRIDE] == (uint32_t) (hc * n / 16) &&
-              r.args[hm::W_NORM] == q4_h(m.gamma) && r.args[hm::EPS] == f32_bits(1e-6f));
+              r.args[hm::W_NORM] == q4_h(m.gamma) && r.args[hm::EPS] == f32_bits(base.eps));
         CHECK(r.args[hm::W_DOWN] == 0x1000u && r.args[hm::FMT_DOWN] == (uint32_t) TSR_FMT_Q8_0 && r.args[hm::N_DOWN] == (uint32_t) (base.n_lo + hc) &&
               r.args[hm::W_UP] == 0x2000u && r.args[hm::FMT_UP] == fmt_up && r.args[hm::N_LO] == (uint32_t) base.n_lo);
         CHECK(r.args[hm::INJ] == q4_h(m.sc) + (uint32_t) (base.n_lo / 16) && r.args[hm::INJ_STRIDE] == 1u);
@@ -3906,6 +3955,7 @@ static void test_qwen4_hc_groups() {
         d.x = { r.args[hm::X], r.args[hm::X_STRIDE] };
         d.inj = { r.args[hm::INJ], r.args[hm::INJ_STRIDE] };
         d.w_norm = r.args[hm::W_NORM];
+        d.eps = base.eps;
         d.w_down = 0x1000u;
         d.w_up = 0x2000u;
         d.fmt_down = TSR_FMT_Q8_0;
@@ -3968,7 +4018,7 @@ static void test_qwen4_hc_groups() {
         CHECK(same_record("HC_MIX PRE_ONLY", r, e2));
     }
     // what is not a group: the members have other readers, the product is read as a whole, a scale with a bias, the form without inject words
-    for (int what = 0; what < 5; ++what) {
+    for (int what = 0; what < 6; ++what) {
         gctx c;
         q4_mix_opts o = { 256, 4, 64, 1, GGML_TYPE_F32 };
         o.read_rms = what == 0;
@@ -3976,6 +4026,7 @@ static void test_qwen4_hc_groups() {
         o.read_up = what == 2;
         o.bad_scale = what == 3;
         o.no_inject = what == 4;
+        o.gate_view = what == 5;
         q4_mix m;
         make_q4_mix(&c, o, &m);
         tsr_hc_mix_group mx;
@@ -3999,16 +4050,91 @@ static void test_qwen4_hc_groups() {
         tsr_hc_post_group po;
         CHECK(!tsr_hc_post_match(m.g, m.ipost, &po) || !tsr_lower_hc_post(env, true, m.g, po, &r, &why));
     }
+    // a node between the members and the head whose result lies on what the record reads or writes is no group (the control: the same node elsewhere)
+    for (int hz = 1; hz <= 7; ++hz) {
+        for (int alias = 0; alias < 2; ++alias) {
+            gctx c;
+            q4_mix_opts o = { 256, 4, 64, 1, GGML_TYPE_F32 };
+            o.hazard = hz;
+            o.hz_alias = alias != 0;
+            q4_mix m;
+            make_q4_mix(&c, o, &m);
+            tsr_hc_mix_group mx;
+            tsr_hc_post_group po;
+            if (hz <= 4) {
+                CHECK(tsr_hc_mix_match(m.g, m.ipre, &mx) == (alias == 0));
+                CHECK((tsr_build_fusion(env, m.g).hc_mix_of[m.ipre] >= 0) == (alias == 0));
+            } else {
+                CHECK(tsr_hc_post_match(m.g, m.ipost, &po) == (alias == 0));
+                CHECK((tsr_build_fusion(env, m.g).hc_post_of[m.ipost] >= 0) == (alias == 0));
+            }
+        }
+    }
+    // the readers of a member are those of the whole graph, and a member is not an output: a graph view that holds the members but not the reader (the
+    // reader is the last node), and an output
+    for (int what = 0; what < 3; ++what) {
+        gctx c;
+        q4_mix_opts o = { 256, 4, 64, 1, GGML_TYPE_F32 };
+        o.read_rms = what == 0;
+        o.extra_last = true;
+        q4_mix m;
+        make_q4_mix(&c, o, &m);
+        if (what == 1) ggml_set_output(m.up);
+        if (what == 2) ggml_set_output(m.w);
+        const bool cut = what == 0;
+        ggml_cgraph view = q4_graph_view(m.g, 0, m.g->n_nodes - (cut ? 1 : 0));
+        tsr_hc_mix_group mx;
+        tsr_hc_post_group po;
+        if (what == 2) {
+            CHECK(!tsr_hc_post_match(&view, m.ipost, &po));
+        } else {
+            CHECK(!tsr_hc_mix_match(&view, m.ipre, &mx));      // the view alone would take the group: the reader or the output makes the difference
+        }
+        if (what == 0) CHECK(!tsr_hc_mix_match(m.g, m.ipre, &mx));      // and the whole graph, which holds the reader
+    }
+    {                                                          // the product: an output, a reader of the inject words that the split does not hold
+        gctx c;
+        q4_mix_opts o = { 256, 4, 64, 1, GGML_TYPE_F32 };
+        q4_mix m;
+        make_q4_mix(&c, o, &m);
+        ggml_set_output(m.sc);
+        tsr_hc_mix_group mx;
+        CHECK(!tsr_hc_mix_match(m.g, m.ipre, &mx));
+        gctx c2;
+        o.read_inj = true;
+        q4_mix m2;
+        make_q4_mix(&c2, o, &m2);
+        ggml_cgraph whole = q4_graph_view(m2.g, 0, m2.g->n_nodes), cut = q4_graph_view(m2.g, 0, m2.g->n_nodes - 1);
+        CHECK(tsr_hc_mix_match(&whole, m2.ipre, &mx));         // a reader of the inject words is allowed: the record stores them
+        CHECK(!tsr_hc_mix_match(&cut, m2.ipre, &mx));          // not when it is in another split
+    }
+    {                                                          // the control: the same view of a graph with no reader and no output
+        gctx c;
+        q4_mix_opts o = { 256, 4, 64, 1, GGML_TYPE_F32 };
+        q4_mix m;
+        make_q4_mix(&c, o, &m);
+        ggml_cgraph view = q4_graph_view(m.g, 0, m.g->n_nodes);
+        tsr_hc_mix_group mx;
+        tsr_hc_post_group po;
+        CHECK(tsr_hc_mix_match(&view, m.ipre, &mx) && tsr_hc_post_match(&view, m.ipost, &po));
+    }
 }
 
 struct q4_ple {
     ggml_tensor * key, * query, * value, * kq, * sr, * s, * ab, * cl, * sq, * sgn, * msg, * sg, * v3, * rep, * gated, * extra = nullptr;
     ggml_cgraph * g;
 };
-static void make_q4_ple(gctx * c, int64_t n, int64_t hc, int64_t T, int what, q4_ple * out) {
+// One operand of the dot product, as build_ple makes it: MUL(RMS_NORM(x [n, hc, T]), weight [n, hc]).
+static ggml_tensor * q4_grouped_norm(gctx * c, int64_t n, int64_t hc, int64_t T, const char * name) {
+    ggml_tensor * x = q4_leaf(c, n, hc, name, T), * w = q4_leaf(c, n, hc, "norm_weight");
+    return q4_at(ggml_mul(c->ctx, q4_at(ggml_rms_norm(c->ctx, x, 1e-6f)), w));
+}
+// what: 1 another reader of the gate, 2 a clamp with another floor, 3 a clamp with a ceiling, 4 the sign of another SCALE; hz 1 .. 3: a node between the
+// members and the head lies on the key, the value, the result (alias: on their bytes).
+static void make_q4_ple(gctx * c, int64_t n, int64_t hc, int64_t T, int what, q4_ple * out, int hz = 0, bool alias = false) {
     q4_ple & p = *out;
-    p.key = q4_leaf(c, n, hc, "key", T);
-    p.query = q4_leaf(c, n, hc, "query", T);
+    p.key = q4_grouped_norm(c, n, hc, T, "key");
+    p.query = q4_grouped_norm(c, n, hc, T, "query");
     ggml_tensor * emb = q4_leaf(c, 64, T, "emb");
     ggml_tensor * wv = ggml_new_tensor_2d(c->ctx, GGML_TYPE_Q8_0, 64, n);
     wv->data = fake_at(0x30000000);
@@ -4031,6 +4157,14 @@ static void make_q4_ple(gctx * c, int64_t n, int64_t hc, int64_t T, int what, q4
     if (what == 1) {                                                         // another reader of the gate
         p.extra = q4_at(ggml_scale(c->ctx, p.sg, 3.0f));
         ggml_build_forward_expand(p.g, p.extra);
+    }
+    if (hz != 0) {
+        ggml_build_forward_expand(p.g, p.rep);
+        ggml_build_forward_expand(p.g, p.sg);
+        ggml_tensor * node = ggml_scale(c->ctx, q4_leaf(c, 16, 1, "hz_in"), 1.0f);
+        const ggml_tensor * target = hz == 1 ? p.key : hz == 2 ? p.rep : p.gated;
+        node->data = alias ? target->data : fake_at(0x70000000 + 0x1000u * (uint64_t) hz);
+        ggml_build_forward_expand(p.g, node);
     }
     ggml_build_forward_expand(p.g, p.gated);
 }
@@ -4102,19 +4236,95 @@ static void test_qwen4_ple_group() {
         }
         CHECK(tsr_build_fusion(env, p.g).ple_of[ig] < (what == 2 ? 1 : 0));
     }
-    // other graphs are not touched: SUM_ROWS of a product that nothing continues, a REPEAT of a leaf, an ABS of a plain tensor
+    // a node between the members and the head whose result lies on what the record reads or writes is no group (the control: the same node elsewhere)
+    for (int hz = 1; hz <= 3; ++hz) {
+        for (int alias = 0; alias < 2; ++alias) {
+            gctx c;
+            q4_ple p;
+            make_q4_ple(&c, 256, 4, 1, 0, &p, hz, alias != 0);
+            const int ig = node_index(p.g, p.gated);
+            tsr_ple_gate_group gr;
+            CHECK(tsr_ple_gate_match(p.g, ig, &gr) == (alias == 0));
+            CHECK((tsr_build_fusion(env, p.g).ple_of[ig] >= 0) == (alias == 0));
+        }
+    }
+    // a member that the whole graph reads elsewhere, or an output: the view of the graph without the reader
+    for (int what = 0; what < 2; ++what) {
+        gctx c;
+        q4_ple p;
+        make_q4_ple(&c, 256, 4, 1, 0, &p);
+        ggml_tensor * extra = nullptr;
+        if (what == 0) {
+            extra = q4_at(ggml_scale(c.ctx, p.ab, 3.0f));
+            ggml_build_forward_expand(p.g, extra);
+        } else {
+            ggml_set_output(p.sr);
+        }
+        ggml_cgraph view = q4_graph_view(p.g, 0, p.g->n_nodes - (what == 0 ? 1 : 0));
+        tsr_ple_gate_group gr;
+        CHECK(!tsr_ple_gate_match(&view, node_index(p.g, p.gated), &gr));
+    }
+    // the value of a split cut after the REPEAT: the scheduler's copy of it, and no other leaf; a REPEAT along the streams of [n, 1, T] only
+    {
+        gctx c;
+        q4_ple p;
+        make_q4_ple(&c, 256, 4, 1, 0, &p);
+        const int ig = node_index(p.g, p.gated);
+        tsr_ple_gate_group gr;
+        CHECK(tsr_ple_gate_match(p.g, ig, &gr));
+        ggml_tensor * copy = q4_leaf(&c, 256, 4, "Tesseract0#ple_rep#0");       // as the scheduler names an input's copy
+        ggml_tensor * leaf = q4_leaf(&c, 256, 4, "blk.0.some_weight");
+        for (const ggml_tensor * v : { copy, leaf }) {
+            ggml_tensor * gated = q4_at(ggml_mul(c.ctx, const_cast<ggml_tensor *>(v), p.sg));
+            ggml_cgraph * g2 = ggml_new_graph(c.ctx);
+            ggml_build_forward_expand(g2, gated);
+            CHECK(tsr_ple_gate_match(g2, node_index(g2, gated), &gr) == (v == copy));
+        }
+        ggml_tensor * wide = q4_leaf(&c, 256, 2, "wide");                       // a REPEAT of [n, 2, T]: not a broadcast of one row
+        ggml_tensor * rep2 = q4_at(ggml_repeat_4d(c.ctx, wide, 256, 4, 1, 1));
+        ggml_tensor * gated2 = q4_at(ggml_mul(c.ctx, rep2, p.sg));
+        ggml_cgraph * g3 = ggml_new_graph(c.ctx);
+        ggml_build_forward_expand(g3, gated2);
+        CHECK(!tsr_ple_gate_match(g3, node_index(g3, gated2), &gr));
+    }
+    // other graphs are not touched. The first node of the chain is accepted by its producers, so it is not by a product of other operands: a product of two
+    // plain tensors, and the engram gate of DeepSeek V4 and Hy V4, whose chain is the same up to the sign (STEP and SCALE_BIAS instead of SGN)
     {
         gctx c;
         ggml_tensor * a = c.f32(256, 4, 0x100000, "a"), * b = c.f32(256, 4, 0x200000, "b");
         ggml_tensor * sr = ggml_sum_rows(c.ctx, ggml_mul(c.ctx, a, b));
         sr->data = fake_at(0x300000);
-        CHECK(tsr_build_supports(env, sr, &why));                // the probe accepts the first node of the chain by its producers (SW-123)
+        CHECK(!tsr_build_supports(env, sr, &why));               // by its producers a SUM_ROWS of a product is not the chain: it runs on the CPU
         ggml_tensor * ab = ggml_abs(c.ctx, a);
         ab->data = fake_at(0x400000);
         CHECK(!tsr_build_supports(env, ab, &why));
         ggml_tensor * sq = ggml_sqrt(c.ctx, a);
         sq->data = fake_at(0x500000);
         CHECK(!tsr_build_supports(env, sq, &why));
+    }
+    for (const int64_t T : { 1, 4 }) {
+        gctx c;
+        const int64_t n = 256, hc = 4;
+        ggml_tensor * x = q4_leaf(&c, n, hc, "x", T), * key = q4_leaf(&c, n, hc, "key", T), * egate = q4_leaf(&c, n, hc, "egate");
+        ggml_tensor * dot = q4_at(ggml_mul(c.ctx, q4_at(ggml_mul(c.ctx, q4_at(ggml_rms_norm(c.ctx, x, 1e-6f)), q4_at(ggml_rms_norm(c.ctx, key, 1e-6f)))), egate));
+        ggml_tensor * sr = q4_at(ggml_sum_rows(c.ctx, dot));
+        ggml_tensor * ds = q4_at(ggml_scale(c.ctx, sr, 1.0f / sqrtf((float) n)));
+        ggml_tensor * ab = q4_at(ggml_abs(c.ctx, ds));
+        ggml_tensor * cl = ggml_clamp(c.ctx, ab, 1e-6f, INFINITY);
+        ggml_tensor * sq = q4_at(ggml_sqrt(c.ctx, cl));
+        ggml_tensor * sign = q4_at(ggml_scale_bias(c.ctx, q4_at(ggml_step(c.ctx, q4_at(ggml_neg(c.ctx, ds)))), -2.0f, 1.0f));
+        ggml_tensor * gate = q4_at(ggml_sigmoid(c.ctx, q4_at(ggml_mul(c.ctx, sq, sign))));
+        ggml_tensor * value = q4_leaf(&c, n, 1, "value", T);
+        ggml_tensor * rep = q4_at(ggml_repeat_4d(c.ctx, ggml_reshape_3d(c.ctx, value, n, 1, T), n, hc, T, 1));
+        ggml_tensor * out = q4_at(ggml_mul(c.ctx, rep, gate));
+        ggml_cgraph * g = ggml_new_graph(c.ctx);
+        ggml_build_forward_expand(g, out);
+        CHECK(!tsr_build_supports(env, sr, &why));
+        for (const ggml_tensor * t : { sr, ds, ab, cl, sq, sign, gate, out }) {              // every node is refused or lowerable (a refused one runs on the CPU)
+            if (tsr_build_supports(env, t, &why)) CHECK(tsr_lower_m7(env, false, t, nullptr, &r, &why));
+        }
+        const tsr_fusion f = tsr_build_fusion(env, g);
+        CHECK(f.ple_of[node_index(g, out)] < 0);
     }
 }
 

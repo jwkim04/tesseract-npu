@@ -2638,9 +2638,16 @@ static int tsr_index_of(const ggml_cgraph * cg, const ggml_tensor * t) {
 // ---------------------------------------------------------------------------------------------
 // The Qwen4 groups (SW-122, SW-123; tsr-build.h): the hyper-connection mixer and combine, the per-layer-embedding gate
 // ---------------------------------------------------------------------------------------------
-// Through RESHAPE and VIEW nodes (no device work) to the tensor they view.
+// Through RESHAPE and VIEW nodes (no device work) to the tensor they view: for the readers of a tensor, which a view only passes on.
 static const ggml_tensor * tsr_strip(const ggml_tensor * t) {
     while (t != nullptr && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->src[0] != nullptr) {
+        t = t->src[0];
+    }
+    return t;
+}
+// Through RESHAPE nodes alone: the same bytes in the same order (a view with an offset or another layout is not the tensor it views).
+static const ggml_tensor * tsr_unreshape(const ggml_tensor * t) {
+    while (t != nullptr && t->op == GGML_OP_RESHAPE && t->src[0] != nullptr) {
         t = t->src[0];
     }
     return t;
@@ -2648,8 +2655,27 @@ static const ggml_tensor * tsr_strip(const ggml_tensor * t) {
 static bool tsr_is_unary(const ggml_tensor * t, enum ggml_unary_op u) {
     return t != nullptr && t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == u;
 }
-// Every reader of t (through views) is one of `ok` (node indices); a view node itself is not a reader.
+// The readers of t (and of its views) that the whole graph has are the ones of this graph: the use counts are the whole graph's (the split's
+// graph is a view of it), so a reader in another split or a node that is not in cg shows as a difference. The same rule as ggml_node_has_n_uses.
+static bool tsr_uses_local(const ggml_cgraph * cg, const ggml_tensor * t) {
+    int64_t whole = 0, local = 0;
+    for (int j = 0; j < cg->n_nodes; ++j) {
+        const ggml_tensor * n = cg->nodes[j];
+        if (n == t || ((n->op == GGML_OP_RESHAPE || n->op == GGML_OP_VIEW) && tsr_strip(n) == t)) {
+            whole += ggml_node_get_use_count(cg, j);
+        }
+        for (const ggml_tensor * s : n->src) {
+            if (s != nullptr && s != n && tsr_strip(s) == t) ++local;
+        }
+    }
+    return whole == local;
+}
+// Every reader of t (through views) is one of `ok` (node indices), in the whole graph, and t is not an output of the graph: a member that
+// a record absorbs is never written, so nobody else may read it. A view node itself is not a reader.
 static bool tsr_only_users(const ggml_cgraph * cg, const ggml_tensor * t, std::initializer_list<int> ok) {
+    if ((t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || !tsr_uses_local(cg, t)) {
+        return false;
+    }
     for (int j = 0; j < cg->n_nodes; ++j) {
         const ggml_tensor * n = cg->nodes[j];
         if (n->op == GGML_OP_RESHAPE || n->op == GGML_OP_VIEW) {
@@ -2692,15 +2718,26 @@ static bool tsr_group_clear(const ggml_cgraph * cg, int lo, int hi, std::initial
     return true;
 }
 
+// One operand of the dot product: build_ple's grouped norm, MUL(RMS_NORM(x [n, hc, T]), weight [n, hc]) with a weight that is a leaf of the model.
+// The engram gate of DeepSeek V4 and Hy V4 builds the same chain from the product of two norms and a gate weight: that is not this form, so its
+// nodes stay on the CPU.
+static bool tsr_ple_norm_operand(const ggml_tensor * o) {
+    if (o == nullptr || o->op != GGML_OP_MUL || o->type != GGML_TYPE_F32 || o->src[0] == nullptr || o->src[1] == nullptr) return false;
+    const ggml_tensor * r = o->src[0], * w = o->src[1];
+    return r->op == GGML_OP_RMS_NORM && r->type == GGML_TYPE_F32 && ggml_are_same_shape(r, o) && w->op == GGML_OP_NONE && w->ne[0] == o->ne[0] &&
+           w->ne[1] == o->ne[1] && w->ne[2] == 1 && w->ne[3] == 1;
+}
 // supports_op for the nodes of the PLE gate chain that no record of their own runs (SUM_ROWS, its SCALE, ABS, SGN, CLAMP, SQRT, the product of
 // the sign and the root, the sigmoid, and the MUL of the REPEAT by the gate): each is accepted by its producers up to the MUL of the key and
 // the query (the consumers are not known to supports_op). The group (tsr_ple_gate_match) takes them at graph_compute; one that the group did
 // not take cannot be lowered. The REPEAT of the value is not a member: the record reads its result.
+// The operands of the product must be the grouped norms of build_ple (tsr_ple_norm_operand): the probe sees the producers only, so the form of the
+// first node decides for the chain.
 static bool tsr_ple_dot(const ggml_tensor * t) {            // SUM_ROWS(MUL(k, q)) of F32 streams [n, hc, T]
     if (t == nullptr || t->op != GGML_OP_SUM_ROWS || t->type != GGML_TYPE_F32 || t->ne[0] != 1 || t->src[0] == nullptr) return false;
     const ggml_tensor * m = t->src[0];
     return m->op == GGML_OP_MUL && m->type == GGML_TYPE_F32 && m->src[0] != nullptr && m->src[1] != nullptr && ggml_are_same_shape(m->src[0], m->src[1]) &&
-           m->ne[0] % 16 == 0 && m->ne[1] >= 1 && m->ne[3] == 1;
+           m->ne[0] % 16 == 0 && m->ne[1] >= 1 && m->ne[1] <= 16 && m->ne[3] == 1 && tsr_ple_norm_operand(m->src[0]) && tsr_ple_norm_operand(m->src[1]);
 }
 static bool tsr_ple_scaled(const ggml_tensor * t) {         // SCALE(SUM_ROWS(...)) without a bias
     return t != nullptr && t->op == GGML_OP_SCALE && t->type == GGML_TYPE_F32 && tsr_param_f32(t, 1) == 0.0f && tsr_ple_dot(t->src[0]);
@@ -2756,7 +2793,7 @@ static bool tsr_ple_member_probe(const tsr_build_env & env, const ggml_tensor * 
 bool tsr_hc_mix_match(const ggml_cgraph * cg, int pre, tsr_hc_mix_group * out) {
     const ggml_tensor * P;
     if (!tsr_graph_node(cg, pre, GGML_OP_DSV4_HC_PRE, &P) || tsr_param_i32(P, 1) != 1 || P->src[0] == nullptr || P->src[1] == nullptr) return false;
-    const ggml_tensor * up = tsr_strip(P->src[1]);
+    const ggml_tensor * up = tsr_unreshape(P->src[1]);
     if (up->op != GGML_OP_MUL_MAT || up->src[1] == nullptr || !tsr_is_unary(up->src[1], GGML_UNARY_OP_SILU)) return false;
     const ggml_tensor * silu = up->src[1];
     const ggml_tensor * lo = silu->src[0];
@@ -2764,8 +2801,8 @@ bool tsr_hc_mix_match(const ggml_cgraph * cg, int pre, tsr_hc_mix_group * out) {
     const ggml_tensor * sc = lo->view_src;
     if (sc->op != GGML_OP_SCALE || tsr_param_f32(sc, 1) != 0.0f || sc->src[0] == nullptr || sc->src[0]->op != GGML_OP_MUL_MAT) return false;
     const ggml_tensor * down = sc->src[0];
-    const ggml_tensor * mul = tsr_strip(down->src[1]);
-    if (mul == nullptr || mul->op != GGML_OP_MUL || tsr_strip(P->src[0]) != mul || mul->src[0] == nullptr || mul->src[0]->op != GGML_OP_RMS_NORM ||
+    const ggml_tensor * mul = tsr_unreshape(down->src[1]);
+    if (mul == nullptr || mul->op != GGML_OP_MUL || tsr_unreshape(P->src[0]) != mul || mul->src[0] == nullptr || mul->src[0]->op != GGML_OP_RMS_NORM ||
         mul->src[1] == nullptr) return false;
     const ggml_tensor * rms = mul->src[0];
     const int64_t n = P->ne[0], hc = P->src[0]->ne[1], n_lo = silu->ne[0];
@@ -2791,7 +2828,7 @@ bool tsr_hc_mix_match(const ggml_cgraph * cg, int pre, tsr_hc_mix_group * out) {
     }
     // the members have no other readers; the SCALE's tensor is read through the lo view by the SILU and through the inject view by anyone
     if (!tsr_only_users(cg, rms, { g.mul }) || !tsr_only_users(cg, mul, { g.mm_down, pre }) || !tsr_only_users(cg, down, { g.scale }) ||
-        !tsr_only_users(cg, silu, { g.mm_up }) || !tsr_only_users(cg, up, { pre })) {
+        !tsr_only_users(cg, silu, { g.mm_up }) || !tsr_only_users(cg, up, { pre }) || (sc->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || !tsr_uses_local(cg, sc)) {
         return false;
     }
     for (int j = 0; j < cg->n_nodes; ++j) {
@@ -2836,8 +2873,12 @@ bool tsr_ple_gate_match(const ggml_cgraph * cg, int gated, tsr_ple_gate_group * 
     const ggml_tensor * G;
     if (!tsr_graph_node(cg, gated, GGML_OP_MUL, &G) || G->src[0] == nullptr || G->src[1] == nullptr) return false;
     const ggml_tensor * rep = G->src[0], * sg = G->src[1];
-    // the value: the REPEAT of build_ple, or its result as the input of a split that the scheduler cut after the REPEAT (a leaf of the same shape)
-    if ((rep->op != GGML_OP_REPEAT && rep->op != GGML_OP_NONE) || !ggml_are_same_shape(rep, G) || !tsr_is_unary(sg, GGML_UNARY_OP_SIGMOID)) return false;
+    // the value: the REPEAT of build_ple (of [n, 1, T] along the streams), or its result as the input of a split that the scheduler cut after the REPEAT
+    // (the scheduler's copy of the tensor: a leaf of the same shape whose name carries the backend's '#'). The record reads the first stream's row.
+    const bool rep_ok = rep->op == GGML_OP_REPEAT ? rep->src[0] != nullptr && rep->src[0]->ne[0] == rep->ne[0] && rep->src[0]->ne[1] == 1 &&
+                                                     rep->src[0]->ne[2] == rep->ne[2] && rep->src[0]->ne[3] == 1
+                                                  : rep->op == GGML_OP_NONE && rep->view_src == nullptr && strchr(rep->name, '#') != nullptr;
+    if (!rep_ok || !ggml_are_same_shape(rep, G) || !tsr_is_unary(sg, GGML_UNARY_OP_SIGMOID)) return false;
     const ggml_tensor * msg = sg->src[0];                         // MUL(sgn, mag)
     if (msg == nullptr || msg->op != GGML_OP_MUL || !tsr_is_unary(msg->src[0], GGML_UNARY_OP_SGN) || msg->src[1] == nullptr ||
         msg->src[1]->op != GGML_OP_SQRT) return false;

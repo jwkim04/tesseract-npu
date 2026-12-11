@@ -24,7 +24,9 @@ revision are unchanged.
   one-token graph, the combine at the `DSV4_HC_POST` node (decode only: the weights of a prefill ubatch are not whole
   lines), and the gate chain at its last MUL. `DSV4_HC_PRE` alone is a PRE_ONLY record at any token count, and
   `DSV4_HC_POST` with given weights a POST record. The nodes of the gate chain that no record of their own runs
-  (SUM_ROWS, ABS, SGN, CLAMP, SQRT and the rest) are accepted by their producers and run only as part of the group.
+  (SUM_ROWS, ABS, SGN, CLAMP, SQRT and the rest) are accepted by their producers, only when the product is that of the two
+  grouped norms of `build_ple`, and run only as part of the group. The combine of more than one token stays on the CPU,
+  so with `-np` of 2 or more llama.cpp turns the fused combine off for the whole context.
   Tesseract Pivot keeps each group in one unit (PV-19).
 
 - The op list kind FILL (0x22), at kind revision 1. It stores one f32 word (raw bits: no rounding, no NaN
