@@ -6,11 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versioning i
 
 ## [Unreleased]
 
-The op list has 24 kinds (kind table signature 0xb995), one more than in 1.7.0. The Basis ABI and every other kind
+The op list has 26 kinds (kind table signature 0x7eee), three more than in 1.7.0. The Basis ABI and every other kind
 revision are unchanged.
 
 ### Added
 
+- The op list kinds QSA_SCORE (0x25) and QSA_SELECT (0x26), at kind revision 1, for the sparse-attention layers of Qwen4
+  (`qwen4exp`). A layer keeps its index cache `cache_idx_k_l<n>` (E = 256: the raw key | the pooled key) as two device planes
+  of E = 128: RAW (V layout) and MEM (K layout, with the pooled key at all four member cells of its pool). QSA_SCORE stores
+  the raw keys of the new tokens, pools the new blocks of four cells (the mean of the four dequantized raw keys, RMS norm,
+  NEOX rotation, quantization), stores the pooled key at the four member cells, and scores each query row against MEM
+  (the sum over the heads of max(q.k, 0) times the head weight, with the maximum of every 16-cell group). QSA_SELECT keeps
+  every visible pool when there are at most K of them and else the K best by score, ties to the smaller pool, and writes
+  the f32 mask FLASH_ATTN reads (+0 at the kept pools and the tail cells, -inf elsewhere). A NaN score is never kept. A
+  row of pools that are consecutive cells (a single sequence) takes a linear path; any other layout takes the pool lists.
+  The two kinds have planners (`plan_qsa.hpp`), references (`qsa_ref.cpp`, also in `opl_exec`), encoders (`tsr_k_qsa_score`,
+  `tsr_k_qsa_select`), hazard ranges, and a descriptor producer for the host (`tsr_qsa_build`: the pool descriptor and the
+  FLASH_ATTN mask summary from llama.cpp's pool inputs). The index cache converts per half in `tsr-kvbuf` (the raw half is
+  byte-identical to the CPU's, the pooled half is not at the non-representative cells of a pool, AT-23). SW §7.2, §7.5,
+  SW-124 to SW-126. The profile report, the trace tool and the version check know the two kinds. The ggml lowering of the indexer
+  nodes is not part of this entry.
 - The op list kind FILL (0x22), at kind revision 1. It stores one f32 word (raw bits: no rounding, no NaN
   canonicalization) into every element of `rows` rows of `n` values and reads nothing, so a cell that holds NaN or
   garbage ends as the value. The kind has no fast path: one `SOP.MOVI`, one `VOP.SETC` over a block of the scratch ring

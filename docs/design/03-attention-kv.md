@@ -201,6 +201,11 @@ normalized without weight, and is stored in its own V plane like any other V.
 - Lossless conversion. `set_tensor` and `get_tensor` on row ranges (state save and load) convert between
   ggml rows (`block_q8_0 {fp16 d, int8 qs[32]}`, 34 B) and the plane by the address functions of §4.3 and
   §4.4. This is a pure byte permutation, so state files are bit-identical to the CPU's.
+- Index cache (AT-23). Qwen4's `cache_idx_k_l<n>` (q8_0, E = 256 = the raw key | the pooled key) is two planes of E = 128 per
+  stream: RAW (V layout) and MEM (K layout, the pooled key at all four member cells of a pool). `get_tensor` and `set_tensor`
+  convert each half of a row with its plane. The raw half is bit-identical to the CPU's; the pooled half is not at the cells of a
+  pool that are not its last member (MEM holds the pooled key there, ggml zeros or a padded entry's write). The CPU reads the
+  pooled half only at the last member and re-pools every pool after a state read, so state files load in both directions.
 - Shared references. `tsr_kv_addr_k`, `tsr_kv_addr_v` and `tsr_kv_{pack,unpack}_row` live in
   `sw/sim/tsr_ref_at.c` (`include/tsr_ref_at.h`, part of `libtsr_ref`) and are shared by the simulator, the
   backend and the RTL package.
@@ -837,6 +842,7 @@ planes' beats (the simulator's cycle model reports both).
 | AT-20 | DQROW per VU §5.6 (SPM to f32 on the VU, simulator only); a device embedding lookup would be LD + DQROW, with an f32 `tok_embd` copy for other GGUF types; never used by attention | VU owns the encoding; the lookup stays on the CPU |
 | AT-21 | KV region: symmetric planes allocated top-down from each channel's end; one plane per (layer, stream, K or V); LG from kv_size | Equal channel shares; KV growth stays away from the weights |
 | AT-22 | FA head subsets and chunk planner: head subsets inside each chunk; one chunk planner (`tsr_fa_plan.h`) for `tsr_ref_fa` and the firmware, its rules normative (§6.6); FA_NEW flags word; MK[4] | G > T_MAX cannot run as outer passes; one planner gives bit-identical outputs by construction; MK[3] raced |
+| AT-23 | The index cache of a sparse-attention layer (Qwen4) is two planes, RAW (V layout) and MEM (K layout, the pooled key at every member cell); the pooled half of a state file differs from the CPU's at non-representative cells (§4.6) | ATTPV pools from the V layout, ATTQK scores per cell from the K layout, so the mask lines up with the KV groups and no pool ordinal is needed; llama.cpp reads the pooled half only at the last member and re-pools after a state read |
 
 ---
 
