@@ -341,14 +341,15 @@ if (TARGET llama)
     # ([n_embd, 4] float: 4 layers x 2 mixers, the head's, the PLE's three: 8 + 1 + 3 = 12) stay raw rows in device memory, never a Q8_0
     # matrix (a 2-D float weight of fewer than 16 rows is a gain table); the PLE convolution's BF16 taps are kept as the SSM_CONV kernel's
     # tap rows; the BF16 matrices (hc_ffn_up, hc_ffn_down_inject x 4 layers, output_hc_down and _up, ssm_beta_alpha x 3, indexer q and
-    # k projections: 15) convert to Q8_0 at load.
+    # k projections: 15) convert to Q8_0 at load, and so do the four F32 routers (ffn_gate_inp). The completion must exit with 0.
     if (TARGET llama-completion AND TSR_FW_ELF)
         add_test(NAME ggml_tesseract_qwen4_placement
-                 COMMAND sh -c "TSR_DEBUG=1 $1 -m $2 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 128 --temp 0 -n 3 -no-cnv -p hello < /dev/null > $3 2>&1 || true && \
+                 COMMAND sh -c "TSR_DEBUG=1 $1 -m $2 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 128 --temp 0 -n 3 -no-cnv -p hello < /dev/null > $3 2>&1 && \
                                 [ \"$(grep -cE '^\\[tesseract\\] raw  *(blk\\.[0-9]*\\.)?(hc_attn_norm|hc_ffn_norm|ple_norm_key|ple_norm_query|ple_norm_conv|output_hc_norm)\\.weight  *f32  *\\[256,4,1,1\\]' $3)\" = 12 ] && \
                                 [ \"$(grep -cE '^\\[tesseract\\] weight .*_norm[a-z_]*\\.weight' $3)\" = 0 ] && \
                                 [ \"$(grep -cE '^\\[tesseract\\] raw  *blk\\.1\\.ple_conv1d\\.weight  *bf16 .*convolution taps' $3)\" = 1 ] && \
-                                [ \"$(grep -cE '^\\[tesseract\\] weight .* bf16 .*\\(converted\\)' $3)\" = 15 ]"
+                                [ \"$(grep -cE '^\\[tesseract\\] weight .* bf16 .*\\(converted\\)' $3)\" = 15 ] && \
+                                [ \"$(grep -cE '^\\[tesseract\\] weight  *blk\\.[0-9]*\\.ffn_gate_inp\\.weight  *f32 .*\\(converted\\)' $3)\" = 4 ]"
                          sh $<TARGET_FILE:llama-completion> ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q4km.gguf
                          ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/qwen4_placement.log)
         set_tests_properties(ggml_tesseract_qwen4_placement PROPERTIES TIMEOUT 300

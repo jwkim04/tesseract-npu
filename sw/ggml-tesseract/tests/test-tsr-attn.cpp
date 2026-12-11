@@ -280,7 +280,7 @@ mask_case make_mask(int mode, uint32_t n_kv, uint32_t T, int64_t p0, int64_t swa
             if (mode == M_SWA || mode == M_RING) vis = vis && pq - pj < swa;
             if (mode == M_HOLES && (j * 7 + t) % 11 == 3) vis = false;
             // qwen4exp's QSA selection (SW-119): runs of 4 cells (a pool) kept or dropped per token, and the newest cells kept as the
-            // tail of the incomplete pool: hundreds of runs in a row
+            // tail of the incomplete pool: about a hundred runs in a row
             if (mode == M_QSA && !(pq - pj < 3) && ((j / 4) * 131 + t * 17) % 5 == 0) vis = false;
             if (mode == M_EMPTY && t == 0) vis = false;
             uint16_t h = vis ? 0x0000u : NINF;

@@ -2315,7 +2315,24 @@ static void test_qwen4_host() {
                 const tsr_rec & q = s == 0 ? r : r.more[(size_t) s - 1];
                 CHECK(q.kind == opl::K_CPY && q.args[cp::DST] == tsr_dram_handle(1, 0x4000000) + (uint32_t) s * L &&
                       q.args[cp::DST_STRIDE] == (uint32_t) hc * L && q.args[cp::SRC] == tsr_dram_handle(1, 0x100000) &&
-                      q.args[cp::SRC_STRIDE] == (T > 1 ? L : L) && q.args[cp::ROW_LINES] == L && q.args[cp::ROWS] == (uint32_t) T);
+                      q.args[cp::SRC_STRIDE] == L && q.args[cp::ROW_LINES] == L && q.args[cp::ROWS] == (uint32_t) T);
+            }
+        }
+        {   // a source whose token rows are two rows apart (a strided view): the record's source stride is the view's
+            gctx c;
+            const int64_t T = 5;
+            ggml_tensor * b = c.f32(n, 2 * T, 0x100000, "block_out");
+            ggml_tensor * sv = ggml_view_3d(c.ctx, b, n, 1, T, b->nb[1], 2 * b->nb[1], 0);
+            ggml_tensor * rp = ggml_repeat_4d(c.ctx, sv, n, hc, T, 1);
+            rp->data = fake_at(0x4000000);
+            CHECK(supported(env, rp));
+            tsr_rec r;
+            CHECK(tsr_lower_m7(env, false, rp, nullptr, &r, &why) && r.more.size() == (size_t) (hc - 1));
+            const uint32_t L = (uint32_t) (n / 16);
+            for (int64_t s = 0; s < hc; ++s) {
+                const tsr_rec & q = s == 0 ? r : r.more[(size_t) s - 1];
+                CHECK(q.args[cp::SRC] == tsr_dram_handle(1, 0x100000) && q.args[cp::SRC_STRIDE] == 2u * L &&
+                      q.args[cp::DST_STRIDE] == (uint32_t) hc * L && q.args[cp::ROWS] == (uint32_t) T);
             }
         }
         // the refusals: a row that is not whole lines, one stream, another type, a view as the result, the wrong shape
@@ -2514,6 +2531,51 @@ static void test_qwen4_host() {
             ggml_tensor * cpy = ggml_cpy(c.ctx, last, cache);
             const bool want = dc <= 10;
             CHECK(supported(env, cat) == want && supported(env, conv) == want && supported(env, cpy) == want);
+            // the loader's probe of the weight (llama-model-loader.cpp weight_buft_supported): ggml_ssm_conv on a plain F32
+            // [d_conv - 1 + 512, C, 3] input without data, with the F32 weight [d_conv, C]
+            ggml_tensor * probe_in = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F32, dc - 1 + 512, Cg, 3);
+            ggml_tensor * probe_w = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, dc, Cg);
+            ggml_tensor * probe = ggml_ssm_conv(c.ctx, probe_in, probe_w);
+            CHECK(probe_in->data == nullptr && supported(env, probe) == want);
+        }
+        {
+            // a conv group whose C is not a multiple of 16: the device refuses the CONCAT (the window), so it must refuse the state
+            // CPY too (the CPY would otherwise run on a window that no record wrote)
+            const int64_t Cg = 6136;
+            for (int64_t dc : { 4, 10 }) {
+                gctx c;
+                ggml_tensor * state = c.f32(dc - 1, Cg, 0x100000, "cache_r_l0");
+                ggml_tensor * x = c.f32(Cg, 2, 0x200000, "qkv");
+                ggml_tensor * cat = ggml_concat(c.ctx, state, ggml_transpose(c.ctx, x), 0);
+                cat->data = fake_at(0x300000);
+                ggml_tensor * last = ggml_view_3d(c.ctx, cat, dc - 1, Cg, 1, cat->nb[1], cat->nb[2], (size_t) (cat->ne[0] - (dc - 1)) * 4);
+                ggml_tensor * cache = c.f32((dc - 1) * Cg, 1, 0x700000, "cache_r_l0");
+                ggml_tensor * cpy = ggml_cpy(c.ctx, last, cache);
+                CHECK(!supported(env, cat));
+                CHECK(!supported(env, cpy) && why.find("conv state CPY") != std::string::npos);
+            }
+        }
+        {
+            // a node of another computation between the IM2COL and the group's last node: it could be given the bytes of the window,
+            // which are dead for ggml-alloc after the IM2COL, so the group is refused (tsr_conv_group_shape)
+            for (int foreign = 0; foreign < 2; ++foreign) {
+                ple_graph p;
+                build(p, 3, GGML_TYPE_BF16, (int32_t) dil, hist, 0xE000000, true);
+                ggml_tensor * other = p.c.f32(2048, 1, 0x3000000, "other");
+                ggml_tensor * fn = ggml_scale(p.c.ctx, other, 2.0f);
+                fn->data = fake_at(0x3100000);
+                p.g = ggml_new_graph(p.c.ctx);
+                ggml_build_forward_expand(p.g, p.cpy);
+                ggml_build_forward_expand(p.g, p.im);
+                if (foreign != 0) ggml_build_forward_expand(p.g, fn);
+                ggml_build_forward_expand(p.g, p.res);
+                const int imm = node_index(p.g, p.mm);
+                tsr_conv_shape cs;
+                const tsr_fusion f = tsr_build_fusion(env, p.g);
+                CHECK(imm > 0 && (node_index(p.g, fn) > node_index(p.g, p.im)) == (foreign != 0));
+                CHECK(tsr_conv_group_shape(p.g, imm, &cs) == (foreign == 0));
+                CHECK((f.conv_ple_cont[imm] >= 0) == (foreign == 0));
+            }
         }
         // the state CPY of a conv whose CONCAT is not a recurrent cache's window is left to the generic CPY, which refuses it
         gctx c;

@@ -100,6 +100,35 @@ static void test_repeat() {
                   (long long) T);
         }
     }
+    // a source that is a strided view (the token rows are two rows apart): the record reads it with its own row stride
+    for (int64_t T : { 3, 7 }) {
+        const int64_t n = 512, hc = 4;
+        std::vector<float> in((size_t) (n * 2 * T)), out[2];
+        for (auto & x : in) x = urand(-2.0f, 2.0f);
+        for (int b = 0; b < 2; ++b) {
+            ggml_context * ctx = new_ctx(8);
+            ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, 2 * T);
+            ggml_set_input(x);
+            ggml_tensor * sv = ggml_view_3d(ctx, x, n, 1, T, x->nb[1], 2 * x->nb[1], 0);
+            ggml_tensor * rp = ggml_repeat_4d(ctx, sv, n, hc, T, 1);
+            ggml_set_output(rp);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, rp);
+            ggml_backend_t be = b == 0 ? g_tsr : g_cpu;
+            if (b == 0) {
+                CHECK(ggml_backend_supports_op(be, rp), "strided REPEAT T %lld is not supported by the device", (long long) T);
+            }
+            ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+            CHECK(ggml_gallocr_alloc_graph(ga, gf), "gallocr");
+            ggml_backend_tensor_set(x, in.data(), 0, in.size() * 4);
+            CHECK(ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS, "compute");
+            out[b].resize((size_t) (n * hc * T));
+            ggml_backend_tensor_get(rp, out[b].data(), 0, out[b].size() * 4);
+            ggml_gallocr_free(ga);
+            ggml_free(ctx);
+        }
+        CHECK(memcmp(out[0].data(), out[1].data(), out[0].size() * 4) == 0, "strided REPEAT T %lld differs from the CPU's", (long long) T);
+    }
     printf("  device == CPU bit for bit: ok\n");
 }
 

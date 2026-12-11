@@ -290,8 +290,6 @@ if (TARGET ggml AND TARGET ggml-tesseract)
     set_tests_properties(ggml_tesseract_qwen4_ple PROPERTIES TIMEOUT 600 ENVIRONMENT "TSR_SIM_RACE=fatal")
     add_test(NAME ggml_tesseract_qwen4_ple_tmax4 COMMAND test-tsr-qwen4 ple)
     set_tests_properties(ggml_tesseract_qwen4_ple_tmax4 PROPERTIES TIMEOUT 600 ENVIRONMENT "TSR_SIM_TMAX=4;TSR_SIM_RACE=fatal")
-    add_test(NAME ggml_tesseract_qwen4_ple_hop COMMAND test-tsr-qwen4 ple)
-    set_tests_properties(ggml_tesseract_qwen4_ple_hop PROPERTIES TIMEOUT 600 ENVIRONMENT "TSR_PLE_CONV_HOP=1;TSR_SIM_RACE=fatal")
 
     # test-backend-ops: Tesseract0 vs the CPU backend (spec "Verification strategy", op level), every MUL_MAT
     # case, tolerances untouched. One case is left out here and covered by

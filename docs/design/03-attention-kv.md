@@ -31,7 +31,8 @@ design figures.
   never reads f16. Causal and sliding-window prefill tiles use per-row bounds inside `ATTQK`; anything else
   takes a general f32 path.
 - Not supported: attention logit softcap, ALiBi, sinks, DK ≠ DV (MLA), head dimensions other than 64–512, and
-  K-shift. `n_kv_max`, a hint that bounds the finite entries of a mask row, is ignored (AT-24). The KV Hadamard rotation is off (§2.5). Attention never uses DQROW (§5.9).
+  K-shift. `n_kv_max`, a hint that bounds the finite entries of a mask row, is ignored (AT-24). The KV Hadamard
+  rotation is off (§2.5). Attention never uses DQROW (§5.9).
 
 ---
 
