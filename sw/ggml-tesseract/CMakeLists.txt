@@ -428,6 +428,17 @@ if (TARGET llama AND TARGET tsr_tiny_models AND TARGET ggml-tesseract)
         add_test(NAME ggml_tesseract_mtp_nosnap_${_m} COMMAND test-tsr-mtp ${TSR_TINY_MODEL_DIR}/${_m}.gguf 3 12)
         set_tests_properties(ggml_tesseract_mtp_nosnap_${_m} PROPERTIES TIMEOUT 600
             ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=4;TSR_GDN_SNAP=0;LLAMA_ATTN_ROT_DISABLE=1")
+        # the snapshot area runs out (TSR_TEST_SNAP_CAP_KIB, SW-115): from the first launch, and in the middle of a run (the argument late);
+        # the backend turns the slots off with one warning and the rows stay those of plain decoding (snapgrow: the cap lets the window double, the slots stay on)
+        add_test(NAME ggml_tesseract_mtp_snapcap_${_m} COMMAND test-tsr-mtp ${TSR_TINY_MODEL_DIR}/${_m}.gguf 3 12)
+        set_tests_properties(ggml_tesseract_mtp_snapcap_${_m} PROPERTIES TIMEOUT 600
+            ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=4;TSR_TEST_SNAP_CAP_KIB=1;LLAMA_ATTN_ROT_DISABLE=1")
+        add_test(NAME ggml_tesseract_mtp_snapcap_late_${_m} COMMAND test-tsr-mtp ${TSR_TINY_MODEL_DIR}/${_m}.gguf 3 8 late)
+        set_tests_properties(ggml_tesseract_mtp_snapcap_late_${_m} PROPERTIES TIMEOUT 600
+            ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=4;LLAMA_ATTN_ROT_DISABLE=1")
+        add_test(NAME ggml_tesseract_mtp_snapgrow_${_m} COMMAND test-tsr-mtp ${TSR_TINY_MODEL_DIR}/${_m}.gguf 3 8 grow)
+        set_tests_properties(ggml_tesseract_mtp_snapgrow_${_m} PROPERTIES TIMEOUT 600
+            ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=4;LLAMA_ATTN_ROT_DISABLE=1")
         add_test(NAME ggml_tesseract_mtp_card_${_m} COMMAND test-tsr-mtp ${TSR_TINY_MODEL_DIR}/${_m}.gguf 2 9)
         set_tests_properties(ggml_tesseract_mtp_card_${_m} PROPERTIES TIMEOUT 600
             ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_CARD=k4full;LLAMA_ATTN_ROT_DISABLE=1")

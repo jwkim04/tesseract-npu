@@ -6,8 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versioning i
 
 ## [Unreleased]
 
-The op list has 24 kinds (kind table signature 0xb995), one more than in 1.7.0. The Basis ABI and every other kind
-revision are unchanged.
+## [1.8.0] - 2026-12-11
+
+Basis ABI 1. Targets Tesseract Core capability 1.0. The op list has 24 kinds (kind table signature 0xb995), one more
+than in 1.7.0; every other kind revision is unchanged. It runs on Tesseract Core 1.2.1, 1.2.0, 1.1.0 and 1.0.0
+([rtl/CHANGELOG.md](rtl/CHANGELOG.md)).
 
 ### Added
 
@@ -40,7 +43,10 @@ revision are unchanged.
   writing its state into an area of the backend, and the next step takes the state after the pending tokens from
   there instead of replaying them. The backend decides before each launch whether the slots are valid, and the
   decision is part of the plan key. The result bits are the same as without the slots. `TSR_GDN_SNAP=0` turns the
-  slots off. SW-115.
+  slots off. When the device has no room for the area (or a larger window would be no larger than the one in use), the
+  backend turns the slots off for the device, prints one warning that names the size and runs the replay without
+  them. The area must fit in one window of at most 512 MiB: Qwen3.8 27B with its MTP head runs without slots from a
+  draft length of 3 on (4 pending tokens of 144 MiB each). SW-115.
 - `TSR_STATS` prints the replay records that ran, the tokens they replayed and the layer steps that took a slot.
   New tests: `test-tsr-fill-cell`, `ggml_tesseract_gdn_replay_cpu` (the CPU meaning of the replay node),
   `ggml_tesseract_moe_scale_placement`, `ggml_tesseract_server_tiny_kvu`, the suites `gdn_replay*` of
@@ -312,7 +318,8 @@ Basis ABI 1. Targets Tesseract Core capability 1.0.
 - ggml-tesseract refuses an image with an older Basis version than its own, sends only the kinds the booted image has, and names the capability and the Basis version in the device description.
 - Tools: `tsr-selftest --version`, `tsr-elf --version` and `tsr-elf kinds`. klcheck and numcheck record the versions of a device run.
 
-[Unreleased]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.7.0...HEAD
+[Unreleased]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.8.0...HEAD
+[1.8.0]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.7.0...basis-v1.8.0
 [1.7.0]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.6.0...basis-v1.7.0
 [1.6.0]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.5.0...basis-v1.6.0
 [1.5.0]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.4.0...basis-v1.5.0

@@ -508,7 +508,7 @@ permutation is a function of the structure, so the identity of a graph is stable
 `TSR_PIVOT` is read once when a device opens. `0` turns the pass off; any other value, or none, leaves it on.
 The pass also does nothing when `TSR_MM_DEFER` is `0`, or when the booted image (narrowed by `TSR_KINDS`) lacks
 MUL_MAT_BEGIN or MUL_MAT_END: without the split a reorder gains nothing in the model. The parameters are the
-defaults of §5.1. The device fixes four inputs at open: the number of DDR channels, the dual weight stream (`CAPS` bit 16), the QACT scale pipeline (`CAPS` bit 17) and the snapshot slots of the replay (`TSR_GDN_SNAP` on, the default, and `TSR_GDN_CELL` not 0; SW-115).
+defaults of §5.1. The device fixes four inputs at open: the number of DDR channels, the dual weight stream (`CAPS` bit 16), the QACT scale pipeline (`CAPS` bit 17) and the snapshot slots of the replay (`TSR_GDN_SNAP` on, the default, and `TSR_GDN_CELL` not 0; SW-115). A device that has no room for the slots later turns them off without changing these inputs: the orders of the memo stay valid (PV-16).
 
 ### 8.2 Log
 

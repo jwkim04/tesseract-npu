@@ -412,7 +412,9 @@ struct tsr_device {
     // SW-115: the snapshot slots of the replay GATED_DELTA_NET layers. One window of the device (grown by a new, larger one that
     // replaces it: every slot is then lost and the plans are rebuilt) holds n_pend states per state cache tensor, assigned in
     // order of first use. `snap_use` of the launch is decided before the graph is keyed. TSR_GDN_SNAP=0 turns the slots off.
+    // A device that has no room for the area turns the slots off for good (tsr_snap_off); the replay then runs as with TSR_GDN_SNAP=0.
     bool     snap_on = [] { const char * e = getenv("TSR_GDN_SNAP"); return e == nullptr || strcmp(e, "0") != 0; }();
+    uint64_t snap_fail_bytes = 0;      // the size that did not fit when the slots were turned off for lack of room (0: not turned off)
     uint32_t snap_ch = 0;
     uint64_t snap_off = 0, snap_size = 0, snap_used = 0;
     std::map<const ggml_tensor *, tsr_snap_area_entry> snap_where;
@@ -469,6 +471,7 @@ struct tsr_device {
     uint64_t st_fused = 0;         // fused records (MUL_MAT + ADD, RMS_NORM + MUL) launched
     uint64_t st_gdn_cell = 0;      // SW-82: GATED_DELTA_NET records that read and write their cache cell in place
     uint64_t st_snap_use = 0;      // SW-115: layer steps that took slot r - 1 for their pending tokens
+    uint64_t st_snap_off = 0;      // the times the slots were turned off for lack of room (0 or 1)
     uint64_t st_snap_miss = 0;     // layer steps with r > 0 that replayed them (no valid slot)
     uint64_t st_replay_a = 0;      // SW-112: replay GATED_DELTA_NET records (the pending tokens) launched
     uint64_t st_replay_tokens = 0; // and the tokens they replayed, summed over the layers
@@ -590,7 +593,7 @@ static bool tsr_dev_open_locked(tsr_device * d) {
         d->pivot = (pe == nullptr || pe[0] == '\0' || atoi(pe) != 0) && tsr_mm_defer() &&
                    tsr_kind_in_image(d->kind_mask, tsr::opl::K_MUL_MAT_BEGIN) && tsr_kind_in_image(d->kind_mask, tsr::opl::K_MUL_MAT_END);
         d->pivot_dev = tsr_pivot_dev_of(c->num_ch, c->caps);
-        d->pivot_dev.gdn_snap = d->snap_on && tsr_gdn_cell_on();     // SW-115: the replay layer costs a state copy, not the replay (PV-18)
+        d->pivot_dev.gdn_snap = d->snap_on && tsr_gdn_cell_on();     // SW-115: the replay layer costs a state copy, not the replay (PV-18); kept when the slots turn off later (PV-16)
         TSR_DBG(1, "Tesseract Pivot (graph_optimize): %s\n", d->pivot ? "on" : "off");
     }
     if (getenv("TSR_KINDS") != nullptr) {
@@ -3365,8 +3368,16 @@ static void tsr_snap_release_area(tsr_device * d) {
     d->snap_off = d->snap_size = d->snap_used = 0;
 }
 
-// Make room for the layers' slots (before the graph is keyed: a new window changes the placement epoch).
-static bool tsr_snap_prepare(tsr_device * d, const std::vector<tsr_snap_layer> & layers) {
+// TSR_TEST_SNAP_CAP_KIB=<n> (test knob, read at each call): the snapshot area is at most n KiB (rounded down to 64 KiB); layers that
+// need more are refused as if the device had no room. Unset: no cap.
+static uint64_t tsr_snap_cap_bytes() {
+    const char * e = getenv("TSR_TEST_SNAP_CAP_KIB");
+    return e != nullptr && e[0] != '\0' ? (strtoull(e, nullptr, 10) * 1024ull) & ~(TSR_SNAP_ALIGN - 1) : UINT64_MAX;
+}
+
+// Make room for the layers' slots (before the graph is keyed: a new window changes the placement epoch). False when the device has no
+// room for them: every slot is gone then and *fail_bytes is the size that did not fit (the caller turns the slots off, tsr_snap_off).
+static bool tsr_snap_prepare(tsr_device * d, const std::vector<tsr_snap_layer> & layers, uint64_t * fail_bytes) {
     const auto bytes_of = [](const tsr_snap_layer & l) { return tsr_pad((uint64_t) l.n_pend * l.state_bytes, TSR_SNAP_ALIGN); };
     uint64_t need = 0;
     for (const tsr_snap_layer & l : layers) {
@@ -3376,28 +3387,31 @@ static bool tsr_snap_prepare(tsr_device * d, const std::vector<tsr_snap_layer> &
     if (need == 0) {
         return true;
     }
-    if (d->snap_used + need > d->snap_size) {
+    const uint64_t cap = tsr_snap_cap_bytes();
+    if (d->snap_used + need > std::min(d->snap_size, cap)) {
         // a larger window replaces the area: every slot is lost, the plans name the old one
         uint64_t all = 0;
         for (const tsr_snap_layer & l : layers) all += l.keep ? bytes_of(l) : 0;
-        const uint64_t want = tsr_pad(std::max<uint64_t>({ all, 2 * d->snap_size, 1ull << 20 }), TSR_SNAP_ALIGN);
+        const uint64_t want = std::min(tsr_pad(std::max<uint64_t>({ all, 2 * d->snap_size, 1ull << 20 }), TSR_SNAP_ALIGN), cap);
+        const uint64_t old_size = d->snap_size;
         // the old window goes back first: the plans that name it are dropped below, and the new one may fit where it was
         tsr_snap_release_area(d);
         uint64_t off = 0;
         uint32_t ch = 0;
-        if (!tsr_take_top_window(d, want, &ch, &off)) {
-            d->snap_where.clear();
-            d->snap_recs.clear();
-            tsr_plans_invalidate(d);
+        // A window that is not larger than the old one has no room that the old one lacked: refused, so that contexts that need the
+        // area in turn do not clear it at every switch (the slots turn off with a warning instead).
+        const bool ok = all <= cap && (old_size == 0 || want > old_size) && tsr_take_top_window(d, want, &ch, &off);
+        d->snap_where.clear();
+        d->snap_recs.clear();
+        tsr_plans_invalidate(d);
+        if (!ok) {
+            *fail_bytes = all;
             return false;
         }
         d->snap_ch = ch;
         d->snap_off = off;
         d->snap_size = want;
         d->snap_used = 0;
-        d->snap_where.clear();
-        d->snap_recs.clear();
-        tsr_plans_invalidate(d);
         TSR_DBG(1, "replay snapshot slots: %.2f MiB at ch%u+0x%09" PRIx64 "\n", tsr_mib(want), ch, off);
     }
     for (const tsr_snap_layer & l : layers) {
@@ -3409,6 +3423,20 @@ static bool tsr_snap_prepare(tsr_device * d, const std::vector<tsr_snap_layer> &
         }
     }
     return true;
+}
+
+// The snapshot slots are an optimization (the replay without them gives the same bits): when the device has no room for them, turn
+// them off for the device, as TSR_GDN_SNAP=0 would. The area goes back, the slots, their records and the scans of the graphs are
+// dropped, and so are the plans (they name the area and were built with the slots). Callers key the graph again and print the warning.
+// The cost model of Tesseract Pivot stays as the open fixed it (one order per structure, PV-16).
+static void tsr_snap_off(tsr_device * d) {
+    d->snap_on = false;
+    d->st_snap_off++;
+    tsr_snap_release_area(d);
+    d->snap_where.clear();
+    d->snap_recs.clear();
+    d->snap_infos.clear();
+    tsr_plans_invalidate(d);
 }
 
 // The buffer `id` is gone: its layers' areas and records are too (the area is free again when no layer is left).
@@ -4223,6 +4251,9 @@ static void tsr_backend_free(ggml_backend_t backend) {
             fprintf(stderr, "[tesseract] stats: snapshot slots: layer steps that took their pending tokens from a slot %" PRIu64
                     ", that replayed them %" PRIu64 "\n", d->st_snap_use, d->st_snap_miss);
         }
+        if (d->snap_fail_bytes != 0) {
+            fprintf(stderr, "[tesseract] stats: snapshot slots turned off: no device memory for %.2f MiB\n", tsr_mib(d->snap_fail_bytes));
+        }
         fprintf(stderr, "[tesseract] stats: PERF_CYCLES %" PRIu64 ", MVM %" PRIu64 ", RETIRED %" PRIu64 "\n",
                 p[TSR_PERF_CYCLES], p[TSR_PERF_MVM_CYCLES], p[TSR_PERF_RETIRED]);
         const size_t nch = (p.size() - 5) / 2;
@@ -4357,8 +4388,15 @@ static enum ggml_status tsr_backend_graph_compute(ggml_backend_t backend, ggml_c
                 si = d->snap_infos.emplace(key, tsr_snap_scan(d, cgraph, tsr_replay_inputs(cgraph))).first;
             }
             const uint64_t epoch = d->plan_epoch;
-            if (!tsr_snap_prepare(d, si->second)) {
-                GGML_ABORT("tesseract: no device memory for the snapshot slots of the replay GATED_DELTA_NET layers");
+            uint64_t fail_bytes = 0;
+            if (!tsr_snap_prepare(d, si->second, &fail_bytes)) {
+                // no room for the slots: the replay runs without them, for this graph and every later one (the plans are gone)
+                fprintf(stderr, "[tesseract] warning: no device memory for the snapshot slots of the replay GATED_DELTA_NET layers (%.2f MiB); "
+                        "the replay runs without slots (as with TSR_GDN_SNAP=0)\n", tsr_mib(fail_bytes));
+                d->snap_fail_bytes = fail_bytes;
+                tsr_snap_off(d);
+                key = tsr_graph_key_values(tsr_graph_key(cgraph, d->plan_epoch), reps);     // the plans were dropped: the epoch moved
+                break;
             }
             if (d->plan_epoch != epoch) {        // the area moved: key again (the second pass finds the area in place)
                 key = tsr_graph_key_values(tsr_graph_key(cgraph, d->plan_epoch), reps);
@@ -4880,7 +4918,8 @@ static bool tsr_hook_counters(ggml_backend_dev_t dev, uint64_t * out, size_t n) 
 // Test hook "ggml_backend_tesseract_gdn_counters" (tests/test-tsr-mtp.cpp, SW-112): out[0] GATED_DELTA_NET records launched, [1] of them on
 // their state cache cell, [2] replay records (the pending tokens) launched, [3] the tokens they replayed, summed over the layers. [0] and
 // [1] count with TSR_STATS=1 only. SW-115: [4] the layer steps that took their pending tokens from a snapshot slot, [5] the layer steps
-// that had pending tokens and replayed them. n words are filled (at most 6); false if the device is not open.
+// that had pending tokens and replayed them, [6] the times the snapshot slots were turned off for lack of room, [7] 1 when Tesseract
+// Pivot costs the replay layer as a state copy (the form the open fixed). n words are filled (at most 8); false if the device is not open.
 static bool tsr_hook_gdn_counters(ggml_backend_dev_t dev, uint64_t * out, size_t n) {
     if (dev == nullptr || out == nullptr) {
         return false;
@@ -4890,9 +4929,9 @@ static bool tsr_hook_gdn_counters(ggml_backend_dev_t dev, uint64_t * out, size_t
     if (d->tp == nullptr) {
         return false;
     }
-    const uint64_t v[6] = { d->st_kind[tsr::opl::K_GATED_DELTA_NET], d->st_gdn_cell, d->st_replay_a, d->st_replay_tokens, d->st_snap_use,
-                            d->st_snap_miss };
-    for (size_t i = 0; i < n && i < 6; ++i) {
+    const uint64_t v[8] = { d->st_kind[tsr::opl::K_GATED_DELTA_NET], d->st_gdn_cell, d->st_replay_a, d->st_replay_tokens, d->st_snap_use,
+                            d->st_snap_miss, d->st_snap_off, d->pivot_dev.gdn_snap ? 1u : 0u };
+    for (size_t i = 0; i < n && i < 8; ++i) {
         out[i] = v[i];
     }
     return true;
