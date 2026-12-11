@@ -497,6 +497,19 @@ def cmd_knob(a: argparse.Namespace) -> int:
             fails.append(f"the default run has no log line matching /{a.expect_log_default}/")
         if n_knob != 0:
             fails.append(f"the run with {' '.join(a.env)} has {n_knob} log lines matching /{a.expect_log_default}/")
+    if a.expect_hc_growth > 0:
+        # SW-127: the hyper-connection area of the run with the knob (TSR_TEST_HC_STEP_KIB) is replaced by a larger one at least N times after its
+        # first window: each line names the area's bytes and the placement epoch after the replacement, so the sizes and the epochs must rise
+        # strictly, and the last area holds two lines of 64 bytes for each token of the largest ubatch (--hc-min-bytes)
+        rx_hc = re.compile(r"^\[tesseract\] hyper-connection area: (\d+) bytes at \S+, placement epoch (\d+)$")
+        areas = [(int(m.group(1)), int(m.group(2))) for m in map(rx_hc.match, logs["knob"]) if m]
+        if len(areas) < a.expect_hc_growth + 1:
+            fails.append(f"the run with {' '.join(a.env)} took {len(areas)} hyper-connection areas, at least {a.expect_hc_growth + 1} expected")
+        for (b0, e0), (b1, e1) in zip(areas, areas[1:]):
+            if not (b1 > b0 and e1 > e0):
+                fails.append(f"a hyper-connection area of {b1} bytes at epoch {e1} follows one of {b0} bytes at epoch {e0}: sizes and epochs must rise")
+        if areas and areas[-1][0] < a.hc_min_bytes:
+            fails.append(f"the last hyper-connection area has {areas[-1][0]} bytes, at least {a.hc_min_bytes} expected")
     if a.close_kl > 0.0:
         # not bit for bit: the knob moves work to the CPU, whose libm and summation order differ (the kinds' own corners); the logits agree at the
         # level of the two bounds, the mean KL against the default run and the top-1 agreement. klcheck compare applies a KL bound only together
@@ -682,7 +695,8 @@ def cmd_pivot(a: argparse.Namespace) -> int:
     skip = ("MUL_MAT_BEGIN", "MUL_MAT_END", "MUL_MAT")
     # a PLE convolution whose result lies over its window (ggml-alloc's layout, which the order of the graph and the splits decide) goes through the
     # device scratch and one more CPY (SW-120): a lowering choice that changes no bit, so those CPY records are not compared
-    hops = {k: len(re.findall(r"\(PLE conv\) \+ SILU \(result\)", v["text"])) for k, v in runs.items()}
+    rx_hop = re.compile(r"^\[tesseract\] CPY\s+\S+ \(PLE conv\) \+ SILU \(result\)\s*$")
+    hops = {k: sum(1 for line in v["text"].splitlines() if rx_hop.match(ANSI.sub("", line))) for k, v in runs.items()}
     n_on = sum(v for k, v in on["kinds"].items() if k not in skip) - hops["on"]
     n_off = sum(v for k, v in off["kinds"].items() if k not in skip) - hops["off"]
     mm_on = on["kinds"].get("MUL_MAT", 0) + on["kinds"].get("MUL_MAT_BEGIN", 0)
@@ -968,6 +982,9 @@ def main() -> int:
     kb.add_argument("--close-identical", type=float, default=0.0, metavar="F",
                     help="with --close-kl: at least the fraction F of the rows bit-identical (a near tie of a selection moves a few rows)")
     kb.add_argument("--expect-log", default="", help="a regex of a TSR_DEBUG line that only the second run may have")
+    kb.add_argument("--expect-hc-growth", type=int, default=0, metavar="N",
+                    help="the run with the knob replaces its hyper-connection area at least N times (rising sizes and placement epochs)")
+    kb.add_argument("--hc-min-bytes", type=int, default=0, help="the last hyper-connection area has at least this many bytes (with --expect-hc-growth)")
     kb.add_argument("--n-prompts", type=int, default=2)
     kb.add_argument("-n", "--n-gen", type=int, default=9)
     kb.add_argument("--prompt-tail", type=int, default=8)

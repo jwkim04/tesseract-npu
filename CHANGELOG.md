@@ -42,7 +42,9 @@ The op list has 29 kinds (kind table signature 0xd508), five more than in 1.8.0.
   rows of the mixer are not whole lines apart, so the mixer writes the inject words as one line per token into a device area of the
   backend's, the combine reads them there, and the crop of the last layer is a `GET_ROWS` record that picks its rows from the lines. The
   SILU of the lo view, the SIGMOID of the inject source and the `DSV4_HC_POST` of their weights are accepted by their producers when
-  HC_MIX and HC_POST are both in the image. SW-127.
+  HC_MIX and HC_POST are both in the image. The logits of a Qwen4 prefill ubatch, of a verification and of several sequences move
+  from those of the earlier lowering (the combine's two roundings of HC_POST, the device's SILU and SIGMOID, as at decode): on the tiny
+  models 10 to 30 of 75 rows of three of the four, a mean KL against the CPU that is no larger; the models of the README do not move. SW-127.
 - `SCALE` and `UNARY` take rows of joined leading dimensions: the `[1, H_v, T]` beta view of a Gated DeltaNet layer's merged beta and alpha
   product and its `[d, H_v, T]` z view of the merged projection run on the device at more than one token (they ran on the CPU, one split each).
   A prefill ubatch of the tiny Qwen4 models is one Tesseract split and one more for each sparse-attention layer whose indexer the CPU runs

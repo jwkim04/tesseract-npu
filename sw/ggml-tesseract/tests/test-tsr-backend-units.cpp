@@ -4340,6 +4340,7 @@ static void test_qwen4_hc_groups() {
         const int64_t n = base.n, hc = base.hc;
         tsr_hc_mix_group mx;
         CHECK(tsr_hc_mix_match(m.g, m.ipre, &mx));
+        CHECK(tsr_graph_hc_bytes(m.g) == 0);                    // one token: no area (the mixer's inject words are the product's own rows)
         CHECK(mx.pre == m.ipre && mx.rms == m.irms && mx.mul == m.imul && mx.mm_down == m.idown && mx.scale == m.isc && mx.silu == m.isilu &&
               mx.mm_up == m.iup);
         const uint32_t fmt_up = base.n_lo % 256 == 0 ? TSR_FMT_Q4_K : TSR_FMT_Q8_0;      // Q4_K blocks are 256 values
@@ -4458,6 +4459,16 @@ static void test_qwen4_hc_groups() {
             make_q4_mix(&c, o, &m);
             tsr_hc_mix_group mx;
             CHECK(tsr_hc_mix_match(m.g, m.ipre, &mx));
+            // the size of the area (the backend takes it before it lowers the graph): two lines per token of the largest mixer or combine of more than
+            // one token, so the whole graph, the split of the mixer alone and the split of the combine alone all name their own token count
+            {
+                const uint64_t line = TSR_LINE_BYTES;
+                const int64_t tp = crop > 0 ? crop : T;                       // the tokens of the combine: the crop's rows
+                ggml_cgraph v_pre = q4_graph_view(m.g, m.ipre, m.ipre + 1), v_post = q4_graph_view(m.g, m.ipost, m.ipost + 1);
+                CHECK(tsr_graph_hc_bytes(m.g) == (uint64_t) T * 2u * line);
+                CHECK(tsr_graph_hc_bytes(&v_pre) == (uint64_t) T * 2u * line);
+                CHECK(tsr_graph_hc_bytes(&v_post) == (tp > 1 ? (uint64_t) tp * 2u * line : 0u));
+            }
             const uint32_t fmt_up = snlo % 256 == 0 ? TSR_FMT_Q4_K : TSR_FMT_Q8_0;
             CHECK(tsr_lower_hc_mix(env, false, m.g, mx, { TSR_FMT_Q8_0, 0x1000u }, { fmt_up, 0x2000u }, &r, &why));
             CHECK(r.kind == opl::K_HC_MIX && r.args[hm::T] == (uint32_t) T && r.args[hm::X_STRIDE] == (uint32_t) (4 * sn / 16) &&

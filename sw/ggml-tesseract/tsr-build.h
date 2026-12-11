@@ -393,6 +393,8 @@ struct tsr_mm_w {
 };
 bool tsr_hc_mix_match(const ggml_cgraph * cg, int pre, tsr_hc_mix_group * out);
 bool tsr_hc_post_match(const ggml_cgraph * cg, int post, tsr_hc_post_group * out);
+// SW-127: the bytes of the hyper-connection area a graph needs (0: none): two lines per token of its largest mixer or combine of more than one token.
+uint64_t tsr_graph_hc_bytes(const ggml_cgraph * cg);
 bool tsr_ple_gate_match(const ggml_cgraph * cg, int gated, tsr_ple_gate_group * out);
 // The records of the groups. probe: supports_op's question (handles 0; the weights' formats are the callers'). False with *why when the group
 // cannot be expressed as one record or the planner refuses it. A tsr_hc_post_group with sigmoid = scale = -1 is the standalone DSV4_HC_POST (w given).

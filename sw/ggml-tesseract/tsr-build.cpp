@@ -3558,6 +3558,24 @@ bool tsr_hc_mix_match(const ggml_cgraph * cg, int pre, tsr_hc_mix_group * out) {
     return true;
 }
 
+// SW-127: the bytes of the hyper-connection area a graph needs (0: none): two lines per token of its largest mixer or combine of more than one token (the
+// inject lines of the product, then the rows the last layer's crop picks).
+uint64_t tsr_graph_hc_bytes(const ggml_cgraph * cg) {
+    int64_t T = 0;
+    for (int i = 0; i < cg->n_nodes; ++i) {
+        const ggml_tensor * n = cg->nodes[i];
+        if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        if (n->op == GGML_OP_DSV4_HC_PRE && n->ne[1] > 1) {
+            T = std::max<int64_t>(T, n->ne[1]);
+        } else if (n->op == GGML_OP_DSV4_HC_POST && n->ne[2] > 1) {
+            T = std::max<int64_t>(T, n->ne[2]);
+        }
+    }
+    return T > 0 && T < (1ll << 24) ? (uint64_t) T * 2u * TSR_LINE_BYTES : 0u;
+}
+
 bool tsr_hc_post_match(const ggml_cgraph * cg, int post, tsr_hc_post_group * out) {
     const ggml_tensor * Q;
     if (!tsr_graph_node(cg, post, GGML_OP_DSV4_HC_POST, &Q) || Q->src[3] != nullptr || Q->src[2] == nullptr) return false;

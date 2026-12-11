@@ -3385,22 +3385,12 @@ static bool tsr_qsa_prepare(tsr_device * d, uint64_t bytes) {
     return true;
 }
 
-// SW-127: the bytes of the hyper-connection area a graph needs (0: none): two lines per token of its largest mixer or combine of more than one token (the
-// inject lines of the product, then the rows the last layer's crop picks).
-static uint64_t tsr_graph_hc_bytes(const ggml_cgraph * cg) {
-    int64_t T = 0;
-    for (int i = 0; i < cg->n_nodes; ++i) {
-        const ggml_tensor * n = cg->nodes[i];
-        if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
-            continue;
-        }
-        if (n->op == GGML_OP_DSV4_HC_PRE && n->ne[1] > 1) {
-            T = std::max<int64_t>(T, n->ne[1]);
-        } else if (n->op == GGML_OP_DSV4_HC_POST && n->ne[2] > 1) {
-            T = std::max<int64_t>(T, n->ne[2]);
-        }
-    }
-    return T > 0 && T < (1ll << 24) ? (uint64_t) T * 2u * TSR_LINE_BYTES : 0u;
+// The floor and the granularity of the area: 64 KiB, which holds the lines of 512 tokens. TSR_TEST_HC_STEP_KIB=<n> (test knob, read at each call; n KiB,
+// 1 to 64) makes them smaller, so that a ubatch of a few tokens outgrows the area and the replacement and the epoch bump are run (SW-127).
+static uint64_t tsr_hc_step_bytes() {
+    const char * e = getenv("TSR_TEST_HC_STEP_KIB");
+    const uint64_t kib = e != nullptr && e[0] != '\0' ? strtoull(e, nullptr, 10) : 0;
+    return kib != 0 && kib <= 64 ? kib * 1024ull : 1ull << 16;
 }
 
 // The area of at least `bytes` bytes. A larger one replaces it and bumps the placement epoch (the cached plans name the old one). Called before a
@@ -3409,7 +3399,8 @@ static bool tsr_hc_prepare(tsr_device * d, uint64_t bytes) {
     if (bytes <= d->hc_size) {
         return true;
     }
-    const uint64_t want = tsr_pad(std::max<uint64_t>({ bytes, 2 * d->hc_size, 1ull << 16 }), 1ull << 16);
+    const uint64_t step = tsr_hc_step_bytes();
+    const uint64_t want = tsr_pad(std::max<uint64_t>({ bytes, 2 * d->hc_size, step }), step);
     uint64_t off = 0;
     uint32_t ch = 0;
     if (!tsr_take_top_window(d, want, &ch, &off)) {
@@ -3419,7 +3410,7 @@ static bool tsr_hc_prepare(tsr_device * d, uint64_t bytes) {
     d->hc_off = off;
     d->hc_size = want;
     d->plan_epoch++;
-    TSR_DBG(1, "hyper-connection area: %.2f MiB at ch%u+0x%09" PRIx64 "\n", tsr_mib(want), ch, off);
+    TSR_DBG(1, "hyper-connection area: %" PRIu64 " bytes at ch%u+0x%09" PRIx64 ", placement epoch %" PRIu64 "\n", want, ch, off, d->plan_epoch);
     return true;
 }
 
