@@ -5,7 +5,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat"></a>
   <a href="rtl/CHANGELOG.md"><img alt="Core: 1.2.1" src="https://img.shields.io/badge/core-1.2.1-green?style=flat"></a>
-  <a href="CHANGELOG.md"><img alt="Basis: 1.7.0" src="https://img.shields.io/badge/basis-1.7.0-green?style=flat"></a>
+  <a href="CHANGELOG.md"><img alt="Basis: 1.8.0" src="https://img.shields.io/badge/basis-1.8.0-green?style=flat"></a>
   <a href="docs/platform-u200.md"><img alt="Platform: AMD Alveo U200" src="https://img.shields.io/badge/platform-AMD%20Alveo%20U200-lightgrey?style=flat"></a>
 </p>
 
@@ -55,30 +55,26 @@ simulator, the records by layer, and the device counters ([profiling](docs/prof-
 
 ## Latest releases
 
-**Tesseract Basis 1.7.0** (2026-11-25), the firmware SDK and the host side
+**Tesseract Basis 1.8.0** (2026-12-11), the firmware SDK and the host side
 
-- The PyTorch backend generates text with the KV cache on the device. With a Hugging Face static KV cache
-  (`model.forward = tt.compile(model.forward)`, `model.generate(..., cache_implementation="static")`) the attention
-  of every step runs on the device over the K and V rows that the device keeps. For a Qwen2.5 decoder a decode step
-  is one launch that sends one row ([Quick start](#quick-start)).
-- On the card Qwen2.5-0.5B-Instruct decodes at 87.11 tok/s this way. With the option off (`kv_cache=False`), where
-  the attention over the cache runs on the CPU and a decode step is 48 launches, it decodes at 57.63 tok/s. Eager
-  PyTorch on the host CPU decodes at 14.35 tok/s, and the llama.cpp path decodes the GGUF Q8_0 file of the model at
-  103.08 tok/s.
-- A graph run of the runtime moves its data in fewer transfers. In that generation a decode step is two writes to
-  the device, the positions with the mask data and then the row, and one read from it. The counters `rt_h2d_writes`
-  and `rt_d2h_reads` count them.
-- `sw/torch/examples/hf_generate.py` runs such a generation and prints the time to the first token, the decode rate
-  and the counters of every generation. `hf_check.py --generate` checks one against the stateless forward and the
-  reference executor.
-- The firmware, the kinds and the llama.cpp path are those of Basis 1.6.0 apart from the version number. Basis 1.7.0
-  runs on Core 1.2.1, 1.2.0, 1.1.0 and 1.0.0.
+- llama.cpp moves from b11810 to b13085. The seven models of the table below keep one launch per decode token, and
+  their decode rates are 1.000 to 1.003 times those of the last measurement.
+- Gemma 4 E4B and E2B prefill 1.67 and 2.83 times as fast: from 40.00 to 66.62 tok/s and from 77.64 to
+  219.89 tok/s. Their last layers share the KV cache of earlier layers, and llama.cpp now computes those layers
+  only for the output rows of a prompt. Patch 0002 keeps those graphs on the device. Their chat text changes after
+  a few dozen tokens, because b13085 rewrote the arithmetic of their per-layer inputs.
+- Multi-token prediction of the Qwen models follows llama.cpp's replay rollback: the device replays the pending tokens
+  of the recurrent state, or takes the state after them from snapshot slots. At K = 1 Qwen3.8 27B runs at 4.43 tok/s
+  (4.53 before), Qwen3.8 2B at 33.61 (34.32 before) and Gemma 4 26B-A4B at 18.25 (18.20 before).
+- A new kind, FILL, clears the state cell of a new sequence (24 kinds). The ITCM budget of the firmware image is
+  120 KiB.
+- Basis 1.8.0 runs on Core 1.2.1, 1.2.0, 1.1.0 and 1.0.0.
 
 **Tesseract Core 1.2.1** (2026-11-18), the RTL and the Alveo U200 image
 
 - A patch release for the wiring of the image. It computes the same results as Core 1.2.0 at the same speed: on the seven
-  models of the table below the prefill and decode rates are 0.999 to 1.001 times those on Core 1.2.0, and the chat text
-  is identical.
+  models of the Performance table the prefill and decode rates were 0.999 to 1.001 times those on Core 1.2.0, and the
+  chat text was identical.
 - The kernel has 402,384 LUT, from 406,288, and 510,465 FF, from 518,825.
 - The design uses 15,679 SLLs, the connections between the three dies of the FPGA, from 16,482.
 - What changed are structures at the crossings between the dies and on nets with a wide fanout. The read response of the
@@ -91,28 +87,27 @@ All changes are in [CHANGELOG.md](CHANGELOG.md) (Basis) and [rtl/CHANGELOG.md](r
 
 ## Performance
 
-Decode and prefill rates on one Alveo U200 card, batch 1, in full mode, measured with the Tesseract Core 1.2.0
-image. The Core 1.2.1 image runs at 0.999 to 1.001 times these rates. Prefill is 512 tokens at `-ub 512`
-and decode is 64 tokens, both from `llama-bench`. The last column is the decode rate per watt of card
-board power.
+Decode and prefill rates on one Alveo U200 card, batch 1, in full mode, measured with the Tesseract Core 1.2.1
+image and Tesseract Basis 1.8.0. Prefill is 512 tokens at `-ub 512` and decode is 64 tokens, both from
+`llama-bench`. The last column is the decode rate per watt of card board power.
 
 | Model | Quantization | Prefill tok/s | Decode tok/s | tok/s/W |
 | --- | --- | ---: | ---: | ---: |
-| Qwen3.8 27B | Q8_0 | 5.62 | 2.32 | 0.038 |
-| Qwen3.5 9B | Q8_0 | 18.65 | 7.25 | 0.118 |
-| Gemma 4 31B | Q4_K_M | 9.50 | 3.44 | 0.055 |
-| Gemma 4 26B-A4B | Q8_0 | 40.41 | 14.83 | 0.250 |
-| Gemma 4 12B | Q8_0 | 15.75 | 5.32 | 0.085 |
-| Gemma 4 E4B | Q8_0 | 40.00 | 12.86 | 0.210 |
-| Gemma 4 E2B | Q8_0 | 77.64 | 24.42 | 0.404 |
+| Qwen3.8 27B | Q8_0 | 5.62 | 2.33 | 0.038 |
+| Qwen3.5 9B | Q8_0 | 18.65 | 7.27 | 0.122 |
+| Gemma 4 31B | Q4_K_M | 9.50 | 3.44 | 0.056 |
+| Gemma 4 26B-A4B | Q8_0 | 40.38 | 14.86 | 0.253 |
+| Gemma 4 12B | Q8_0 | 15.75 | 5.32 | 0.086 |
+| Gemma 4 E4B | Q8_0 | 66.62 | 12.86 | 0.214 |
+| Gemma 4 E2B | Q8_0 | 219.89 | 24.43 | 0.413 |
 
 With multi-token prediction the draft head proposes tokens and the device verifies them in one launch. The output is identical to plain greedy decoding.
 
 | Model | Quantization | Plain tok/s | MTP tok/s | Speedup |
 | --- | --- | ---: | ---: | ---: |
-| Qwen3.8 27B | Q4_K_M | 3.22 | 4.53 | 1.41x |
-| Qwen3.8 2B | Q4_K_M | 31.67 | 34.32 | 1.08x |
-| Gemma 4 26B-A4B | Q8_0 | 14.74 | 18.20 | 1.23x |
+| Qwen3.8 27B | Q4_K_M | 3.24 | 4.43 | 1.37x |
+| Qwen3.8 2B | Q4_K_M | 32.13 | 33.61 | 1.05x |
+| Gemma 4 26B-A4B | Q8_0 | 14.79 | 18.25 | 1.23x |
 
 The MTP conditions and the per-K cycles are in [docs/performance.md](docs/performance.md).
 
