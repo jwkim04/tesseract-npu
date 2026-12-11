@@ -322,7 +322,7 @@ struct tsr_lazy_entry {
 };
 
 // A lazily converted weight a plan was built on: its conversion in the WEIGHT heap and the generation of its source buffer the
-// conversion was made from. The plan names the heap offset, and stays valid while the conversion is the one it saw (SW-127).
+// conversion was made from. The plan names the heap offset, and stays valid while the conversion is the one it saw (SW-128).
 struct tsr_buffer_ctx;
 struct tsr_lazy_dep {
     tsr_lazy_key key;
@@ -333,7 +333,7 @@ struct tsr_lazy_dep {
 
 // a graph's cached plan (SW §8 R7, §9.3 "cached per graph identity"): the op lists one
 // graph_compute of it launched, in order. A plan is kept only when its build was static (no staged
-// MUL_MAT), and it is used while the lazily converted weights it names are current (SW-127), so running its lists again is exactly
+// MUL_MAT), and it is used while the lazily converted weights it names are current (SW-128), so running its lists again is exactly
 // what a rebuild would launch; the inputs that change per token (positions, KV indices, masks) reach the device through
 // the lists' preload tables.
 struct tsr_buffer_ctx;
@@ -358,7 +358,7 @@ struct tsr_plan {
     std::vector<const ggml_tensor *> fa_nodes;   // re-registered as mask readers on every reuse
     std::vector<tsr_msum_ref> fa_refs;           // the words the lists carry
     std::vector<tsr_gdn_cell> gdn_cells;         // the state gathers of GATED_DELTA_NET nodes and what the build decided (SW-82)
-    std::vector<tsr_lazy_dep> lazy_deps;         // the lazily converted weights the lists address (SW-127)
+    std::vector<tsr_lazy_dep> lazy_deps;         // the lazily converted weights the lists address (SW-128)
     // SW-112: the counts of pending tokens (rs_rep_n) the plan was built for: the replay GATED_DELTA_NET records depend on them
     // (the graph key mixes them in, a hit compares them again); the replay records the plan holds and the tokens they replay
     std::vector<int32_t> rep;
@@ -2645,13 +2645,19 @@ struct tsr_wref {
 static tsr_wref tsr_lazy_weight(tsr_device * d, tsr_segment & seg, tsr_buffer_ctx * b, uint32_t src_ch, uint64_t src_off,
                                 const uint8_t * host, enum ggml_type type, uint32_t N, uint32_t K, const char * name,
                                 uint32_t n_exp = 1) {
+    // SW-128: only a conversion of the bytes of a weight buffer (PLACED, RAW) can be kept in a plan: nothing in a graph writes them,
+    // and every host write moves the generation that the plan checks. A source in a compute buffer (LINEAR, HOSTED) may be
+    // produced by a list of the same graph, so its generation says nothing about the bytes the next launch will convert.
+    if (b->mode == tsr_bmode::LINEAR || b->mode == tsr_bmode::HOSTED || seg.written.count(b)) {
+        d->build_dynamic = true;
+    }
     if (seg.written.count(b)) {
         tsr_flush(d, seg, "weight conversion: src0 is produced by the pending list");
     }
     const tsr_lazy_key key = { b->id, src_off, (int) type, N, K, n_exp };
     const uint32_t fmt = tsr_dev_fmt_for_type(type);
     auto it = d->lazy.find(key);
-    // SW-127: the plan in the making depends on this conversion; a conversion that is already current costs it nothing
+    // SW-128: the plan in the making depends on this conversion; a conversion that is already current costs it nothing
     const auto note = [&](const tsr_lazy_entry & e) {
         d->build_lazy[key] = { key, e.w_off, b, e.gen };
     };
@@ -3828,7 +3834,7 @@ static bool tsr_plan_masks_hold(tsr_device * d, const tsr_plan & p) {
     return true;
 }
 
-// SW-127: a plan names the heap offsets of the weights that a build converted lazily. It holds while each of them is still the
+// SW-128: a plan names the heap offsets of the weights that a build converted lazily. It holds while each of them is still the
 // conversion the plan saw, made from the bytes its source buffer holds now (any write to the buffer moves its generation).
 static bool tsr_plan_lazy_holds(const tsr_device * d, const tsr_plan & p) {
     for (const tsr_lazy_dep & dep : p.lazy_deps) {
@@ -4671,7 +4677,7 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
     d->st_replay_tokens += g.plan.replay_tokens;
     if (tsr_prof::on()) {
         if (d->build_dynamic) {
-            g.prof.dynamic.push_back("a MUL_MAT is staged through host memory or a weight is converted at graph_compute: the plan is rebuilt for every launch");
+            g.prof.dynamic.push_back("a MUL_MAT is staged through host memory or a MUL_MAT reads a conversion of a compute buffer: the plan is rebuilt for every launch");
         }
         tsr_prof_finish_plan(g, cgraph, absorbed, host_of, window_of, key);
     }
@@ -5438,7 +5444,7 @@ static bool tsr_hook_counters(ggml_backend_dev_t dev, uint64_t * out, size_t n) 
     return true;
 }
 
-// Hook "ggml_backend_tesseract_plan_counters" (tests/test-ggml-tesseract.cpp, SW-127): the plan cache of the device since it was opened:
+// Hook "ggml_backend_tesseract_plan_counters" (tests/test-ggml-tesseract.cpp, SW-128): the plan cache of the device since it was opened:
 // out[0] graph_compute calls that ran a cached plan, [1] that built a plan, [2] of those builds the ones not kept (a staged MUL_MAT).
 // n words are filled (at most 3); false if the device is not open.
 static bool tsr_hook_plan_counters(ggml_backend_dev_t dev, uint64_t * out, size_t n) {

@@ -21,6 +21,8 @@
 //     would not give, also the original order, also when a node of it is not computed), a permuted graph is left alone when it
 //     comes again, a remembered order that the graph's own analysis refuses is a conflict and leaves the nodes alone, a full
 //     memo leaves a new structure alone and still serves the ones it knows, and a conflict stops the process
+//   - the check-only analysis of a memo hit keeps the fused groups and the builder's order edges: a remembered order that splits a
+//     group or reverses an edge (and nothing else is wrong with it) is a conflict
 #include <algorithm>
 #include <cmath>
 #include <csignal>
@@ -1732,8 +1734,10 @@ static void test_dev_of_caps() {
 // The PLE convolution of Qwen4 (SW-120): the MUL_MAT by `ple_conv1d` anchors a group whose IM2COL, CONT and SILU are one unit with it (the
 // window the record reads is dead for ggml-alloc after the IM2COL), the state CPY comes first, and what the builder takes for the group is
 // what the adapter keeps together.
-static void test_ple_group() {
-    gctx g;
+struct ple_nodes {
+    ggml_tensor *cat, *cpy, *im, *mm, *cont, *silu, *out;
+};
+static void build_ple(gctx & g, ple_nodes * p) {
     ggml_context * c = g.ctx;
     const int64_t C = 8192, hist = 9, K = 4, dil = 3, T = 1;
     ggml_tensor * cache = g.f32(hist * C, 4, "cache_ple_r_l1");
@@ -1755,6 +1759,15 @@ static void test_ple_group() {
     ggml_tensor * out = ggml_add(c, ggml_reshape_2d(c, silu, C, T), x);                 // the consumer: the residual
     g.expand(cpy);
     g.expand(out);
+    *p = { cat, cpy, im, mm, cont, silu, out };
+}
+
+static void test_ple_group() {
+    gctx g;
+    ple_nodes p;
+    build_ple(g, &p);
+    ggml_context * c = g.ctx; (void) c;
+    ggml_tensor *cat = p.cat, *cpy = p.cpy, *im = p.im, *mm = p.mm, *cont = p.cont, *silu = p.silu, *out = p.out;
     const std::vector<ggml_tensor *> orig = nodes_of(g.gf);
     tsr_pivot_graph u;
     CHECK(tsr_pivot_analyze(g.gf, card_dev(), &u));
@@ -1774,6 +1787,95 @@ static void test_ple_group() {
     for (size_t i = 0; i < order.size(); ++i) order[i] = (int) i;
     std::string why;
     CHECK(tsr_pivot_check_order(orig, u, order, &why));
+}
+
+// A single-node move of the identity order that the node validator refuses for ONE reason only: the groups (by_before false) or the
+// builder's order edges (true) of the analysis. The validator with that list emptied accepts it, so a validator that does not hold
+// the list is the only one that lets it through.
+static bool forge_order(const std::vector<ggml_tensor *> & orig, const tsr_pivot_graph & g, bool by_before, std::vector<int> * out) {
+    const int n = (int) orig.size();
+    std::vector<int> id((size_t) n);
+    for (int i = 0; i < n; ++i) id[(size_t) i] = i;
+    const auto isolated = [&](const std::vector<int> & o) {
+        if (tsr_pivot_check_order(orig, g, o, nullptr)) return false;
+        tsr_pivot_graph h = g;
+        (by_before ? h.before : h.groups).clear();
+        return tsr_pivot_check_order(orig, h, o, nullptr);
+    };
+    const auto moved = [&](int x, int after) {                    // node x right behind node `after` (a node of the identity order)
+        std::vector<int> o;
+        for (int i = 0; i < n; ++i) {
+            if (i == x) continue;
+            o.push_back(i);
+            if (i == after) o.push_back(x);
+        }
+        return o;
+    };
+    const auto try_it = [&](const std::vector<int> & o) {
+        if (!isolated(o)) return false;
+        *out = o;
+        return true;
+    };
+    if (by_before) {
+        for (const auto & e : g.before) {
+            if (try_it(moved(e.first, n - 1)) || try_it(moved(e.first, e.second)) || try_it(moved(e.second, e.first - 1))) return true;
+        }
+        return false;
+    }
+    int tried = 0;
+    for (const auto & gr : g.groups) {
+        if (gr.second <= gr.first || tried++ > 40) continue;
+        for (int x = std::max(0, gr.first - 40); x < std::min(n, gr.second + 40); ++x) {
+            if (x >= gr.first && x <= gr.second) continue;
+            if (try_it(moved(x, gr.first)) || try_it(moved(x, gr.second - 1))) return true;
+        }
+    }
+    return false;
+}
+
+// A graph that gets a remembered order is analysed for the check only (PV-21). The check still holds the fused groups and the builder's
+// order edges: the analysis keeps both, and a remembered order that splits a group or reverses an edge is a conflict that leaves the
+// nodes alone.
+static void test_memo_check_only() {
+    const tsr_pivot_dev dev = card_dev();
+    struct form { const char * what; bool by_before; };
+    for (const form & fm : { form{ "groups", false }, form{ "order edges", true } }) {
+        // a gemma graph has fused groups; the state CPY of a PLE convolution stays in front of its record, which no source says
+        gemma_graph ga, gb;
+        gctx pa, pb;
+        ple_nodes na, nb;
+        if (fm.by_before) { build_ple(pa, &na); build_ple(pb, &nb); } else { build_gemma(ga, 3, 1); build_gemma(gb, 3, 1); }
+        ggml_cgraph * a = fm.by_before ? pa.gf : ga.g.gf;
+        ggml_cgraph * b = fm.by_before ? pb.gf : gb.g.gf;
+        const std::vector<ggml_tensor *> orig = nodes_of(b);
+        // the check-only analysis agrees with the full one on what the validator reads
+        tsr_pivot_graph full, chk;
+        CHECK(tsr_pivot_analyze(b, dev, &full) && tsr_pivot_analyze(b, dev, &chk, true));
+        CHECK(!(fm.by_before ? full.before : full.groups).empty());
+        CHECK(chk.groups == full.groups && chk.before == full.before && chk.pin_first == full.pin_first);
+        CHECK(chk.unit_of == full.unit_of && chk.n_units == full.n_units && chk.n_units == (uint32_t) full.units.size());
+        std::vector<int> forged;
+        const bool found = forge_order(orig, full, fm.by_before, &forged);
+        if (!found) fprintf(stderr, "test_memo_check_only: no forged order for the %s\n", fm.what);
+        CHECK(found);
+        if (!found) continue;
+        std::string why;
+        CHECK(!tsr_pivot_check_order(orig, chk, forged, &why));        // the check-only analysis refuses it as well
+        // the memo remembers the forged order for the structure; the second graph of it is a conflict and stays as it is
+        tsr_pivot_memo memo;
+        tsr_pivot_report ra, rb;
+        tsr_pivot_optimize(a, dev, tsr_pivot_params(), &ra, nullptr, &memo);
+        CHECK(ra.ran && !ra.memo_hit);
+        const std::vector<int> mine = ra.applied ? ra.node_order : std::vector<int>();     // what the search remembered
+        int replaced = 0;
+        for (auto & e : memo.orders) {
+            if (e.second == mine) { e.second = forged; replaced++; }
+        }
+        CHECK(replaced == 1);
+        tsr_pivot_optimize(b, dev, tsr_pivot_params(), &rb, nullptr, &memo);
+        CHECK(rb.memo_hit && rb.conflict && rb.refused && !rb.applied && nodes_of(b) == orig);
+        CHECK(rb.why == why);
+    }
 }
 
 // The indexer of a sparse-attention layer (SW-125, SW-126, PV-19, PV-20): llama.cpp's build_qsa_sel and the layer's projections wq, wk and wv in the
@@ -2014,6 +2116,29 @@ static void test_graph_index() {
         const std::string s = matcher_answers(hg.g.gf);
         CHECK(s.find("hcmix") != std::string::npos && s.find("hcpost") != std::string::npos);
     }
+    {
+        // A node of the op the matcher looks for reads the tensor in another source slot before the true one (a GET_ROWS whose
+        // indices are the reshaped probabilities): the matcher must take the node that reads it in the slot it names.
+        gctx g;
+        ggml_context * c = g.ctx;
+        const int64_t X = 128, K = 8, T = 2;
+        ggml_tensor * logits = g.f32(X, T, "logits");
+        ggml_set_input(logits);
+        ggml_tensor * probs = g.named(ggml_soft_max(c, logits), "probs");
+        ggml_tensor * pr = ggml_reshape_3d(c, probs, 1, X, T);
+        ggml_tensor * decoy = ggml_get_rows(c, g.f32(1, X, "decoy.w"), ggml_new_tensor_1d(c, GGML_TYPE_I32, 1));
+        decoy->src[1] = pr;                                        // a GET_ROWS that reads pr as its indices
+        g.expand(decoy);
+        ggml_tensor * sel = ggml_argsort_top_k(c, probs, (int) K);
+        ggml_tensor * wt = ggml_get_rows(c, pr, sel);
+        wt = ggml_reshape_2d(c, wt, K, T);
+        ggml_tensor * sum = ggml_clamp(c, ggml_sum_rows(c, wt), 6.103515625e-5f, INFINITY);
+        wt = ggml_div(c, wt, sum);
+        g.expand(ggml_reshape_3d(c, wt, 1, K, T));
+        const std::string scan = matcher_answers(g.gf);
+        CHECK(scan.find("route") != std::string::npos);            // the route matches in the scan
+        same(g.gf, "route behind a decoy reader");
+    }
     for (int64_t T : { 1, 4 }) {
         qsa_layer b;
         build_qsa_layer(b, T);
@@ -2098,6 +2223,7 @@ int main(int argc, char ** argv) {
     test_memo();
     test_graph_index();
     test_memo_hit_cost();
+    test_memo_check_only();
     test_conflict_stops();
     test_costs_follow_the_device();
     test_qact_cost_follows_the_device();

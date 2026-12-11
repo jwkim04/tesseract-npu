@@ -5,7 +5,7 @@
 // an index built once for its graph (a hash of the nodes, and the readers of every tensor with and without the views between). The
 // answers are the same with and without a scope; the nodes of the graph must not change while the scope lives (the builder's fusion pass
 // and Tesseract Pivot's analysis hold one; the permutation of the nodes comes after it). A scope inside another one for the same graph
-// shares its index. Device-free; needs ggml only. docs/design/06-software-verification.md SW-128.
+// shares its index. Device-free; needs ggml only. docs/design/06-software-verification.md SW-129.
 #pragma once
 
 #include <algorithm>
