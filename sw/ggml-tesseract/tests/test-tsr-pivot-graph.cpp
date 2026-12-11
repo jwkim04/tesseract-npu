@@ -29,6 +29,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <sstream>
 #include <set>
 #include <string>
 #include <vector>
@@ -45,6 +46,8 @@
 #pragma GCC diagnostic pop
 
 #include "tsr-build.h"
+#include "tsr-graph-index.h"
+#include "tsr-qsa-match.h"
 #include "tsr-pivot-graph.h"
 #include "tsr/plan.hpp"
 
@@ -1903,6 +1906,170 @@ static void test_hc_mix_unit() {
     ggml_free(c);
 }
 
+// One hyper-connection block of llama.cpp's build_hc_mix and the combine (the nodes of test_hc_mix_unit), on the stream x [n, hc, 1].
+static ggml_tensor * hc_block(ggml_context * c, ggml_tensor * x, ggml_tensor * wd, ggml_tensor * wu, ggml_tensor * gamma) {
+    const int64_t n = x->ne[0], hc = x->ne[1], n_lo = wu->ne[0];
+    ggml_tensor * rms = ggml_rms_norm(c, x, 1e-6f), * mul = ggml_mul(c, rms, gamma);
+    ggml_tensor * xn2 = ggml_reshape_2d(c, mul, hc * n, 1);
+    ggml_tensor * down = ggml_mul_mat(c, wd, xn2), * sc = ggml_scale_bias(c, down, 1.0f / (float) hc, 0.0f);
+    ggml_tensor * lo = ggml_view_2d(c, sc, n_lo, 1, sc->nb[1], 0), * inj = ggml_view_2d(c, sc, hc, 1, sc->nb[1], (size_t) n_lo * 4);
+    ggml_tensor * silu = ggml_silu(c, lo), * up = ggml_mul_mat(c, wu, silu);
+    ggml_tensor * pre = ggml_dsv4_hc_pre_gated(c, ggml_reshape_3d(c, xn2, n, hc, 1), ggml_reshape_3d(c, up, n, hc, 1), 1.0f / (float) hc);
+    ggml_tensor * blk = ggml_scale(c, pre, 0.5f), * w = ggml_scale(c, ggml_sigmoid(c, inj), 2.0f);
+    return ggml_dsv4_hc_post(c, blk, x, w, nullptr);
+}
+
+// The cost of a memo hit (PV-16, PV-21): a graph of about 8,500 nodes (Gemma layers, whose order the search changes, and 300
+// hyper-connection blocks, whose matchers used to scan the whole graph for each match) gets the remembered order after its own
+// check in a few milliseconds, and the same order every time. The bound is loose (the test runs beside others); the check
+// before the index took 35 ms for the 5,400 nodes of the Qwen4 decode graph on the build host.
+static void build_hit_graph(gemma_graph & gg, int hc_blocks, int layers = 40) {
+    build_gemma(gg, layers, 1);
+    gctx & g = gg.g;
+    const int64_t n = 256, hc = 4, n_lo = 64;
+    ggml_tensor * wd = g.w(GGML_TYPE_Q8_0, hc * n, n_lo + hc, "hc_down.weight"), * wu = g.w(GGML_TYPE_Q8_0, n_lo, hc * n, "hc_up.weight");
+    ggml_tensor * gamma = g.f32(n, hc, "hc_gamma");
+    ggml_tensor * x = ggml_new_tensor_3d(g.ctx, GGML_TYPE_F32, n, hc, 1);
+    ggml_set_name(x, "hc_x");
+    ggml_set_input(x);
+    for (int b = 0; b < hc_blocks; ++b) x = hc_block(g.ctx, x, wd, wu, gamma);
+    ggml_set_output(x);
+    g.expand(x);
+}
+
+// The matchers of the builder and the indexer region, asked about every node, answer the same with the graph index of a tsr_graph_scope and
+// without it (a scan of the graph).
+static std::string matcher_answers(ggml_cgraph * gf) {
+    std::ostringstream o;
+    const auto node_no = [&](const ggml_tensor * t) { return t == nullptr ? -1 : tsr_graph_find(gf, t); };
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        o << i << ": user " << tsr_fusion_user(gf, i);
+        tsr_moe_route r;
+        if (tsr_moe_route_match(gf, i, &r)) {
+            o << " route " << r.softmax << ' ' << r.argsort << ' ' << r.get_rows << ' ' << r.sum_rows << ' ' << r.clamp << ' ' << r.div << ' ' << node_no(r.topk);
+        }
+        tsr_moe_scale ms;
+        if (tsr_moe_scale_match(gf, i, &ms)) o << " scale " << ms.mmid << ' ' << ms.repeat << ' ' << ms.get_rows << ' ' << ms.mul << ' ' << node_no(ms.table);
+        tsr_conv_shape cs;
+        if (tsr_conv_group_shape(gf, i, &cs)) {
+            o << " conv " << cs.concat << ' ' << cs.cpy << ' ' << cs.silu << ' ' << cs.cont << ' ' << cs.im2col << ' ' << cs.ple_cont << ' ' << cs.ple;
+            for (int k : cs.cpys) o << ',' << k;
+        }
+        tsr_gdn_shape gs;
+        if (tsr_gdn_state_shape(gf, i, &gs)) {
+            o << " gdn " << gs.gather << ' ' << gs.cpy << ' ' << gs.slots << ' ' << gs.n_seq << ' ' << gs.cell0 << ' ' << node_no(gs.ids) << ' ' << gs.from_cache << ' ' << gs.replay
+              << ' ' << gs.pend[0] << ' ' << gs.pend[1] << ' ' << gs.pend[2];
+        }
+        int mid = -1, tail = -1;
+        if (tsr_softcap_shape(gf, i, &mid, &tail)) o << " softcap " << mid << ' ' << tail;
+        tsr_hc_mix_group hm;
+        if (tsr_hc_mix_match(gf, i, &hm)) o << " hcmix " << hm.rms << ' ' << hm.mul << ' ' << hm.mm_down << ' ' << hm.scale << ' ' << hm.silu << ' ' << hm.mm_up << ' ' << hm.pre;
+        tsr_hc_post_group hp;
+        if (tsr_hc_post_match(gf, i, &hp)) o << " hcpost " << hp.sigmoid << ' ' << hp.scale << ' ' << hp.post;
+        tsr_ple_gate_group pg;
+        if (tsr_ple_gate_match(gf, i, &pg)) {
+            o << " ple " << pg.mul_kq << ' ' << pg.sum_rows << ' ' << pg.scale << ' ' << pg.abs << ' ' << pg.clamp << ' ' << pg.sqrt << ' ' << pg.sgn << ' ' << pg.mul_sg << ' '
+              << pg.sigmoid << ' ' << pg.gated;
+        }
+        tsr_qsa_region qr;
+        std::string why;
+        const bool qok = tsr_qsa_match(gf, i, &qr, &why);
+        if (gf->nodes[i]->op == GGML_OP_TOP_K_MASK) {
+            o << " qsa " << qok << ' ' << why;
+            for (int k : qr.absorbed) o << ',' << k;
+        }
+    }
+    return o.str();
+}
+
+static void test_graph_index() {
+    const auto same = [](ggml_cgraph * gf, const char * what) {
+        const std::string scan = matcher_answers(gf);
+        std::string indexed;
+        {
+            const tsr_graph_scope scope(gf);
+            indexed = matcher_answers(gf);
+            CHECK(tsr_graph_index_for(gf) != nullptr);
+            { const tsr_graph_scope inner(gf); CHECK(tsr_graph_index_for(gf) != nullptr); }          // a scope inside a scope shares the index
+            CHECK(tsr_graph_index_for(gf) != nullptr);
+        }
+        CHECK(tsr_graph_index_for(gf) == nullptr);
+        if (scan != indexed) fprintf(stderr, "test_graph_index: the answers differ for %s\n", what);
+        CHECK(scan == indexed);
+        CHECK(scan.find("route") != std::string::npos || scan.find("gdn") != std::string::npos || scan.find("hcmix") != std::string::npos ||
+              scan.find("qsa") != std::string::npos || scan.find("scale") != std::string::npos);    // the graphs do contain matches
+    };
+    for (int64_t T : { 1, 8 }) {
+        gemma_graph gg;
+        build_gemma(gg, 3, T);
+        same(gg.g.gf, "gemma");
+        qwen_graph qg;
+        build_qwen(qg, 3, T);
+        same(qg.g.gf, "qwen");
+    }
+    {
+        gemma_graph hg;
+        build_hit_graph(hg, 12, 2);
+        same(hg.g.gf, "hyper-connection blocks");
+        const std::string s = matcher_answers(hg.g.gf);
+        CHECK(s.find("hcmix") != std::string::npos && s.find("hcpost") != std::string::npos);
+    }
+    for (int64_t T : { 1, 4 }) {
+        qsa_layer b;
+        build_qsa_layer(b, T);
+        same(b.gf, "indexer region");
+        const std::string s = matcher_answers(b.gf);
+        CHECK(s.find("qsa 1") != std::string::npos);
+    }
+    for (bool keep : { false, true }) {                                    // the replay layers: gathers of pending rows, state CPYs
+        gctx g;
+        qwen_dims d;
+        const int64_t T = 2;
+        ggml_tensor * inp = g.f32(d.E, T, "inp_embd");
+        ggml_set_input(inp);
+        ggml_tensor * rs_idx = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I32, 1);
+        ggml_set_name(rs_idx, "rs_s_copy");
+        ggml_tensor * rep_cols = ggml_new_tensor_2d(g.ctx, GGML_TYPE_I32, d.DC - 1, 1);
+        ggml_set_name(rep_cols, "rs_rep_cols");
+        ggml_tensor * rep_n = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I32, 1);
+        ggml_set_name(rep_n, "rs_rep_n");
+        ggml_tensor * cur = ggml_scale(g.ctx, inp, 1.0f);
+        g.expand(cur);
+        for (int il = 0; il < 3; ++il) cur = qwen_replay_layer(g, d, cur, il, T, rs_idx, rep_cols, rep_n, 2, keep).l_out;
+        g.expand(cur);
+        same(g.gf, "replay layers");
+        CHECK(matcher_answers(g.gf).find("gdn") != std::string::npos);
+    }
+}
+
+static void test_memo_hit_cost() {
+    const int hc_blocks = 300;
+    gemma_graph first;
+    build_hit_graph(first, hc_blocks);
+    const int n_nodes = first.g.gf->n_nodes;
+    CHECK(n_nodes >= 8000);
+    tsr_pivot_memo memo;
+    tsr_pivot_report ra;
+    tsr_pivot_optimize(first.g.gf, card_dev(), tsr_pivot_params(), &ra, nullptr, &memo);
+    CHECK(ra.applied && !ra.memo_hit && !ra.moves.empty());
+    uint64_t best = UINT64_MAX;
+    for (int rep = 0; rep < 7; ++rep) {
+        gemma_graph g;
+        build_hit_graph(g, hc_blocks);
+        const std::vector<ggml_tensor *> orig = nodes_of(g.g.gf);
+        tsr_pivot_report rb;
+        tsr_pivot_optimize(g.g.gf, card_dev(), tsr_pivot_params(), &rb, nullptr, &memo);
+        CHECK(rb.memo_hit && rb.applied && !rb.conflict && !rb.refused && rb.key == ra.key && rb.n_nodes == (uint32_t) n_nodes);
+        CHECK(rb.node_order == ra.node_order);                       // the same permutation every time
+        bool same = true;
+        for (int p = 0; same && p < n_nodes; ++p) same = g.g.gf->nodes[p] == orig[(size_t) ra.node_order[(size_t) p]];
+        CHECK(same);
+        best = std::min(best, rb.ns);
+    }
+    if (g_verbose) printf("memo hit: %d nodes, best of 7: %.3f ms\n", n_nodes, best * 1e-6);
+    CHECK(best < 5000000);
+}
+
 int main(int argc, char ** argv) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-v") == 0) g_verbose = true;
@@ -1929,6 +2096,8 @@ int main(int argc, char ** argv) {
     test_first_mul_mat_id_stays();
     test_structure_key();
     test_memo();
+    test_graph_index();
+    test_memo_hit_cost();
     test_conflict_stops();
     test_costs_follow_the_device();
     test_qact_cost_follows_the_device();

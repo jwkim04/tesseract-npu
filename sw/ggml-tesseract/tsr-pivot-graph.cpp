@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -18,6 +19,7 @@
 #include "tsr/plan.hpp"
 
 #include "tsr-build.h"
+#include "tsr-graph-index.h"
 #include "tsr-weights.h"
 
 namespace {
@@ -54,6 +56,40 @@ const ggml_tensor * base_of(const ggml_tensor * t) {
     return t->view_src != nullptr ? t->view_src : t;
 }
 
+// A map from a tensor to an int (open addressing) for the validator, which runs for every graph that gets a remembered order: a few thousand
+// entries, built and dropped for each graph, where a node-based hash table spends most of its time in the allocator.
+class tensor_map {
+public:
+    explicit tensor_map(size_t n_max) {
+        size_t cap = 16;
+        while (cap < 2 * n_max) cap <<= 1;
+        key_.assign(cap, nullptr);
+        val_.assign(cap, -1);
+        mask_ = cap - 1;
+    }
+    // the value of t, and whether it was there (it is set to `fresh` when not)
+    int & at(const ggml_tensor * t, bool * found, int fresh) {
+        size_t h = hash(t);
+        while (key_[h] != nullptr && key_[h] != t) h = (h + 1) & mask_;
+        *found = key_[h] == t;
+        if (!*found) {
+            key_[h] = t;
+            val_[h] = fresh;
+        }
+        return val_[h];
+    }
+    int get(const ggml_tensor * t) const {
+        size_t h = hash(t);
+        while (key_[h] != nullptr && key_[h] != t) h = (h + 1) & mask_;
+        return key_[h] == t ? val_[h] : -1;
+    }
+private:
+    size_t hash(const ggml_tensor * t) const { return (size_t) (((uint64_t) (uintptr_t) t >> 4) * 0x9e3779b97f4a7c15ull >> 32) & mask_; }
+    std::vector<const ggml_tensor *> key_;
+    std::vector<int> val_;
+    size_t mask_ = 0;
+};
+
 // The first dimension of a node's rows, for the glue cost: the feature axis. The CONCAT of an SSM_CONV group joins the conv state
 // to the token rows along the time axis, so its first dimension grows with the token count; its rows are the ne[1] channels.
 int64_t row_elems(const ggml_tensor * n) {
@@ -77,17 +113,20 @@ int64_t ceil_div(int64_t a, int64_t b) {
 // it (read it through a source, or write it) in their original order. `nodes` are the graph's nodes in the original order.
 std::vector<std::vector<int>> order_chains(const std::vector<ggml_tensor *> & nodes) {
     const int n = (int) nodes.size();
-    std::unordered_set<const ggml_tensor *> written;
+    tensor_map written((size_t) n + 1);                              // the base tensors that a compute node writes through a view
+    bool any = false;
     for (int i = 0; i < n; ++i) {
         if (is_compute(nodes[i]) && nodes[i]->view_src != nullptr) {
-            written.insert(nodes[i]->view_src);
+            bool found;
+            written.at(nodes[i]->view_src, &found, 0);
+            any = true;
         }
     }
     std::vector<std::vector<int>> chains;
-    if (written.empty()) {
+    if (!any) {
         return chains;
     }
-    std::unordered_map<const ggml_tensor *, size_t> chain_of;
+    tensor_map chain_of((size_t) n + 1);
     for (int i = 0; i < n; ++i) {
         const ggml_tensor * x = nodes[i];
         if (!is_compute(x)) continue;
@@ -98,13 +137,11 @@ std::vector<std::vector<int>> order_chains(const std::vector<ggml_tensor *> & no
             if (x->src[s] != nullptr) touched[nt++] = base_of(x->src[s]);
         }
         for (int t = 0; t < nt; ++t) {
-            if (written.count(touched[t]) == 0) continue;
-            auto it = chain_of.find(touched[t]);
-            if (it == chain_of.end()) {
-                it = chain_of.emplace(touched[t], chains.size()).first;
-                chains.emplace_back();
-            }
-            std::vector<int> & c = chains[it->second];
+            if (written.get(touched[t]) < 0) continue;
+            bool found;
+            int & id = chain_of.at(touched[t], &found, (int) chains.size());
+            if (!found) chains.emplace_back();
+            std::vector<int> & c = chains[(size_t) id];
             if (c.empty() || c.back() != i) c.push_back(i);
         }
     }
@@ -193,8 +230,9 @@ tsr_pivot_dev tsr_pivot_dev_of(uint32_t num_ch, uint32_t caps) {
     return dev;
 }
 
-bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pivot_graph * g) {
+bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pivot_graph * g, bool check_only) {
     *g = tsr_pivot_graph();
+    const tsr_graph_scope scope(cg);                              // the matchers' queries answer from one index of the graph
     const int n = cg->n_nodes;
     std::vector<ggml_tensor *> nodes(cg->nodes, cg->nodes + std::max(n, 0));
     std::vector<char> comp((size_t) n, 0);
@@ -206,10 +244,6 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
     if (comp_nodes.empty()) {
         return false;
     }
-    std::unordered_map<const ggml_tensor *, int> idx;
-    idx.reserve((size_t) n * 2);
-    for (int i = 0; i < n; ++i) idx[nodes[i]] = i;
-
     // ---- the groups the builder fuses or lowers without a hazard check, and the nodes whose work another node's record carries
     std::vector<char> absorbed((size_t) n, 0);
     std::vector<char> epilogue((size_t) n, 0);                    // a MUL_MAT whose SCALE / softcap partner may fuse
@@ -291,7 +325,8 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
             spans.push_back({ lo, i });
             break;
         }
-        case GGML_OP_TOP_K_MASK: {          // SW-125, SW-126: the indexer of a sparse-attention layer is two records, QSA_SCORE at the score and QSA_SELECT here
+        case GGML_OP_TOP_K_MASK: {          // SW-125, SW-126
+            if (check_only) break;          // the region only sets the costs of its two units: no group, no order edge: the indexer of a sparse-attention layer is two records, QSA_SCORE at the score and QSA_SELECT here
             // A TOP_K_MASK in a split is on the device (the backend takes it only for a ubatch of at most T_MAX tokens), so its region is a group
             tsr_qsa_region r;
             std::string why;
@@ -350,8 +385,8 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
             const ggml_tensor * t = node->src[5];
             while (t != nullptr && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW)) t = t->src[0];
             if (t != nullptr && t->op == GGML_OP_GET_ROWS) {
-                auto it = idx.find(t);
-                if (it != idx.end() && comp[it->second]) absorbed[it->second] = 1;
+                const int k = tsr_graph_find(cg, t);
+                if (k >= 0 && comp[k]) absorbed[k] = 1;
             }
             tsr_gdn_shape sh;
             if (!tsr_gdn_state_shape(cg, i, &sh)) break;
@@ -430,33 +465,34 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
         unit_of_rank[r] = n_units;
         if (!join[r]) n_units++;
     }
+    g->n_units = (uint32_t) n_units;
     g->unit_of.assign((size_t) n, 0);
-    g->unit_nodes.assign((size_t) n_units, {});
+    if (!check_only) g->unit_nodes.assign((size_t) n_units, {});
     {
         size_t r = 0;                                              // the next compute node at or after node i
         for (int i = 0; i < n; ++i) {
             while (r < comp_nodes.size() && comp_nodes[r] < i) r++;
             const int u = r < comp_nodes.size() ? unit_of_rank[r] : n_units - 1;
             g->unit_of[i] = u;
-            g->unit_nodes[(size_t) u].push_back(i);
+            if (!check_only) g->unit_nodes[(size_t) u].push_back(i);
         }
     }
 
     // ---- dependencies: data (every source that is a node of the graph), the builder's order edges, the order constraints
-    std::vector<std::vector<uint32_t>> preds((size_t) n_units);
+    std::vector<std::vector<uint32_t>> preds((size_t) (check_only ? 0 : n_units));
     auto add_edge = [&](int a, int b) -> bool {                    // node a before node b
         const int ua = g->unit_of[a], ub = g->unit_of[b];
         if (ua == ub) return true;
         if (ua > ub) return false;
-        preds[(size_t) ub].push_back((uint32_t) ua);
+        if (!check_only) preds[(size_t) ub].push_back((uint32_t) ua);
         return true;
     };
     for (int i = 0; i < n; ++i) {
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             if (nodes[i]->src[s] == nullptr) continue;
-            auto it = idx.find(nodes[i]->src[s]);
-            if (it == idx.end()) continue;                         // a leaf, a weight, a node of another split
-            if (it->second >= i || !add_edge(it->second, i)) {
+            const int k = tsr_graph_find(cg, nodes[i]->src[s]);
+            if (k < 0) continue;                                   // a leaf, a weight, a node of another split
+            if (k >= i || !add_edge(k, i)) {
                 *g = tsr_pivot_graph();                            // not a topological order: leave it alone
                 return false;
             }
@@ -465,14 +501,19 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
     for (const auto & e : before) {
         if (!add_edge(e.first, e.second)) { *g = tsr_pivot_graph(); return false; }
     }
-    g->chains = order_chains(nodes);
-    for (const auto & c : g->chains) {
-        for (size_t k = 1; k < c.size(); ++k) {
-            if (!add_edge(c[k - 1], c[k])) { *g = tsr_pivot_graph(); return false; }
+    if (!check_only) {
+        g->chains = order_chains(nodes);
+        for (const auto & c : g->chains) {
+            for (size_t k = 1; k < c.size(); ++k) {
+                if (!add_edge(c[k - 1], c[k])) { *g = tsr_pivot_graph(); return false; }
+            }
         }
     }
     g->before = before;
     g->pin_first = nodes[0]->op == GGML_OP_MUL_MAT_ID;
+    if (check_only) {
+        return true;
+    }
     if (g->pin_first) {
         for (int u = 1; u < n_units; ++u) preds[(size_t) u].push_back(0);
     }
@@ -581,11 +622,12 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
 }
 
 uint64_t tsr_pivot_structure_key(const ggml_cgraph * cg) {
+    const tsr_graph_scope scope(cg);
+    const tsr_graph_index * ix = tsr_graph_index_for(cg);
     const int n = std::max(cg->n_nodes, 0);
-    std::unordered_map<const ggml_tensor *, int> idx;
-    idx.reserve((size_t) n * 2);
-    for (int i = 0; i < n; ++i) idx[cg->nodes[i]] = i;
-    std::unordered_map<const ggml_tensor *, uint64_t> outside;   // the tensors that are not nodes of this graph, numbered as they come
+    // the tensors that are not nodes of this graph, numbered as they come (by the index's ids, which stand for the same tensors)
+    std::vector<int32_t> outside(ix->key.size() - (size_t) n, -1);
+    uint64_t n_outside = 0;
     key_hash k;
     // a link: 0 (none), 2 + i (node i of this graph), or 1 with the op, the type and the number of a tensor outside this graph
     // (the number says which links reach the same tensor: the order constraints follow the buffers that nodes share)
@@ -594,16 +636,17 @@ uint64_t tsr_pivot_structure_key(const ggml_cgraph * cg) {
             k.add(0);
             return;
         }
-        auto it = idx.find(t);
-        if (it != idx.end()) {
-            k.add(2 + (uint64_t) it->second);
+        const int32_t v = ix->find(t);
+        if (v < n) {
+            k.add(2 + (uint64_t) v);
             return;
         }
-        const uint64_t number = outside.emplace(t, (uint64_t) outside.size()).first->second;
+        int32_t & number = outside[(size_t) (v - n)];
+        if (number < 0) number = (int32_t) n_outside++;
         k.add(1);
         k.add((uint64_t) t->op);
         k.add((uint64_t) t->type);
-        k.add(number);
+        k.add((uint64_t) number);
     };
     k.add((uint64_t) n);
     for (int i = 0; i < n; ++i) {
@@ -653,17 +696,19 @@ bool tsr_pivot_check_order(const std::vector<ggml_tensor *> & orig, const tsr_pi
         if (i < 0 || i >= n || pos[(size_t) i] >= 0) return fail("not a permutation: node " + std::to_string(i) + " is out of range or twice");
         pos[(size_t) i] = p;
     }
-    std::unordered_map<const ggml_tensor *, int> idx;
-    idx.reserve((size_t) n * 2);
-    for (int i = 0; i < n; ++i) idx[orig[(size_t) i]] = i;
+    tensor_map idx((size_t) n + 1);
+    for (int i = 0; i < n; ++i) {
+        bool found;
+        idx.at(orig[(size_t) i], &found, i);
+    }
     // every node follows the producers of its sources
     for (int i = 0; i < n; ++i) {
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
             const ggml_tensor * src = orig[(size_t) i]->src[s];
             if (src == nullptr) continue;
-            auto it = idx.find(src);
-            if (it != idx.end() && pos[(size_t) it->second] > pos[(size_t) i]) {
-                return fail("consumer " + nm(i) + " before its producer " + nm(it->second));
+            const int k = idx.get(src);
+            if (k >= 0 && pos[(size_t) k] > pos[(size_t) i]) {
+                return fail("consumer " + nm(i) + " before its producer " + nm(k));
             }
         }
     }
@@ -706,7 +751,7 @@ void search_and_apply(ggml_cgraph * cg, const tsr_pivot_dev & dev, const tsr_piv
         return;
     }
     r.ran = true;
-    r.n_units = (uint32_t) r.graph.units.size();
+    r.n_units = r.graph.n_units;
     tsr_pivot_result res = tsr_pivot_run(r.graph.units, params);
     r.cycles_before = res.cycles_before;
     r.cycles_after = res.cycles_after;
@@ -762,8 +807,10 @@ void search_and_apply(ggml_cgraph * cg, const tsr_pivot_dev & dev, const tsr_piv
 }
 
 // A later graph of a structure: the node order of the first one, checked against this graph's own analysis and applied. No
-// search. An empty order means that the first graph kept its order, and so does this one.
-void apply_remembered(ggml_cgraph * cg, const tsr_pivot_dev & dev, const std::vector<int> & order, tsr_pivot_report & r) {
+// search, and none of the analysis that only the search needs (check_only). An empty order means that the first graph kept its
+// order, and so does this one. *scope is the index of cg that the caller holds; it is released before the nodes move.
+void apply_remembered(ggml_cgraph * cg, const tsr_pivot_dev & dev, const std::vector<int> & order, tsr_pivot_report & r,
+                      std::unique_ptr<tsr_graph_scope> * scope) {
     r.memo_hit = true;
     if (order.empty()) {
         return;
@@ -772,15 +819,22 @@ void apply_remembered(ggml_cgraph * cg, const tsr_pivot_dev & dev, const std::ve
         r.conflict = r.refused = true;
         r.why = why;
     };
-    if (!tsr_pivot_analyze(cg, dev, &r.graph)) {
-        conflict("the graph has nothing to schedule");
-        return;
-    }
-    r.ran = true;
-    r.n_units = (uint32_t) r.graph.units.size();
     const std::vector<ggml_tensor *> orig(cg->nodes, cg->nodes + cg->n_nodes);
     std::string why;
-    if (!tsr_pivot_check_order(orig, r.graph, order, &why)) {
+    bool ok = true;
+    {
+        tsr_pivot_graph g;
+        if (!tsr_pivot_analyze(cg, dev, &g, true)) {
+            scope->reset();
+            conflict("the graph has nothing to schedule");
+            return;
+        }
+        scope->reset();
+        r.ran = true;
+        r.n_units = g.n_units;
+        ok = tsr_pivot_check_order(orig, g, order, &why);
+    }
+    if (!ok) {
         conflict(why);
         return;
     }
@@ -812,14 +866,16 @@ void tsr_pivot_optimize(ggml_cgraph * cg, const tsr_pivot_dev & dev, const tsr_p
     if (memo == nullptr) {
         search_and_apply(cg, dev, params, r, tamper);
     } else {
+        std::unique_ptr<tsr_graph_scope> scope(new tsr_graph_scope(cg));     // one index for the key and the analysis of a hit
         r.key = tsr_pivot_structure_key(cg);
         const uint64_t mk = memo_key(r.key, dev, params);
         auto it = memo->orders.find(mk);
         if (it != memo->orders.end()) {
-            apply_remembered(cg, dev, it->second, r);
+            apply_remembered(cg, dev, it->second, r, &scope);
         } else if (memo->orders.size() >= tsr_pivot_memo::MAX_ENTRIES) {
             r.memo_full = true;
         } else {
+            scope.reset();
             search_and_apply(cg, dev, params, r, tamper);
             memo->orders.emplace(mk, r.applied ? r.node_order : std::vector<int>());
             if (r.applied && memo->orders.size() < tsr_pivot_memo::MAX_ENTRIES) {

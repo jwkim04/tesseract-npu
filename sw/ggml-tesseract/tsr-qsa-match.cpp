@@ -1,6 +1,7 @@
 // tsr-qsa-match.cpp — see tsr-qsa-match.h
 #include "tsr-qsa-match.h"
 
+#include "tsr-graph-index.h"
 #include "tsr/opl.hpp"
 
 #include <algorithm>
@@ -160,20 +161,19 @@ bool match_stores(matcher & m, ggml_cgraph * g, const ggml_tensor * cache, int i
     }
     // a RESHAPE or VIEW node costs nothing: it joins the region when it reads a node of the region and every node that reads it is in
     // the region (ggml makes a view of a reshape a view of the reshape's source, so such a node is not on the chain checked above)
+    std::vector<std::pair<int, int>> readers;
     for (bool grew = true; grew;) {
         grew = false;
         for (int i = 0; i < ggml_graph_n_nodes(g); ++i) {
             const ggml_tensor * n = ggml_graph_node(g, i);
-            if (m.in_region.count(n) != 0 || (n->op != GGML_OP_RESHAPE && n->op != GGML_OP_VIEW) || n->src[0] == nullptr ||
+            if ((n->op != GGML_OP_RESHAPE && n->op != GGML_OP_VIEW) || n->src[0] == nullptr || m.in_region.count(n) != 0 ||
                 m.in_region.count(n->src[0]) == 0) {
                 continue;
             }
             bool all_in = true;
-            for (int j = 0; j < ggml_graph_n_nodes(g) && all_in; ++j) {
-                const ggml_tensor * u = ggml_graph_node(g, j);
-                for (int s2 = 0; s2 < GGML_MAX_SRC; ++s2) {
-                    if (u->src[s2] == n && m.in_region.count(u) == 0) all_in = false;
-                }
+            tsr_graph_readers(g, n, &readers);
+            for (const auto & r : readers) {
+                if (m.in_region.count(ggml_graph_node(g, r.first)) == 0) all_in = false;
             }
             if (all_in) {
                 m.in_region.insert(n);
@@ -182,19 +182,28 @@ bool match_stores(matcher & m, ggml_cgraph * g, const ggml_tensor * cache, int i
         }
     }
     // every node of the region has no consumer outside it (the selection's result is the region's only output)
-    for (int i = 0; i < ggml_graph_n_nodes(g); ++i) {
-        const ggml_tensor * n = ggml_graph_node(g, i);
-        if (m.in_region.count(n) != 0) continue;
-        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            const ggml_tensor * x = n->src[s];
-            if (x != nullptr && m.in_region.count(x) != 0 && x != sel && x != raw_store && x != pool_store) {
-                return m.fail(n->view_src ? "a view node (%s) reads a node of the region" : "node '%s' reads a node of the region", ggml_op_name(x->op), 0);
+    // the first reader outside the region in node order (then source order), as a scan of the nodes would find it
+    int bad_node = -1, bad_slot = -1;
+    for (const ggml_tensor * x : m.in_region) {
+        if (x == sel || x == raw_store || x == pool_store) continue;
+        tsr_graph_readers(g, x, &readers);
+        for (const auto & r : readers) {
+            if (m.in_region.count(ggml_graph_node(g, r.first)) != 0) continue;
+            if (bad_node < 0 || r.first < bad_node || (r.first == bad_node && r.second < bad_slot)) {
+                bad_node = r.first;
+                bad_slot = r.second;
             }
         }
     }
-    for (int i = 0; i < ggml_graph_n_nodes(g); ++i) {
-        if (m.in_region.count(ggml_graph_node(g, i)) != 0) out->absorbed.push_back(i);
+    if (bad_node >= 0) {
+        const ggml_tensor * n = ggml_graph_node(g, bad_node);
+        return m.fail(n->view_src ? "a view node (%s) reads a node of the region" : "node '%s' reads a node of the region", ggml_op_name(n->src[bad_slot]->op), 0);
     }
+    for (const ggml_tensor * x : m.in_region) {
+        const int i = tsr_graph_find(g, x);
+        if (i >= 0) out->absorbed.push_back(i);
+    }
+    std::sort(out->absorbed.begin(), out->absorbed.end());
     return true;
 }
 
@@ -251,9 +260,8 @@ bool tsr_qsa_match(ggml_cgraph * g, int i_sel, tsr_qsa_region * out, std::string
     out->cache = cache;
     out->pool_cells = pcells;
     // the other nodes of the region are found by walking back from the stores that write the cache; collect the nodes before the score
-    int i_score = -1;
-    for (int i = 0; i < i_sel; ++i) if (ggml_graph_node(g, i) == score) i_score = i;
-    if (i_score < 0) return m.fail("the score is not before the selection", "", 0);
+    const int i_score = tsr_graph_find(g, score);
+    if (i_score < 0 || i_score >= i_sel) return m.fail("the score is not before the selection", "", 0);
     return match_stores(m, g, cache, i_score, sel, out);
 }
 

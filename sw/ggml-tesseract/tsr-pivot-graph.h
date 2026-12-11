@@ -127,10 +127,14 @@ struct tsr_pivot_graph {
     // node 0 is a MUL_MAT_ID: it stays node 0. llama.cpp's expert-copy callback (llama_context::sched_copy_experts) looks at the
     // first node of a split only; a split that starts with the MUL_MAT_ID of host-resident experts copies just the selected experts.
     bool                             pin_first = false;
+    uint32_t                         n_units = 0;  // units.size(), also when the analysis was made for a check only
 };
 
 // Build the units of the graph `cg` (the nodes in their original order). False when there is nothing to schedule (no compute node).
-bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pivot_graph * g);
+// check_only builds what the node validator needs (the groups, the order edges, pin_first, unit_of, n_units) and leaves out what only
+// the search needs (the units with their costs and predecessors, unit_nodes, names, chains: the validator recomputes the chains): the
+// analysis of a graph that gets a remembered order.
+bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pivot_graph * g, bool check_only = false);
 
 // The node-level validator. `orig` is the graph's nodes in the original order, `order` the candidate order as node indices
 // into `orig`. True when `order` is a permutation, every node follows the producers of its sources, the order constraints
