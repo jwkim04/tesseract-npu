@@ -6,7 +6,8 @@
 //       decode   the Qwen4 shapes at T = 1 (n_embd 2048, hc 4, N_DOWN 260, N_LO 256, Q8_0): the mixer in its three modes (FULL, HEAD, PRE_ONLY),
 //                the combine, the PLE gate (with the value and gate only), as a chain with dependencies;
 //       prefill  T = 3 to 8 on small shapes (Q8_0 and Q4_K weights, hc 2 and 4, strided rows, a record whose dst rows are another's);
-//       small    a 512 KiB SPM (budget 3,376 lines): tiles of 1 and 2 tokens at the real shapes, the first tile loaded with the op's deps;
+//       small    a 512 KiB SPM (budget 3,376 lines): tiles of 1 and 2 tokens at the real shapes, the first tile loaded with the op's deps, blocks
+//                that alternate in the ring;
 //       special  NaN, +-inf, +-0, subnormals in the combine and the gate.
 //       --tmax N sets the simulator's T_MAX (1, 4 or 8; default 8): the MVMs of a tile run on at most that many tokens.
 //       Every output row is compared bit for bit with the reference applied to the same DRAM in list order; DONE must be OK / RET 0; the SW §4.7
@@ -422,6 +423,10 @@ suite suite_small() {
     s.seed = 0x5A11;
     hc_mix(s, 2048, 4, 5, FULL, Q8, Q8, 256, 0, -1, "mixer 2,048 x 4: tiles of 2 tokens (1,319 lines per token + 512)");
     hc_mix(s, 2048, 4, 3, HEAD, Q8, Q8, 256, 0, -1, "HEAD tiles");
+    // blocks that fit half the budget alternate in the ring: a region laid out past its block (plan_hc.hpp hc_mix_layout) would overrun the next block
+    hc_mix(s, 1024, 4, 7, FULL, Q8, Q8, 128, 0, -1, "mixer 1,024 x 4: blocks of 2 tokens alternate");
+    hc_mix(s, 1024, 4, 7, FULL, Q8, Q8, 128, 1, -1, "the same, the next record's blocks follow");
+    hc_mix(s, 1024, 4, 5, PRE, Q8, Q8, 128, 0, -1, "PRE_ONLY blocks alternate");
     hc_mix(s, 2048, 4, 5, PRE, Q8, Q8, 256, 0, -1, "PRE_ONLY tiles");
     hc_post(s, 2048, 4, 9, false, 0, -1, "combine: tiles of 4 tokens");
     ple_gate(s, 2048, 4, 7, false, 0, "PLE gate: tiles");

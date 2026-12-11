@@ -91,12 +91,13 @@ TSR_PLAN_HOT constexpr bool plan_ple_gate(const uint32_t * a, uint32_t n_args, c
 // ---------------------------------------------------------------------------------------------
 // HC_MIX
 // ---------------------------------------------------------------------------------------------
-// The layout of a tile's block (lines from its start), shared by the kernel and the planner.
+// The layout of a tile's block (lines from its start), shared by the kernel and the planner. False for a form that does not plan, and when the
+// extent of the regions laid out is not the block the planner reserves (shared + tt lpt): a region past the block would overrun the next ring block.
 struct hc_mix_layout {
     uint32_t qa_down, qa_up, y_lines;           // QA lines of the two MVMs' activations, lines of the product row
     uint32_t w, xn, v, qa1, y, qa2, gate, out;  // first lines (xn, v, qa1, y, qa2, gate and out are per token: the stride below)
     uint32_t xn_s, v_s, qa1_s, y_s, qa2_s, gate_s, out_s;   // lines between the tokens of each
-    uint32_t shared, lpt;
+    uint32_t shared, lpt, total;                // shared lines, lines per token, lines of a block of tt tokens (= shared + tt lpt)
 };
 constexpr bool hc_mix_layout_of(const uint32_t * a, uint32_t tt, hc_mix_layout * o) {
     namespace m = opl::hcmix;
@@ -110,8 +111,9 @@ constexpr bool hc_mix_layout_of(const uint32_t * a, uint32_t tt, hc_mix_layout *
         q.out = at; q.out_s = L; at += tt * L;
         q.shared = 0u;
         q.lpt = 2u * hl + L;
+        q.total = at;
         *o = q;
-        return true;
+        return q.shared + tt * q.lpt == at;
     }
     q.qa_down = qa_lines(qa_kind_for_fmt(a[m::FMT_DOWN]), hl * 16u);
     q.qa_up = qa_lines(qa_kind_for_fmt(a[m::FMT_UP]), a[m::N_LO]);
@@ -127,8 +129,9 @@ constexpr bool hc_mix_layout_of(const uint32_t * a, uint32_t tt, hc_mix_layout *
     q.gate = at; q.gate_s = hl; at += tt * hl;
     q.out = at; q.out_s = L; at += tt * L;
     q.lpt = hl + 1u + q.qa_down + q.y_lines + q.qa_up + hl + L;
+    q.total = at;
     *o = q;
-    return true;
+    return q.shared + tt * q.lpt == at;
 }
 
 TSR_PLAN_HOT constexpr bool plan_hc_mix(const uint32_t * a, uint32_t n_args, const plan_limits & l, kind_plan * out) {
@@ -146,7 +149,7 @@ TSR_PLAN_HOT constexpr bool plan_hc_mix(const uint32_t * a, uint32_t n_args, con
             a[m::W_UP] != opl::HANDLE_NONE || a[m::INJ] != opl::HANDLE_NONE)
             return plan_fail(out, opl::RET_BAD_RECORD);
         hc_mix_layout q{};
-        hc_mix_layout_of(a, 1u, &q);
+        if (!hc_mix_layout_of(a, 1u, &q)) return plan_fail(out, opl::RET_BAD_RECORD);
         return hc_finish(T, L, 0u, q.lpt, T, l, out);
     }
     const uint32_t K = hc * n, n_lo = a[m::N_LO];
