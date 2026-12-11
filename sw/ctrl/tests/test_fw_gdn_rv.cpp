@@ -453,6 +453,11 @@ suite suite_sconv() {
     sconv(s, 160, 3, 2, 2, true, 0, 0, false, "d_conv 3, C 160");
     sconv(s, 96, 2, 4, 1, false, 0, 0, true, "d_conv 2, in place");
     sconv(s, 6144, 4, 33, 1, true, 0, 0, false, "T = 33");
+    // d_conv 9 and 10 (SW-120: the PLE convolution of qwen4exp, C 8192)
+    sconv(s, 8192, 10, 1, 1, true, 0, 0, false, "d_conv 10, C 8192, decode (PLE)");
+    sconv(s, 8192, 10, 5, 1, true, 3, 2, false, "d_conv 10, T = 5, strided token rows");
+    sconv(s, 1024, 9, 3, 2, true, 0, 0, false, "d_conv 9, T = 3, two sequences");
+    sconv(s, 512, 10, 2, 3, false, 1, 1, true, "d_conv 10, three sequences, in-place state");
     return s;
 }
 suite suite_sconv_small() {
@@ -463,6 +468,8 @@ suite suite_sconv_small() {
     sconv(s, 6144, 4, 1, 1, true, 0, 0, false, "decode, channel tiles");
     sconv(s, 6144, 4, 9, 2, true, 1, 2, false, "T = 9, two sequences, channel tiles, strided");
     sconv(s, 2000 - 2000 % 16, 4, 20, 1, false, 0, 0, true, "C 1984, T = 20, in place");
+    sconv(s, 8192, 10, 3, 1, true, 0, 0, false, "d_conv 10, channel tiles");
+    sconv(s, 4096, 9, 11, 2, true, 1, 2, false, "d_conv 9, T = 11, two sequences, channel tiles, strided");
     return s;
 }
 suite suite_gdn() {

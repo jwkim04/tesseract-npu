@@ -141,8 +141,10 @@ void test_softplus() {
 void test_ssm_conv() {
     std::mt19937_64 rng(2);
     std::normal_distribution<float> nd(0.0f, 1.0f);
-    for (int T : {1, 4, 33}) {
-        const int C = 2048, dc = 4, Lc = C / 16;
+    // d_conv 4 (Gated DeltaNet), 9 and 10 (SW-120: the PLE convolution of qwen4exp is d_conv 10 with the zero taps of a dilation of 3)
+    struct cfg { int T, dc; };
+    for (const cfg k : {cfg{1, 4}, cfg{4, 4}, cfg{33, 4}, cfg{1, 9}, cfg{5, 9}, cfg{1, 10}, cfg{4, 10}, cfg{33, 10}}) {
+        const int T = k.T, C = 2048, dc = k.dc, Lc = C / 16;
         std::vector<float> st(size_t(dc - 1) * C), x(size_t(T) * C), w(size_t(dc) * C);
         for (auto & v : st) v = nd(rng);
         for (auto & v : x) v = nd(rng);
@@ -196,9 +198,9 @@ void test_ssm_conv() {
                 state_ok = state_ok && std::memcmp(&row[size_t(ch)], &want, 4) == 0;
             }
         }
-        printf("ssm_conv T=%d: max error %.3e of the largest product; state %s\n", T, max_rel, state_ok ? "exact" : "WRONG");
-        CHECK(max_rel <= 2e-6, "ssm_conv T=%d: error %.3e", T, max_rel);
-        CHECK(state_ok, "ssm_conv T=%d: the new state differs", T);
+        printf("ssm_conv d_conv %d T=%d: max error %.3e of the largest product; state %s\n", dc, T, max_rel, state_ok ? "exact" : "WRONG");
+        CHECK(max_rel <= 2e-6, "ssm_conv d_conv %d T=%d: error %.3e", dc, T, max_rel);
+        CHECK(state_ok, "ssm_conv d_conv %d T=%d: the new state differs", dc, T);
     }
 }
 

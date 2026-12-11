@@ -14,12 +14,12 @@
 // = 0 or above 65,535 per tile (a tile is at most VU_ROWS_MAX rows), dst rows that overlap.
 // kind_plan: scratch_lines = block, row_lines = L, tile_rows = t, n_tiles.
 //
-// SSM_CONV. C channels (a multiple of 16, L_c = C / 16 lines per row), d_conv taps (2 .. 8), T tokens
+// SSM_CONV. C channels (a multiple of 16, L_c = C / 16 lines per row), d_conv taps (2 .. 10), T tokens
 // per sequence. A channel tile of lt lines (16 lt channels) takes one block of
 // (d_conv - 1 + T) window rows + d_conv tap rows + 2 T accumulator rows of lt lines each. lt is the
 // largest value with block <= half the budget, at most L_c and 65,535; the op is ceil(L_c / lt) tiles
 // per sequence. RET_SCRATCH when lt would be 0 (even a one-line tile does not fit). BAD_RECORD:
-// n_args, a channel count that is not a positive multiple of 16, d_conv outside 2 .. 8, T = 0 or
+// n_args, a channel count that is not a positive multiple of 16, d_conv outside 2 .. 10, T = 0 or
 // above 65,535 - d_conv, no sequences, unknown flags, a destination token stride below L_c when
 // there is more than one token.
 // kind_plan: scratch_lines = block, row_lines = L_c, tile_rows = T, n_tiles = tiles per sequence x
@@ -120,7 +120,7 @@ TSR_PLAN_HOT constexpr bool plan_ssm_conv(const uint32_t * a, uint32_t n_args, c
     namespace c = opl::sconv;
     if (n_args != c::NARGS || (l.caps & plan::CAPS_VU) == 0u) return plan::plan_fail(out, opl::RET_BAD_RECORD);
     const uint32_t C = a[c::N_CH], dc = a[c::D_CONV], T = a[c::N_TOKENS], ns = a[c::N_SEQS];
-    if (C == 0u || (C & 15u) != 0u || dc < 2u || dc > c::D_CONV_MAX || T == 0u || T > plan::VU_ROWS_MAX - c::D_CONV_MAX ||
+    if (C == 0u || (C & 15u) != 0u || dc < 2u || dc > c::D_CONV_MAX || T == 0u || T > plan::VU_ROWS_MAX - dc ||
         ns == 0u || (a[c::FLAGS] & ~c::FLAGS_KNOWN) != 0u)
         return plan::plan_fail(out, opl::RET_BAD_RECORD);
     const uint32_t Lc = C >> 4;

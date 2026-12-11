@@ -538,7 +538,45 @@ void test_replay_alias() {
 
 }  // namespace
 
+// SSM_CONV's plan (SW-120): d_conv 2 .. 10 (the PLE convolution of qwen4exp is 10), and the bound on T is 65,535 - d_conv (the window holds
+// d_conv - 1 + T rows), not 65,535 - the largest d_conv: at the bound the record is too big for the ring (SCRATCH, never BAD_RECORD), one
+// token above it is BAD_RECORD.
+void test_plan_ssm_conv() {
+    namespace sc = opl::sconv;
+    const pl::plan_limits l = limits(65536u, CAPS_F);
+    const auto plan = [&](uint32_t C, uint32_t dc, uint32_t T, uint32_t ns, uint32_t flags, tsr::kind_plan * kp) {
+        std::vector<uint32_t> a(sc::NARGS, 0u);
+        a[sc::DST] = HND(0, 0x100); a[sc::DST_TOKEN_STRIDE] = C / 16u; a[sc::X] = HND(1, 0x100); a[sc::X_TOKEN_STRIDE] = C / 16u;
+        a[sc::STATE_IN] = HND(2, 0x100); a[sc::STATE_OUT] = HND(2, 0x100); a[sc::W] = HND(3, 0x100);
+        a[sc::N_CH] = C; a[sc::D_CONV] = dc; a[sc::N_TOKENS] = T; a[sc::N_SEQS] = ns; a[sc::FLAGS] = flags;
+        *kp = {};
+        return tsr::plan_ssm_conv(a.data(), sc::NARGS, l, kp);
+    };
+    CHECK(sc::D_CONV_MAX == 10u, "D_CONV_MAX %u", sc::D_CONV_MAX);
+    for (uint32_t dc = 1; dc <= 12; ++dc) {
+        tsr::kind_plan kp{};
+        const bool ok = plan(8192, dc, 1, 1, sc::FLAG_SILU, &kp);
+        CHECK(ok == (dc >= 2u && dc <= 10u), "d_conv %u: planned %d", dc, int(ok));
+        if (dc >= 2u && dc <= 10u) CHECK(kp.status == opl::RET_OK && kp.row_lines == 512u && kp.tile_rows == 1u, "d_conv %u plan", dc);
+        else CHECK(kp.status == opl::RET_BAD_RECORD, "d_conv %u: status 0x%x", dc, uint32_t(kp.status));
+    }
+    for (uint32_t dc : {2u, 4u, 9u, 10u}) {
+        tsr::kind_plan lo{}, hi{};
+        const uint32_t top = pl::VU_ROWS_MAX - dc;
+        CHECK(!plan(16, dc, top, 1, 0u, &lo) && lo.status != opl::RET_BAD_RECORD, "d_conv %u, T %u: not BAD_RECORD (the ring is too small)", dc, top);
+        CHECK(!plan(16, dc, top + 1u, 1, 0u, &hi) && hi.status == opl::RET_BAD_RECORD, "d_conv %u, T %u: BAD_RECORD", dc, top + 1u);
+    }
+    {   // the PLE shape: C 8192, d_conv 10, T 1 .. 33 plan in channel tiles
+        for (uint32_t T : {1u, 2u, 5u, 33u}) {
+            tsr::kind_plan kp{};
+            CHECK(plan(8192, 10, T, 1, sc::FLAG_SILU, &kp) && kp.aux[0] >= 1u && kp.aux[1] == (512u + kp.aux[0] - 1u) / kp.aux[0],
+                  "PLE conv T %u", T);
+        }
+    }
+}
+
 int main() {
+    test_plan_ssm_conv();
     test_plans();
     test_sequence_t1();
     test_sequence_t2();

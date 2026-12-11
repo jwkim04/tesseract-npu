@@ -367,7 +367,7 @@ namespace sconv {
 constexpr uint32_t DST = 0, DST_TOKEN_STRIDE = 1, X = 2, X_TOKEN_STRIDE = 3, STATE_IN = 4, STATE_OUT = 5, W = 6,
                    N_CH = 7, D_CONV = 8, N_TOKENS = 9, N_SEQS = 10, FLAGS = 11, NARGS = 12;
 constexpr uint32_t FLAG_SILU = 1u << 0, FLAGS_KNOWN = FLAG_SILU;
-constexpr uint32_t D_CONV_MAX = 8u;
+constexpr uint32_t D_CONV_MAX = 10u;
 }  // namespace sconv
 // GATED_DELTA_NET (0x2F, two slots): the recurrence of ggml_gated_delta_net (scalar gate, K = 1) for
 // n_seqs sequences of T tokens (flattened token n = seq * T + t) and H_v heads of S_v x S_v f32 state.
