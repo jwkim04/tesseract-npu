@@ -3768,6 +3768,9 @@ static void tsr_prof_finish_plan(tsr_gctx & g, const ggml_cgraph * cg, const std
             case GGML_OP_MUL_MAT:          gr.kind = tanh_m ? "MM_SOFTCAP" : scale_m ? "MM_SCALE" : "MM_ADD"; break;
             case GGML_OP_RMS_NORM:         gr.kind = "RMS_MUL"; break;
             case GGML_OP_SSM_CONV:         gr.kind = "SSM_CONV"; break;
+            case GGML_OP_DSV4_HC_PRE:      gr.kind = "HC_MIX"; break;
+            case GGML_OP_DSV4_HC_POST:     gr.kind = "HC_POST"; break;
+            case GGML_OP_MUL:              gr.kind = "PLE_GATE"; break;
             case GGML_OP_GATED_DELTA_NET:  gr.kind = "GDN_CELL"; break;
             default:                       gr.kind = "FUSED"; break;
         }
@@ -3789,6 +3792,23 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
     std::vector<int32_t> window_of(cgraph->n_nodes, -1);   // a CONCAT of an SSM_CONV group: that SSM_CONV
     if (tsr_prof::on()) {
         g.prof.id = tsr_prof::next_plan_id();
+    }
+    for (int i = 0; i < cgraph->n_nodes; i++) {          // the Qwen4 groups (SW-122, SW-123): their members come before the head and run in its record
+        std::vector<int> members;
+        if (g.fusion.hc_mix_of[i] >= 0) {
+            const tsr_hc_mix_group & m = g.fusion.hc_mixes[(size_t) g.fusion.hc_mix_of[i]];
+            members = { m.rms, m.mul, m.mm_down, m.scale, m.silu, m.mm_up };
+        } else if (g.fusion.hc_post_of[i] >= 0) {
+            const tsr_hc_post_group & m = g.fusion.hc_posts[(size_t) g.fusion.hc_post_of[i]];
+            members = { m.sigmoid, m.scale };
+        } else if (g.fusion.ple_of[i] >= 0) {
+            const tsr_ple_gate_group & m = g.fusion.ples[(size_t) g.fusion.ple_of[i]];
+            members = { m.mul_kq, m.sum_rows, m.scale, m.abs, m.clamp, m.sqrt, m.sgn, m.mul_sg, m.sigmoid };
+        }
+        for (int m : members) {
+            absorbed[(size_t) m] = 1;
+            host_of[(size_t) m] = i;
+        }
     }
     for (int i = 0; i < cgraph->n_nodes; i++) {          // the state gather and the state CPY of a GATED_DELTA_NET on its cache cell
         const tsr_gdn_cell & c = g.fusion.gdn_cell[(size_t) i];
@@ -3996,6 +4016,38 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
             continue;
         }
         const int32_t k = g.fusion.with[i];
+        if (g.fusion.hc_mix_of[i] >= 0 || g.fusion.hc_post_of[i] >= 0 || g.fusion.ple_of[i] >= 0) {     // SW-122, SW-123: one record for the group
+            tsr_rec r;
+            std::string why;
+            const char * what = "HC_MIX";
+            bool ok;
+            if (g.fusion.hc_mix_of[i] >= 0) {
+                const tsr_hc_mix_group & m = g.fusion.hc_mixes[(size_t) g.fusion.hc_mix_of[i]];
+                const tsr_wref wd = tsr_resolve_weight(d, seg, cgraph->nodes[m.mm_down]->src[0]);
+                const tsr_wref wu = tsr_resolve_weight(d, seg, cgraph->nodes[m.mm_up]->src[0]);
+                ok = wd.parts == 1 && wu.parts == 1 && tsr_lower_hc_mix(g.env, false, cgraph, m, { wd.fmt, (uint32_t) (wd.w_off / TSR_BEAT_BYTES) },
+                                                                        { wu.fmt, (uint32_t) (wu.w_off / TSR_BEAT_BYTES) }, &r, &why);
+                if (wd.parts != 1 || wu.parts != 1) why = "a weight stored in row blocks";
+                if (ok) {
+                    if (tsr_buffer_ctx * sb = tsr_written_buf(d, cgraph->nodes[m.scale])) {      // the product, where the inject view reads it
+                        seg.written.insert(sb);
+                    }
+                }
+            } else if (g.fusion.hc_post_of[i] >= 0) {
+                what = "HC_POST";
+                ok = tsr_lower_hc_post(g.env, false, cgraph, g.fusion.hc_posts[(size_t) g.fusion.hc_post_of[i]], &r, &why);
+            } else {
+                what = "PLE_GATE";
+                ok = tsr_lower_ple_gate(g.env, false, cgraph, g.fusion.ples[(size_t) g.fusion.ple_of[i]], &r, &why);
+            }
+            if (!ok) {
+                GGML_ABORT("tesseract: the %s group at '%s' cannot run on the device: %s", what, node->name, why.c_str());
+            }
+            tsr_seg_add_rec(d, seg, r, std::string(node->name) + " (" + what + ")", tsr_written_buf(d, node), true);
+            TSR_DBG(1, "%-11s %-32s\n", what, node->name);
+            tsr_dump_node(d, seg, node);
+            continue;
+        }
         if (g.fusion.route_of[i] >= 0) {                   // the MoE routing group (SW-64): one MOE_ROUTE record
             const tsr_moe_route & grp = g.fusion.routes[(size_t) g.fusion.route_of[i]];
             tsr_rec rs[TSR_MOE_ROUTE_RECS];

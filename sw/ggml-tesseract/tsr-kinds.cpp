@@ -305,7 +305,7 @@ bool tsr_k_hc_mix(const tsr_kenv & env, const tsr_kd_hc_mix & d, tsr_rec * out, 
     }
     out->kind = opl::K_HC_MIX;
     out->n_args = m::NARGS;
-    const uint32_t n_down = head ? d.n_lo : d.n_lo + d.hc;
+    const uint32_t n_down = pre ? 0u : head ? d.n_lo : d.n_lo + d.hc;
     const uint32_t none = opl::HANDLE_NONE;
     const opl::hc_mix_args w{ d.dst.h, d.dst.stride, d.x.h, d.x.stride, pre ? none : d.w_norm, bits(d.eps), pre ? none : d.w_down,
                               d.fmt_down, n_down, pre ? none : d.w_up, d.fmt_up, d.n_lo, (head || pre) ? none : d.inj.h, d.inj.stride,

@@ -213,6 +213,7 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
     // ---- the groups the builder fuses or lowers without a hazard check, and the nodes whose work another node's record carries
     std::vector<char> absorbed((size_t) n, 0);
     std::vector<char> epilogue((size_t) n, 0);                    // a MUL_MAT whose SCALE / softcap partner may fuse
+    std::vector<int> mixer_up((size_t) n, -1);                    // the MUL_MAT of an HC_MIX group (the first weight MUL_MAT's partner): its up matrix
     std::vector<int32_t> router_experts((size_t) n, 0);           // a SOFT_MAX that heads a router chain: its expert count
     std::vector<int64_t> replay_body((size_t) n, 0);              // the first node of the gathers of a replay layer: the cost of its replay
     std::vector<std::pair<int, int>> spans;
@@ -238,6 +239,38 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
                 }
             }
             spans.push_back({ i, hi });
+            break;
+        }
+        case GGML_OP_DSV4_HC_PRE: {         // SW-122: the hyper-connection mixer is one HC_MIX record (two weight streams, one unit)
+            tsr_hc_mix_group m;
+            if (!tsr_hc_mix_match(cg, i, &m)) break;
+            int lo = i;
+            for (int k : { m.rms, m.mul, m.mm_down, m.scale, m.silu, m.mm_up }) {
+                absorbed[k] = 1;
+                lo = std::min(lo, k);
+            }
+            absorbed[m.mm_down] = 0;          // the unit's matrix product: costed by its weights below
+            epilogue[m.mm_down] = 1;          // not deferred: the record writes its result itself
+            mixer_up[(size_t) m.mm_down] = m.mm_up;
+            spans.push_back({ lo, i });
+            break;
+        }
+        case GGML_OP_DSV4_HC_POST: {        // SW-122: sigmoid and scale of the weights go into the combine record
+            tsr_hc_post_group m;
+            if (!tsr_hc_post_match(cg, i, &m)) break;
+            absorbed[m.sigmoid] = absorbed[m.scale] = 1;
+            spans.push_back({ std::min(m.sigmoid, m.scale), i });
+            break;
+        }
+        case GGML_OP_MUL: {                 // SW-123: the gate chain of the per-layer embedding is one PLE_GATE record
+            tsr_ple_gate_group m;
+            if (!tsr_ple_gate_match(cg, i, &m)) break;
+            int lo = i;
+            for (int k : { m.mul_kq, m.sum_rows, m.scale, m.abs, m.clamp, m.sqrt, m.sgn, m.mul_sg, m.sigmoid }) {
+                absorbed[k] = 1;
+                lo = std::min(lo, k);
+            }
+            spans.push_back({ lo, i });
             break;
         }
         case GGML_OP_SOFT_MAX: {
@@ -473,10 +506,20 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
             x.issue = TSR_PIVOT_ISSUE_SHORT;
         } else if (mm != nullptr && weight_beats(mm->src[0], dev.num_ch, &beats)) {
             const int64_t K = mm->src[0]->ne[0], N = mm->src[0]->ne[1];
+            int64_t up_beats = 0;                      // an HC_MIX record streams the up matrix after the down matrix
+            int64_t up_qact = 0;
+            if (mixer_up[(size_t) mm_node] >= 0) {
+                const ggml_tensor * up = nodes[(size_t) mixer_up[(size_t) mm_node]];
+                if (weight_beats(up->src[0], dev.num_ch, &up_beats)) {
+                    up_qact = qact_cycles(up->src[0], up->src[0]->ne[0], dev);
+                } else {
+                    up_beats = 0;
+                }
+            }
             x.cls = TSR_PIVOT_MVM;
             x.ld = C::LD_BASE + K / 16;
-            x.qact = qact_cycles(mm->src[0], K, dev);
-            x.mvm = mvm_cycles(beats, dev);
+            x.qact = qact_cycles(mm->src[0], K, dev) + up_qact;
+            x.mvm = mvm_cycles(beats + up_beats, dev);
             x.back = C::BACK_BASE + N / 16;
             x.defer = epilogue[mm_node] == 0;
             x.issue = TSR_PIVOT_ISSUE_MUL_MAT;

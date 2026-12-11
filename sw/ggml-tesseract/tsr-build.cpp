@@ -47,6 +47,8 @@ static int32_t tsr_param_i32(const ggml_tensor * t, int i) {
     return v;
 }
 
+static bool tsr_ple_member_probe(const tsr_build_env & env, const ggml_tensor * node, bool probe, bool * handled, std::string * why);
+static bool tsr_lower_dsv4_node(const tsr_build_env & env, bool probe, const ggml_tensor * node, tsr_rec * out, std::string * why);
 static bool tsr_fail(std::string * why, const char * fmt, ...) __attribute__((format(printf, 2, 3)));
 static bool tsr_fail(std::string * why, const char * fmt, ...) {
     if (why != nullptr) {
@@ -2358,6 +2360,18 @@ bool tsr_lower_m7(const tsr_build_env & env, bool probe, const ggml_tensor * nod
                                  "from llama.cpp's build_moe_ffn: docs/design/06-software-verification.md SW-64)", ggml_op_desc(node));
         }
     }
+    {                                             // the members of the PLE gate chain that have no record of their own (SW-123)
+        bool handled = false;
+        std::string ignore;
+        const bool r = tsr_ple_member_probe(env, node, probe, &handled, probe ? why : &ignore);
+        if (handled && probe) {
+            return r;
+        }
+        if (handled) {
+            return tsr_fail(why, "op %s belongs to a PLE gate chain that did not fuse into one record (the graph differs from llama.cpp's "
+                                 "build_ple: docs/design/06-software-verification.md SW-123)", ggml_op_desc(node));
+        }
+    }
     switch (node->op) {
         case GGML_OP_ADD:
         case GGML_OP_MUL:            ok = tsr_lower_ew(env, probe, node, out, why); break;
@@ -2378,6 +2392,8 @@ bool tsr_lower_m7(const tsr_build_env & env, bool probe, const ggml_tensor * nod
             break;
         case GGML_OP_UNARY:          ok = tsr_lower_unary(env, probe, node, out, why); break;
         case GGML_OP_FILL:           ok = tsr_lower_fill(env, probe, node, out, why); break;
+        case GGML_OP_DSV4_HC_POST:
+        case GGML_OP_DSV4_HC_PRE:    ok = tsr_lower_dsv4_node(env, probe, node, out, why); break;
         case GGML_OP_MUL_MAT_ID:
             return tsr_fail(why, "MUL_MAT_ID is lowered with its weights by the backend (tsr_lower_mul_mat_id)");
         case GGML_OP_SOFT_MAX:
@@ -2617,6 +2633,393 @@ static int tsr_index_of(const ggml_cgraph * cg, const ggml_tensor * t) {
         if (cg->nodes[j] == t) return j;
     }
     return -1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Qwen4 groups (SW-122, SW-123; tsr-build.h): the hyper-connection mixer and combine, the per-layer-embedding gate
+// ---------------------------------------------------------------------------------------------
+// Through RESHAPE and VIEW nodes (no device work) to the tensor they view.
+static const ggml_tensor * tsr_strip(const ggml_tensor * t) {
+    while (t != nullptr && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->src[0] != nullptr) {
+        t = t->src[0];
+    }
+    return t;
+}
+static bool tsr_is_unary(const ggml_tensor * t, enum ggml_unary_op u) {
+    return t != nullptr && t->op == GGML_OP_UNARY && ggml_get_unary_op(t) == u;
+}
+// Every reader of t (through views) is one of `ok` (node indices); a view node itself is not a reader.
+static bool tsr_only_users(const ggml_cgraph * cg, const ggml_tensor * t, std::initializer_list<int> ok) {
+    for (int j = 0; j < cg->n_nodes; ++j) {
+        const ggml_tensor * n = cg->nodes[j];
+        if (n->op == GGML_OP_RESHAPE || n->op == GGML_OP_VIEW) {
+            continue;
+        }
+        for (const ggml_tensor * s : n->src) {
+            if (s != nullptr && s != n && tsr_strip(s) == t && std::find(ok.begin(), ok.end(), j) == ok.end()) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+static bool tsr_graph_node(const ggml_cgraph * cg, int i, enum ggml_op op, const ggml_tensor ** n) {
+    if (i < 0 || i >= cg->n_nodes || cg->nodes[i]->op != op || (cg->nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return false;
+    }
+    *n = cg->nodes[i];
+    return true;
+}
+// Nodes strictly between lo and hi that are not members must not write the tensors the record reads (w) nor touch the ones it writes (t).
+static bool tsr_group_clear(const ggml_cgraph * cg, int lo, int hi, std::initializer_list<int> members, std::initializer_list<const ggml_tensor *> w,
+                            std::initializer_list<const ggml_tensor *> t) {
+    for (int j = lo + 1; j < hi; ++j) {
+        const ggml_tensor * n = cg->nodes[j];
+        if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || tsr_node_is_noop(n) || std::find(members.begin(), members.end(), j) != members.end()) {
+            continue;
+        }
+        const tsr_vrange o = tsr_bytes_of(n);
+        for (const ggml_tensor * x : w) {
+            if (tsr_vr_overlap(o, tsr_bytes_of(x))) return false;
+        }
+        for (const ggml_tensor * x : t) {
+            if (tsr_vr_overlap(o, tsr_bytes_of(x))) return false;
+            for (const ggml_tensor * s : n->src) {
+                if (s != nullptr && tsr_vr_overlap(tsr_bytes_of(s), tsr_bytes_of(x))) return false;
+            }
+        }
+    }
+    return true;
+}
+
+// supports_op for the nodes of the PLE gate chain that no record of their own runs (SUM_ROWS, its SCALE, ABS, SGN, CLAMP, SQRT, the product of
+// the sign and the root, the sigmoid, and the MUL of the REPEAT by the gate): each is accepted by its producers up to the MUL of the key and
+// the query (the consumers are not known to supports_op). The group (tsr_ple_gate_match) takes them at graph_compute; one that the group did
+// not take cannot be lowered. The REPEAT of the value is not a member: the record reads its result.
+static bool tsr_ple_dot(const ggml_tensor * t) {            // SUM_ROWS(MUL(k, q)) of F32 streams [n, hc, T]
+    if (t == nullptr || t->op != GGML_OP_SUM_ROWS || t->type != GGML_TYPE_F32 || t->ne[0] != 1 || t->src[0] == nullptr) return false;
+    const ggml_tensor * m = t->src[0];
+    return m->op == GGML_OP_MUL && m->type == GGML_TYPE_F32 && m->src[0] != nullptr && m->src[1] != nullptr && ggml_are_same_shape(m->src[0], m->src[1]) &&
+           m->ne[0] % 16 == 0 && m->ne[1] >= 1 && m->ne[3] == 1;
+}
+static bool tsr_ple_scaled(const ggml_tensor * t) {         // SCALE(SUM_ROWS(...)) without a bias
+    return t != nullptr && t->op == GGML_OP_SCALE && t->type == GGML_TYPE_F32 && tsr_param_f32(t, 1) == 0.0f && tsr_ple_dot(t->src[0]);
+}
+static bool tsr_ple_signed_root(const ggml_tensor * m) {    // MUL(SGN(s), SQRT(CLAMP(ABS(s)))) of one scaled dot product s
+    if (m == nullptr || m->op != GGML_OP_MUL || m->type != GGML_TYPE_F32 || m->src[0] == nullptr || m->src[1] == nullptr) return false;
+    const ggml_tensor * sgn = m->src[0], * sq = m->src[1];
+    if (!tsr_is_unary(sgn, GGML_UNARY_OP_SGN) || sq->op != GGML_OP_SQRT || sq->src[0] == nullptr || sq->src[0]->op != GGML_OP_CLAMP) return false;
+    const ggml_tensor * ab = sq->src[0]->src[0];
+    return tsr_is_unary(ab, GGML_UNARY_OP_ABS) && tsr_ple_scaled(sgn->src[0]) && ab->src[0] == sgn->src[0];
+}
+static bool tsr_ple_member_probe(const tsr_build_env & env, const ggml_tensor * node, bool probe, bool * handled, std::string * why) {
+    GGML_UNUSED(probe);
+    *handled = false;
+    const ggml_tensor * a = node->src[0];
+    bool ours = false;
+    switch (node->op) {
+        case GGML_OP_MUL:                                   // the signed root, and the gated value (REPEAT of the value times the sigmoid)
+            ours = tsr_ple_signed_root(node) ||
+                   (node->type == GGML_TYPE_F32 && a != nullptr && a->op == GGML_OP_REPEAT && node->src[1] != nullptr &&
+                    tsr_is_unary(node->src[1], GGML_UNARY_OP_SIGMOID) && tsr_ple_signed_root(node->src[1]->src[0]));
+            break;
+        case GGML_OP_SUM_ROWS:
+            ours = tsr_ple_dot(node);
+            break;
+        case GGML_OP_SCALE:
+            ours = tsr_ple_scaled(node);
+            break;
+        case GGML_OP_UNARY: {
+            const enum ggml_unary_op u = ggml_get_unary_op(node);
+            ours = ((u == GGML_UNARY_OP_ABS || u == GGML_UNARY_OP_SGN) && node->type == GGML_TYPE_F32 && tsr_ple_scaled(a)) ||
+                   (u == GGML_UNARY_OP_SIGMOID && node->type == GGML_TYPE_F32 && tsr_ple_signed_root(a));
+            break;
+        }
+        case GGML_OP_CLAMP:
+            ours = node->type == GGML_TYPE_F32 && tsr_is_unary(a, GGML_UNARY_OP_ABS) && tsr_ple_scaled(a->src[0]) && std::isinf(tsr_param_f32(node, 1)) &&
+                   tsr_param_f32(node, 1) > 0.0f;
+            break;
+        case GGML_OP_SQRT:
+            ours = node->type == GGML_TYPE_F32 && a != nullptr && a->op == GGML_OP_CLAMP && tsr_is_unary(a->src[0], GGML_UNARY_OP_ABS) &&
+                   tsr_ple_scaled(a->src[0]->src[0]);
+            break;
+        default:
+            break;
+    }
+    if (!ours) {
+        return false;
+    }
+    *handled = true;
+    return tsr_kind_in_image(env.kinds, opl::K_PLE_GATE) || tsr_fail(why, "kind PLE_GATE is not in the booted image (%s)", env.image.c_str());
+}
+
+bool tsr_hc_mix_match(const ggml_cgraph * cg, int pre, tsr_hc_mix_group * out) {
+    const ggml_tensor * P;
+    if (!tsr_graph_node(cg, pre, GGML_OP_DSV4_HC_PRE, &P) || tsr_param_i32(P, 1) != 1 || P->src[0] == nullptr || P->src[1] == nullptr) return false;
+    const ggml_tensor * up = tsr_strip(P->src[1]);
+    if (up->op != GGML_OP_MUL_MAT || up->src[1] == nullptr || !tsr_is_unary(up->src[1], GGML_UNARY_OP_SILU)) return false;
+    const ggml_tensor * silu = up->src[1];
+    const ggml_tensor * lo = silu->src[0];
+    if (lo == nullptr || lo->op != GGML_OP_VIEW || lo->view_offs != 0 || lo->view_src == nullptr) return false;
+    const ggml_tensor * sc = lo->view_src;
+    if (sc->op != GGML_OP_SCALE || tsr_param_f32(sc, 1) != 0.0f || sc->src[0] == nullptr || sc->src[0]->op != GGML_OP_MUL_MAT) return false;
+    const ggml_tensor * down = sc->src[0];
+    const ggml_tensor * mul = tsr_strip(down->src[1]);
+    if (mul == nullptr || mul->op != GGML_OP_MUL || tsr_strip(P->src[0]) != mul || mul->src[0] == nullptr || mul->src[0]->op != GGML_OP_RMS_NORM ||
+        mul->src[1] == nullptr) return false;
+    const ggml_tensor * rms = mul->src[0];
+    const int64_t n = P->ne[0], hc = P->src[0]->ne[1], n_lo = silu->ne[0];
+    // shapes: one token (the inject words are stored where the SCALE's view reads them), x [n, hc, 1], down [hc n -> n_lo + hc], up [n_lo -> hc n]
+    if (P->ne[1] != 1 || hc < 2 || rms->ne[0] != n || rms->ne[1] != hc || rms->ne[2] != 1 || mul->ne[0] != n || mul->ne[1] != hc ||
+        down->ne[0] != n_lo + hc || down->ne[1] != 1 || down->src[0]->ne[0] != hc * n || up->ne[0] != hc * n || up->ne[1] != 1 ||
+        up->src[0]->ne[0] != n_lo || sc->ne[0] != n_lo + hc || mul->src[1]->ne[0] != n || mul->src[1]->ne[1] != hc) {
+        return false;
+    }
+    tsr_hc_mix_group g;
+    g.pre = pre;
+    g.rms = tsr_index_of(cg, rms);
+    g.mul = tsr_index_of(cg, mul);
+    g.mm_down = tsr_index_of(cg, down);
+    g.scale = tsr_index_of(cg, sc);
+    g.silu = tsr_index_of(cg, silu);
+    g.mm_up = tsr_index_of(cg, up);
+    const ggml_tensor * tmp;
+    if (!tsr_graph_node(cg, g.rms, GGML_OP_RMS_NORM, &tmp) || !tsr_graph_node(cg, g.mul, GGML_OP_MUL, &tmp) ||
+        !tsr_graph_node(cg, g.mm_down, GGML_OP_MUL_MAT, &tmp) || !tsr_graph_node(cg, g.scale, GGML_OP_SCALE, &tmp) ||
+        !tsr_graph_node(cg, g.silu, GGML_OP_UNARY, &tmp) || !tsr_graph_node(cg, g.mm_up, GGML_OP_MUL_MAT, &tmp)) {
+        return false;
+    }
+    // the members have no other readers; the SCALE's tensor is read through the lo view by the SILU and through the inject view by anyone
+    if (!tsr_only_users(cg, rms, { g.mul }) || !tsr_only_users(cg, mul, { g.mm_down, pre }) || !tsr_only_users(cg, down, { g.scale }) ||
+        !tsr_only_users(cg, silu, { g.mm_up }) || !tsr_only_users(cg, up, { pre })) {
+        return false;
+    }
+    for (int j = 0; j < cg->n_nodes; ++j) {
+        if (cg->nodes[j]->op == GGML_OP_VIEW || cg->nodes[j]->op == GGML_OP_RESHAPE) continue;     // a view is not a reader
+        for (const ggml_tensor * s : cg->nodes[j]->src) {
+            if (s == nullptr || s == cg->nodes[j] || tsr_strip(s) != sc) continue;
+            const bool lo_read = s->op == GGML_OP_VIEW && s->view_offs == 0;
+            const bool inj_read = s->op == GGML_OP_VIEW && (int64_t) s->view_offs == n_lo * 4;
+            if (!(lo_read ? j == g.silu : inj_read)) return false;
+        }
+    }
+    int first = pre;
+    for (int m : { g.rms, g.mul, g.mm_down, g.scale, g.silu, g.mm_up }) first = std::min(first, m);
+    if (!tsr_group_clear(cg, first, pre, { g.rms, g.mul, g.mm_down, g.scale, g.silu, g.mm_up }, { rms->src[0], mul->src[1], down->src[0], up->src[0] },
+                         { P, sc })) {
+        return false;
+    }
+    *out = g;
+    return true;
+}
+
+bool tsr_hc_post_match(const ggml_cgraph * cg, int post, tsr_hc_post_group * out) {
+    const ggml_tensor * Q;
+    if (!tsr_graph_node(cg, post, GGML_OP_DSV4_HC_POST, &Q) || Q->src[3] != nullptr || Q->src[2] == nullptr) return false;
+    const ggml_tensor * w = Q->src[2];
+    if (w->op != GGML_OP_SCALE || tsr_param_f32(w, 0) != 2.0f || tsr_param_f32(w, 1) != 0.0f || !tsr_is_unary(w->src[0], GGML_UNARY_OP_SIGMOID)) return false;
+    tsr_hc_post_group g;
+    g.post = post;
+    g.scale = tsr_index_of(cg, w);
+    g.sigmoid = tsr_index_of(cg, w->src[0]);
+    const ggml_tensor * tmp;
+    if (!tsr_graph_node(cg, g.scale, GGML_OP_SCALE, &tmp) || !tsr_graph_node(cg, g.sigmoid, GGML_OP_UNARY, &tmp) || !tsr_only_users(cg, w, { post }) ||
+        !tsr_only_users(cg, w->src[0], { g.scale })) {
+        return false;
+    }
+    if (!tsr_group_clear(cg, std::min(g.sigmoid, g.scale), post, { g.sigmoid, g.scale }, { Q->src[0], Q->src[1], w->src[0]->src[0] }, { Q })) return false;
+    *out = g;
+    return true;
+}
+
+bool tsr_ple_gate_match(const ggml_cgraph * cg, int gated, tsr_ple_gate_group * out) {
+    const ggml_tensor * G;
+    if (!tsr_graph_node(cg, gated, GGML_OP_MUL, &G) || G->src[0] == nullptr || G->src[1] == nullptr) return false;
+    const ggml_tensor * rep = G->src[0], * sg = G->src[1];
+    // the value: the REPEAT of build_ple, or its result as the input of a split that the scheduler cut after the REPEAT (a leaf of the same shape)
+    if ((rep->op != GGML_OP_REPEAT && rep->op != GGML_OP_NONE) || !ggml_are_same_shape(rep, G) || !tsr_is_unary(sg, GGML_UNARY_OP_SIGMOID)) return false;
+    const ggml_tensor * msg = sg->src[0];                         // MUL(sgn, mag)
+    if (msg == nullptr || msg->op != GGML_OP_MUL || !tsr_is_unary(msg->src[0], GGML_UNARY_OP_SGN) || msg->src[1] == nullptr ||
+        msg->src[1]->op != GGML_OP_SQRT) return false;
+    const ggml_tensor * sgn = msg->src[0], * sq = msg->src[1], * cl = sq->src[0];
+    if (cl == nullptr || cl->op != GGML_OP_CLAMP || !tsr_is_unary(cl->src[0], GGML_UNARY_OP_ABS) || !std::isinf(tsr_param_f32(cl, 1)) ||
+        tsr_param_f32(cl, 1) < 0.0f) return false;
+    const ggml_tensor * ab = cl->src[0], * s = ab->src[0];
+    if (s == nullptr || s->op != GGML_OP_SCALE || sgn->src[0] != s || tsr_param_f32(s, 1) != 0.0f || s->src[0] == nullptr ||
+        s->src[0]->op != GGML_OP_SUM_ROWS) return false;
+    const ggml_tensor * sr = s->src[0], * kq = sr->src[0];
+    if (kq == nullptr || kq->op != GGML_OP_MUL || kq->src[0] == nullptr || kq->src[1] == nullptr || !ggml_are_same_shape(kq->src[0], kq->src[1])) return false;
+    tsr_ple_gate_group g;
+    g.gated = gated;
+    g.sigmoid = tsr_index_of(cg, sg);
+    g.mul_sg = tsr_index_of(cg, msg);
+    g.sgn = tsr_index_of(cg, sgn);
+    g.sqrt = tsr_index_of(cg, sq);
+    g.clamp = tsr_index_of(cg, cl);
+    g.abs = tsr_index_of(cg, ab);
+    g.scale = tsr_index_of(cg, s);
+    g.sum_rows = tsr_index_of(cg, sr);
+    g.mul_kq = tsr_index_of(cg, kq);
+    const ggml_tensor * tmp;
+    if (!tsr_graph_node(cg, g.sigmoid, GGML_OP_UNARY, &tmp) || !tsr_graph_node(cg, g.mul_sg, GGML_OP_MUL, &tmp) ||
+        !tsr_graph_node(cg, g.sgn, GGML_OP_UNARY, &tmp) || !tsr_graph_node(cg, g.sqrt, GGML_OP_SQRT, &tmp) || !tsr_graph_node(cg, g.clamp, GGML_OP_CLAMP, &tmp) ||
+        !tsr_graph_node(cg, g.abs, GGML_OP_UNARY, &tmp) || !tsr_graph_node(cg, g.scale, GGML_OP_SCALE, &tmp) ||
+        !tsr_graph_node(cg, g.sum_rows, GGML_OP_SUM_ROWS, &tmp) || !tsr_graph_node(cg, g.mul_kq, GGML_OP_MUL, &tmp)) {
+        return false;
+    }
+    if (!tsr_only_users(cg, sg, { gated }) || !tsr_only_users(cg, msg, { g.sigmoid }) ||
+        !tsr_only_users(cg, sgn, { g.mul_sg }) || !tsr_only_users(cg, sq, { g.mul_sg }) || !tsr_only_users(cg, cl, { g.sqrt }) ||
+        !tsr_only_users(cg, ab, { g.clamp }) || !tsr_only_users(cg, s, { g.abs, g.sgn }) || !tsr_only_users(cg, sr, { g.scale }) ||
+        !tsr_only_users(cg, kq, { g.sum_rows })) {
+        return false;
+    }
+    int first = gated;
+    for (int m : { g.sigmoid, g.mul_sg, g.sgn, g.sqrt, g.clamp, g.abs, g.scale, g.sum_rows, g.mul_kq }) first = std::min(first, m);
+    if (!tsr_group_clear(cg, first, gated, { g.sigmoid, g.mul_sg, g.sgn, g.sqrt, g.clamp, g.abs, g.scale, g.sum_rows, g.mul_kq },
+                         { kq->src[0], kq->src[1], rep }, { G })) {
+        return false;
+    }
+    *out = g;
+    return true;
+}
+
+// Streams [n, hc, T] F32: contiguous rows of n (a multiple of 16), the hc rows of a token dense, tokens nb[2] apart (a multiple of 64 bytes, or T = 1).
+// *stride: lines between tokens.
+static bool tsr_streams(const tsr_build_env & env, bool probe, const ggml_tensor * t, const char * what, uint32_t * h, uint32_t * stride, std::string * why) {
+    if (t->type != GGML_TYPE_F32 || t->ne[3] != 1 || t->nb[0] != 4 || t->ne[0] % 16 != 0 || t->ne[1] < 1 || (t->ne[1] > 1 && (uint64_t) t->nb[1] != 4u * (uint64_t) t->ne[0]) ||
+        t->ne[2] < 1 || t->ne[2] > UINT32_MAX) {
+        return tsr_fail(why, "%s '%s' is not F32 [n (a multiple of 16), hc, T] with dense streams", what, t->name);
+    }
+    if (t->ne[2] > 1 && (t->nb[2] % TSR_LINE_BYTES != 0 || t->nb[2] / TSR_LINE_BYTES > UINT32_MAX)) {
+        return tsr_fail(why, "%s '%s': token stride %llu bytes is not a multiple of 64", what, t->name, (unsigned long long) t->nb[2]);
+    }
+    *stride = t->ne[2] > 1 ? (uint32_t) (t->nb[2] / TSR_LINE_BYTES) : (uint32_t) (t->ne[1] * t->ne[0] / 16);
+    return tsr_addr(env, probe, t, what, h, why);
+}
+// The kinds store whole lines: a destination view must hold whole lines per row (n is a multiple of 16, so it does).
+bool tsr_lower_hc_mix(const tsr_build_env & env, bool probe, const ggml_cgraph * cg, const tsr_hc_mix_group & g, const tsr_mm_w & wd, const tsr_mm_w & wu,
+                      tsr_rec * out, std::string * why) {
+    *out = tsr_rec();
+    const ggml_tensor * P = cg->nodes[g.pre], * rms = cg->nodes[g.rms], * mul = cg->nodes[g.mul], * sc = cg->nodes[g.scale];
+    const ggml_tensor * down = cg->nodes[g.mm_down], * silu = cg->nodes[g.silu];
+    const uint32_t n = (uint32_t) P->ne[0], hc = (uint32_t) P->src[0]->ne[1], n_lo = (uint32_t) silu->ne[0];
+    if (n % 16 != 0 || n_lo % 16 != 0) {
+        return tsr_fail(why, "HC_MIX: n_embd %u and N_LO %u must be multiples of 16", n, n_lo);
+    }
+    const ggml_tensor * gamma = mul->src[1];
+    if (gamma->type != GGML_TYPE_F32 || gamma->nb[0] != 4 || (hc > 1 && (uint64_t) gamma->nb[1] != 4u * n)) {
+        return tsr_fail(why, "HC_MIX: the norm weight '%s' is not F32 [n, hc] with dense rows", gamma->name);
+    }
+    uint32_t hx = 0, xs = 0, hg = 0, hs = 0;
+    tsr_rows D;
+    if (!tsr_streams(env, probe, rms->src[0], "x", &hx, &xs, why) || !tsr_addr(env, probe, gamma, "norm weight", &hg, why) ||
+        !tsr_addr(env, probe, sc, "product", &hs, why) || !tsr_out_rows(env, probe, P, "result", &D, why)) {
+        return false;
+    }
+    if ((cg->nodes[g.pre]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return tsr_fail(why, "HC_MIX: its head is not computed");
+    }
+    out->kind = opl::K_HC_MIX;
+    out->n_args = opl::hcmix::NARGS;
+    const uint32_t none = opl::HANDLE_NONE;
+    const opl::hc_mix_args w{ D.h, D.stride, hx, xs, hg, tsr_bits(tsr_param_f32(rms, 0)), wd.w_off, wd.fmt, (uint32_t) down->ne[0], wu.w_off, wu.fmt, n_lo,
+                              hs + n_lo / 16u, 1u, tsr_bits(tsr_param_f32(sc, 0)), tsr_bits(tsr_param_f32(P, 0)), n, hc, 1u, 0u, none, 0u, none, none,
+                              tsr_bits(1.0f / (float) n) };
+    opl::put_args(w, out->args);
+    if (!tsr_kind_in_image(env.kinds, out->kind)) {
+        return tsr_fail(why, "kind %s is not in the booted image (%s)", tsr_kind_name(out->kind), env.image.c_str());
+    }
+    return tsr_plan_ok(env, *out, why);
+}
+
+bool tsr_lower_hc_post(const tsr_build_env & env, bool probe, const ggml_cgraph * cg, const tsr_hc_post_group & g, tsr_rec * out, std::string * why) {
+    *out = tsr_rec();
+    const ggml_tensor * Q = cg->nodes[g.post];
+    const bool w_given = g.scale < 0;
+    const ggml_tensor * inj = w_given ? Q->src[2] : cg->nodes[g.sigmoid]->src[0];
+    const ggml_tensor * x = Q->src[0], * res = Q->src[1];
+    if (x->type != GGML_TYPE_F32 || res->type != GGML_TYPE_F32 || inj->type != GGML_TYPE_F32 || Q->src[3] != nullptr || res->ne[1] < 1 ||
+        x->ne[0] != Q->ne[0] || inj->ne[0] != Q->ne[1] || inj->ne[1] != Q->ne[2] || x->ne[1] != Q->ne[2]) {
+        return tsr_fail(why, "DSV4_HC_POST '%s': operand shapes", Q->name);
+    }
+    uint32_t hr = 0, rs = 0, hd = 0, ds = 0;
+    tsr_rows X, J;
+    if (!tsr_streams(env, probe, res, "residual", &hr, &rs, why) || !tsr_streams(env, probe, Q, "result", &hd, &ds, why) ||
+        !tsr_f32_rows(env, probe, x, "x", &X, why) || !tsr_f32_rows(env, probe, inj, w_given ? "w" : "inject", &J, why)) {
+        return false;
+    }
+    if (X.elems % 16 != 0 || (inj->ne[0] > 16)) {
+        return tsr_fail(why, "DSV4_HC_POST '%s': n_embd %% 16 != 0 or more than 16 streams", Q->name);
+    }
+    out->kind = opl::K_HC_POST;
+    out->n_args = opl::hcpost::NARGS;
+    const opl::hc_post_args w{ hd, ds, hr, rs, X.h, X.stride, J.h, J.stride, (uint32_t) Q->ne[0], (uint32_t) Q->ne[1], (uint32_t) Q->ne[2], tsr_bits(2.0f),
+                               w_given ? opl::hcpost::FLAG_POST : 0u };
+    opl::put_args(w, out->args);
+    if (!tsr_kind_in_image(env.kinds, out->kind)) {
+        return tsr_fail(why, "kind %s is not in the booted image (%s)", tsr_kind_name(out->kind), env.image.c_str());
+    }
+    return tsr_plan_ok(env, *out, why);
+}
+
+bool tsr_lower_ple_gate(const tsr_build_env & env, bool probe, const ggml_cgraph * cg, const tsr_ple_gate_group & g, tsr_rec * out, std::string * why) {
+    *out = tsr_rec();
+    const ggml_tensor * G = cg->nodes[g.gated], * kq = cg->nodes[g.mul_kq], * s = cg->nodes[g.scale], * cl = cg->nodes[g.clamp];
+    const ggml_tensor * value = G->src[0];       // the REPEAT's result [n, hc, T]: the record reads the first stream's row of each token (all hc are equal)
+    const ggml_tensor * k = kq->src[0], * q = kq->src[1];
+    if (k->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 || value->type != GGML_TYPE_F32 || !ggml_are_same_shape(value, G) || G->ne[3] != 1 ||
+        k->ne[0] != G->ne[0] || k->ne[1] != G->ne[1] || k->ne[2] != G->ne[2]) {
+        return tsr_fail(why, "PLE gate '%s': operand shapes", G->name);
+    }
+    uint32_t ha = 0, as = 0, hb = 0, bs = 0, hd = 0, ds = 0, hv = 0, vs = 0;
+    if (!tsr_streams(env, probe, k, "key", &ha, &as, why) || !tsr_streams(env, probe, q, "query", &hb, &bs, why) ||
+        !tsr_streams(env, probe, G, "result", &hd, &ds, why) || !tsr_streams(env, probe, value, "value", &hv, &vs, why)) {
+        return false;
+    }
+    out->kind = opl::K_PLE_GATE;
+    out->n_args = opl::plegate::NARGS;
+    const opl::ple_gate_args w{ hd, ds, ha, as, hb, bs, hv, vs, (uint32_t) G->ne[0], (uint32_t) G->ne[1], (uint32_t) G->ne[2],
+                                tsr_bits(tsr_param_f32(s, 0)), tsr_bits(tsr_param_f32(cl, 0)), 0u };
+    opl::put_args(w, out->args);
+    if (!tsr_kind_in_image(env.kinds, out->kind)) {
+        return tsr_fail(why, "kind %s is not in the booted image (%s)", tsr_kind_name(out->kind), env.image.c_str());
+    }
+    return tsr_plan_ok(env, *out, why);
+}
+
+// The standalone fused nodes (tsr_lower_m7): DSV4_HC_POST with w given, DSV4_HC_PRE alone (gated).
+static bool tsr_lower_dsv4_node(const tsr_build_env & env, bool probe, const ggml_tensor * node, tsr_rec * out, std::string * why) {
+    if (node->op == GGML_OP_DSV4_HC_POST) {
+        // a one-node graph of the node: the lowering reads only the node's own sources
+        ggml_tensor * nn[1] = { const_cast<ggml_tensor *>(node) };
+        ggml_cgraph one{};
+        one.n_nodes = 1;
+        one.nodes = nn;
+        tsr_hc_post_group g;
+        g.post = 0;
+        return tsr_lower_hc_post(env, probe, &one, g, out, why);
+    }
+    // DSV4_HC_PRE alone: x is xn, the gate is given
+    if (node->src[0] == nullptr || node->src[1] == nullptr || tsr_param_i32(node, 1) != 1) {
+        return tsr_fail(why, "DSV4_HC_PRE '%s': only the gated form is on the device", node->name);
+    }
+    const ggml_tensor * x = node->src[0], * gate = node->src[1];
+    uint32_t hx = 0, xs = 0, hg = 0, gs = 0;
+    tsr_rows D;
+    if (!tsr_streams(env, probe, x, "xn", &hx, &xs, why) || !tsr_streams(env, probe, gate, "gate", &hg, &gs, why) ||
+        !tsr_out_rows(env, probe, node, "result", &D, why)) {
+        return false;
+    }
+    out->kind = opl::K_HC_MIX;
+    out->n_args = opl::hcmix::NARGS;
+    const uint32_t none = opl::HANDLE_NONE;
+    const opl::hc_mix_args w{ D.h, D.stride, hx, xs, none, 0u, none, 0u, 0u, none, 0u, 0u, none, 0u, 0u, tsr_bits(tsr_param_f32(node, 0)), (uint32_t) node->ne[0],
+                              (uint32_t) x->ne[1], (uint32_t) x->ne[2], opl::hcmix::FLAG_PRE_ONLY, hg, gs, none, none, tsr_bits(1.0f / (float) node->ne[0]) };
+    opl::put_args(w, out->args);
+    if (!tsr_kind_in_image(env.kinds, out->kind)) {
+        return tsr_fail(why, "kind %s is not in the booted image (%s)", tsr_kind_name(out->kind), env.image.c_str());
+    }
+    return tsr_plan_ok(env, *out, why);
 }
 
 // The structure of a fusion pair (tsr-build.h): `u`, the first user of `node`, is the SCALE or the ADD (a bias or the residual of
@@ -3257,6 +3660,57 @@ tsr_fusion tsr_build_fusion(const tsr_build_env & env, const ggml_cgraph * cg) {
             f.n_pairs++;
         } else if (c.absorb_cpy) {
             f.into[c.cpy] = i;
+            f.n_pairs++;
+        }
+    }
+    f.hc_mix_of.assign(n, -1);
+    f.hc_post_of.assign(n, -1);
+    f.ple_of.assign(n, -1);
+    for (int i = 0; i < n; ++i) {            // the Qwen4 groups (tsr_hc_mix_match, tsr_hc_post_match, tsr_ple_gate_match): before the pairs, which skip members
+        const auto free_of = [&](std::initializer_list<int> m) {
+            for (int k : m) {
+                if (k < 0 || f.into[k] >= 0 || f.with[k] >= 0) return false;
+            }
+            return true;
+        };
+        tsr_hc_mix_group mx;
+        tsr_hc_post_group po;
+        tsr_ple_gate_group pl;
+        // a group is taken only when its record would plan (the weights of the mixer: 2-D, a type the device loads)
+        const auto mix_plans = [&](const tsr_hc_mix_group & m) {
+            const ggml_tensor * wd = cg->nodes[m.mm_down]->src[0], * wu = cg->nodes[m.mm_up]->src[0];
+            tsr_rec r;
+            std::string ignore;
+            return wd->ne[2] == 1 && wd->ne[3] == 1 && wu->ne[2] == 1 && wu->ne[3] == 1 && tsr_type_loadable(wd->type) && tsr_type_loadable(wu->type) &&
+                   tsr_lower_hc_mix(env, true, cg, m, { tsr_dev_fmt_for_type(wd->type), 0u }, { tsr_dev_fmt_for_type(wu->type), 0u }, &r, &ignore);
+        };
+        const auto post_plans = [&](const tsr_hc_post_group & m) {
+            tsr_rec r;
+            std::string ignore;
+            return tsr_lower_hc_post(env, true, cg, m, &r, &ignore);
+        };
+        const auto ple_plans = [&](const tsr_ple_gate_group & m) {
+            tsr_rec r;
+            std::string ignore;
+            return tsr_lower_ple_gate(env, true, cg, m, &r, &ignore);
+        };
+        if (cg->nodes[i]->op == GGML_OP_DSV4_HC_PRE && tsr_kind_in_image(env.kinds, opl::K_HC_MIX) && tsr_hc_mix_match(cg, i, &mx) &&
+            free_of({ mx.rms, mx.mul, mx.mm_down, mx.scale, mx.silu, mx.mm_up }) && mix_plans(mx)) {
+            f.hc_mix_of[i] = (int32_t) f.hc_mixes.size();
+            f.hc_mixes.push_back(mx);
+            for (int k : { mx.rms, mx.mul, mx.mm_down, mx.scale, mx.silu, mx.mm_up }) f.into[k] = i;
+            f.n_pairs++;
+        } else if (cg->nodes[i]->op == GGML_OP_DSV4_HC_POST && tsr_kind_in_image(env.kinds, opl::K_HC_POST) && tsr_hc_post_match(cg, i, &po) &&
+                   free_of({ po.sigmoid, po.scale }) && post_plans(po)) {
+            f.hc_post_of[i] = (int32_t) f.hc_posts.size();
+            f.hc_posts.push_back(po);
+            f.into[po.sigmoid] = f.into[po.scale] = i;
+            f.n_pairs++;
+        } else if (cg->nodes[i]->op == GGML_OP_MUL && tsr_kind_in_image(env.kinds, opl::K_PLE_GATE) && tsr_ple_gate_match(cg, i, &pl) &&
+                   free_of({ pl.mul_kq, pl.sum_rows, pl.scale, pl.abs, pl.clamp, pl.sqrt, pl.sgn, pl.mul_sg, pl.sigmoid }) && ple_plans(pl)) {
+            f.ple_of[i] = (int32_t) f.ples.size();
+            f.ples.push_back(pl);
+            for (int k : { pl.mul_kq, pl.sum_rows, pl.scale, pl.abs, pl.clamp, pl.sqrt, pl.sgn, pl.mul_sg, pl.sigmoid }) f.into[k] = i;
             f.n_pairs++;
         }
     }
