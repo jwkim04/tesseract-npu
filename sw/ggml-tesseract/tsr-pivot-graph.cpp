@@ -224,6 +224,23 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
         switch (node->op) {
         case GGML_OP_MUL_MAT:
         case GGML_OP_RMS_NORM: {
+            // SW-120: the MUL_MAT of qwen4exp's PLE convolution anchors a group: its IM2COL (earlier) through its last node are one unit
+            // (the window the record reads is dead for ggml-alloc after the IM2COL), the state CPYs stay in front of it
+            tsr_conv_shape ple;
+            if (node->op == GGML_OP_MUL_MAT && tsr_conv_group_shape(cg, i, &ple) && ple.ple) {
+                for (int k : ple.cpys) {
+                    absorbed[k] = 1;
+                    before.push_back({ k, i });
+                }
+                absorbed[ple.im2col] = absorbed[ple.ple_cont] = 1;
+                int hi = ple.ple_cont;
+                if (ple.silu >= 0) {
+                    absorbed[ple.silu] = 1;
+                    hi = ple.silu;
+                }
+                spans.push_back({ ple.im2col, hi });
+                break;
+            }
             if (!ggml_node_has_n_uses(cg, i, 1)) break;
             const int k = tsr_fusion_user(cg, i);
             if (k < 0 || !comp[k] || !tsr_fuse_pair_shape(node, nodes[k])) break;

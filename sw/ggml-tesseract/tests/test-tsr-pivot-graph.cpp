@@ -1726,11 +1726,59 @@ static void test_dev_of_caps() {
     CHECK(!none.gdn_snap && !both.gdn_snap);                       // the backend sets the snapshot slots, CAPS does not
 }
 
+// The PLE convolution of Qwen4 (SW-120): the MUL_MAT by `ple_conv1d` anchors a group whose IM2COL, CONT and SILU are one unit with it (the
+// window the record reads is dead for ggml-alloc after the IM2COL), the state CPY comes first, and what the builder takes for the group is
+// what the adapter keeps together.
+static void test_ple_group() {
+    gctx g;
+    ggml_context * c = g.ctx;
+    const int64_t C = 8192, hist = 9, K = 4, dil = 3, T = 1;
+    ggml_tensor * cache = g.f32(hist * C, 4, "cache_ple_r_l1");
+    ggml_tensor * x_in = g.f32(C, T, "ple_in");
+    ggml_tensor * x = ggml_scale(c, x_in, 1.0f);                                       // a producer in front
+    ggml_tensor * rows = ggml_view_2d(c, cache, hist * C, 1, cache->nb[1], cache->nb[1]);
+    ggml_tensor * state = ggml_reshape_3d(c, rows, hist, C, 1);
+    ggml_tensor * cat = ggml_concat(c, state, ggml_transpose(c, ggml_reshape_3d(c, x, C, T, 1)), 0);
+    ggml_tensor * last = ggml_view_3d(c, cat, hist, C, 1, cat->nb[1], cat->nb[2], (size_t) (cat->ne[0] - hist) * 4);
+    ggml_tensor * cpy = ggml_cpy(c, last, ggml_view_2d(c, cache, hist * C, 1, cache->nb[1], cache->nb[1]));
+    ggml_tensor * pad = ggml_reshape_3d(c, cat, cat->ne[0], 1, C);
+    ggml_tensor * kshape = ggml_new_tensor_2d(c, GGML_TYPE_F32, K, 1);
+    ggml_tensor * im = ggml_im2col(c, kshape, pad, 1, 0, 0, 0, (int) dil, 0, false, GGML_TYPE_F32);
+    ggml_tensor * w = ggml_new_tensor_3d(c, GGML_TYPE_BF16, K, 1, C);
+    ggml_set_name(w, "blk.1.ple_conv1d.weight");
+    ggml_tensor * mm = ggml_mul_mat(c, w, ggml_reshape_4d(c, im, K, T, C, 1));
+    ggml_tensor * cont = ggml_cont(c, ggml_permute(c, mm, 2, 1, 0, 3));
+    ggml_tensor * silu = ggml_silu(c, ggml_reshape_3d(c, cont, C, T, 1));
+    ggml_tensor * out = ggml_add(c, ggml_reshape_2d(c, silu, C, T), x);                 // the consumer: the residual
+    g.expand(cpy);
+    g.expand(out);
+    const std::vector<ggml_tensor *> orig = nodes_of(g.gf);
+    tsr_pivot_graph u;
+    CHECK(tsr_pivot_analyze(g.gf, card_dev(), &u));
+    const int u_mm = unit_of(u, orig, mm);
+    CHECK(unit_of(u, orig, im) == u_mm && unit_of(u, orig, cont) == u_mm && unit_of(u, orig, silu) == u_mm);
+    CHECK(unit_of(u, orig, cat) != u_mm && unit_of(u, orig, out) != u_mm);
+    CHECK(has_pred(u, u_mm, unit_of(u, orig, cpy)));                                    // the state CPY comes first, no source says so
+    CHECK(has_pred(u, unit_of(u, orig, out), u_mm));
+    tsr_fusion f;
+    fusion_of(g.gf, &f);
+    const int imm = node_index(g.gf, mm);
+    CHECK(f.conv_ple_cont[(size_t) imm] == node_index(g.gf, cont) && f.conv_ple_im2col[(size_t) imm] == node_index(g.gf, im) &&
+          f.conv_silu[(size_t) imm] == node_index(g.gf, silu));
+    for (const ggml_tensor * t : { im, cont, silu }) CHECK(f.into[(size_t) node_index(g.gf, t)] == imm);
+    // the original order is a valid permutation of the units
+    std::vector<int> order(orig.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = (int) i;
+    std::string why;
+    CHECK(tsr_pivot_check_order(orig, u, order, &why));
+}
+
 int main(int argc, char ** argv) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-v") == 0) g_verbose = true;
     }
     test_unit_shapes();
+    test_ple_group();
     test_in_place();
     test_units();
     test_moves_gemma(1);

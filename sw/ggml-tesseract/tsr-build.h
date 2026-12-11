@@ -135,6 +135,10 @@ struct tsr_build_env {
     // op sequence use it at a time: its users write it, read it back and are done before the next user starts (SW-76).
     // False when the device has no room for it.
     std::function<bool(uint64_t bytes, tsr_tloc *)> scratch;
+    // The PLE convolution group (SW-120) writes its result into its last node's tensor directly, or through the device scratch and
+    // a CPY when that tensor overlaps the window the record reads (ggml-alloc has freed the window by then). TSR_PLE_CONV_HOP=1
+    // takes the second form always (a test of it).
+    bool ple_hop = false;
     // Build mode: the values of an I32 graph input as the next launch will see them (the backend reads them from its
     // buffer). False when they cannot be read. A graph whose plan depends on the values (the recurrent-state gather of a
     // GATED_DELTA_NET, tsr_gdn_cell) is built only with it, and the backend checks the values again before it reuses
@@ -281,6 +285,21 @@ bool tsr_lower_conv_group(const tsr_build_env & env, bool probe, const ggml_tens
 bool tsr_lower_conv_window(const tsr_build_env & env, bool probe, const ggml_tensor * concat, tsr_rec * recs, uint32_t * n,
                            std::string * why);
 
+// qwen4exp's PLE convolution (SW-120): 4 taps at dilation 3 over the 9 columns of history and the T new columns of a window,
+//   CONCAT(state, x^T) -> RESHAPE -> IM2COL -> RESHAPE -> MUL_MAT(ple_conv1d [4, 1, C], .) -> PERMUTE -> CONT -> RESHAPE -> SILU
+// is one SSM_CONV record of d_conv 10 whose taps are the weight's at columns 0, 3, 6 and 9 and zero elsewhere. The MUL_MAT is the
+// group's anchor: the IM2COL and the CONT have no record, the state CPY and the SILU fold into the SSM_CONV record. The record writes
+// the result into the tensor of the group's last node (the SILU, else the CONT); or, when that tensor lies over the window the record
+// reads, into the device scratch, and a CPY record `hop` at the last node moves it (*hopped).
+constexpr int64_t TSR_PLE_KERN = 4, TSR_PLE_DIL = 3;
+constexpr uint32_t TSR_PLE_DCONV = (uint32_t) ((TSR_PLE_KERN - 1) * TSR_PLE_DIL + 1);
+// Whether w is the weight of the PLE convolution: [4, 1, C] F32 or BF16, C a multiple of 16, named *ple_conv1d*.
+bool tsr_is_ple_conv_weight(const ggml_tensor * w);
+// mm: the MUL_MAT. cont, silu, cpy: the group's nodes (all nullptr in probe mode, supports_op asks the MUL_MAT alone).
+bool tsr_lower_ple_conv(const tsr_build_env & env, bool probe, const ggml_tensor * mm, const ggml_tensor * cont, const ggml_tensor * silu,
+                        const ggml_tensor * cpy, tsr_rec * r, tsr_rec * hop, bool * hopped, std::string * why,
+                        const std::vector<const ggml_tensor *> * slots = nullptr);
+
 // Pass 3: fusion pairs of a graph (decisions above). with[i] = k: node i's record absorbs node k
 // (MUL_MAT + ADD or RMS_NORM + MUL); into[k] = i. Pairs need build-mode locations (env.loc).
 // route_of[i] / scale_of[i]: the index into routes / scales of the group headed by node i (SOFT_MAX / MUL_MAT_ID), else -1;
@@ -340,6 +359,9 @@ struct tsr_fusion {
     // SW-113: the replay form of the conv group: for the SSM_CONV node i, the CONT (earlier) whose copy of the window it reads; -1
     // for none. conv_silu holds its SILU as for the other form.
     std::vector<int32_t> conv_cont;
+    // SW-120: the PLE convolution group, anchored at its MUL_MAT i: its IM2COL and CONT (the SILU, if any, is conv_silu; the CONCAT,
+    // conv_concat; the state CPYs, conv_cpys); -1 for none.
+    std::vector<int32_t> conv_ple_im2col, conv_ple_cont;
     // GATED_DELTA_NET nodes with their state gather and state CPY (tsr_gdn_cell): by node index
     std::vector<tsr_gdn_cell> gdn_cell;
     uint32_t n_pairs = 0;
@@ -358,12 +380,17 @@ tsr_fusion tsr_build_fusion(const tsr_build_env & env, const ggml_cgraph * cg);
 //                       one before (*mid, *tail)
 //   tsr_moe_route_match the routing group headed by the SOFT_MAX i (group above), tsr_moe_scale_match the scale group of the
 //                       MUL_MAT_ID i
-//   tsr_conv_group_shape the SSM_CONV node i with its CONCAT, state CPYs and SILU (the SILU is -1 when there is none)
+//   tsr_conv_group_shape the SSM_CONV node i (or the MUL_MAT of the PLE convolution) with its CONCAT, state CPYs and SILU (the SILU is -1
+//                       when there is none)
 //   tsr_gdn_state_shape the GATED_DELTA_NET node i with its state view of the cache or its state gather, and its state CPY
 struct tsr_conv_shape {
     int concat = -1, cpy = -1, silu = -1;
     std::vector<int32_t> cpys;            // every state CPY (cpy is the one of the final state)
     int cont = -1;                        // the replay form (SW-113): the CONT of the window (concat, cpy and cpys are then unset)
+    // The PLE convolution (SW-120, node i is its MUL_MAT): the IM2COL (earlier) and the CONT (later; the SILU after it, if the CONT's
+    // only user, is silu). concat, cpy, cpys are those of the window and the state. cont is not used.
+    int im2col = -1, ple_cont = -1;
+    bool ple = false;
 };
 struct tsr_gdn_shape {
     int gather = -1, cpy = -1;            // gather = -1 when the state is read from the cache (from_cache)

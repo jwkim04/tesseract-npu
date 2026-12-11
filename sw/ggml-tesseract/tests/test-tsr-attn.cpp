@@ -246,9 +246,9 @@ void test_kv_buffer() {
 // =================================================================================================
 // Masks
 // =================================================================================================
-enum mask_mode { M_CAUSAL, M_SWA, M_RING, M_HOLES, M_FINITE, M_EMPTY };
+enum mask_mode { M_CAUSAL, M_SWA, M_RING, M_HOLES, M_FINITE, M_EMPTY, M_QSA };
 const char * mode_name(int m) {
-    static const char * n[] = { "causal", "swa", "ring", "holes", "finite", "empty" };
+    static const char * n[] = { "causal", "swa", "ring", "holes", "finite", "empty", "qsa" };
     return n[m];
 }
 
@@ -279,6 +279,9 @@ mask_case make_mask(int mode, uint32_t n_kv, uint32_t T, int64_t p0, int64_t swa
             bool vis = pj >= 0 && pj <= pq;
             if (mode == M_SWA || mode == M_RING) vis = vis && pq - pj < swa;
             if (mode == M_HOLES && (j * 7 + t) % 11 == 3) vis = false;
+            // qwen4exp's QSA selection (SW-119): runs of 4 cells (a pool) kept or dropped per token, and the newest cells kept as the
+            // tail of the incomplete pool: hundreds of runs in a row
+            if (mode == M_QSA && !(pq - pj < 3) && ((j / 4) * 131 + t * 17) % 5 == 0) vis = false;
             if (mode == M_EMPTY && t == 0) vis = false;
             uint16_t h = vis ? 0x0000u : NINF;
             if (vis && mode == M_FINITE && (j % 5) == 1) h = ggml_fp32_to_fp16(urand(-2.0f, 0.5f));
@@ -387,6 +390,7 @@ struct fa_case {
     int64_t swa;
     float scale;
     uint32_t steps;           // ubatches run on the same graph (the second and later reuse its op list)
+    int32_t n_kv_max = 0;     // ggml_flash_attn_ext_set_n_kv_max: a bound on the finite mask entries of a row (qwen4exp), 0: not set
 };
 
 // The attention graph of llama.cpp's build_attn with a KV cache (llm_graph_context::build_attn,
@@ -426,6 +430,9 @@ attn_graph build_attn(const fa_case & c, ggml_tensor * cache_k, ggml_tensor * ca
     v = ggml_permute(g.ctx, v, 0, 2, 1, 3);
     g.fa = ggml_flash_attn_ext(g.ctx, q, k, v, g.mask, c.scale, 0.0f, 0.0f);
     ggml_prec_set_acc(g.fa, GGML_PREC_F32);
+    if (c.n_kv_max != 0) {
+        ggml_flash_attn_ext_set_n_kv_max(g.fa, c.n_kv_max);
+    }
     g.out = ggml_reshape_2d(g.ctx, g.fa, g.fa->ne[0] * g.fa->ne[1], g.fa->ne[2] * g.fa->ne[3]);
     ggml_set_name(g.out, "kqv_out");
     ggml_set_output(g.out);
@@ -670,6 +677,9 @@ void test_fa(const tsr_att_cfg & cfg) {
         { "prefill holes, 4 chunks",      64,  2,  2, 1024,  1024, 4, M_HOLES,   900,   0, s64,  1 },
         { "decode finite values",         64,  4,  2,  512,   256, 1, M_FINITE,  120,   0, s64,  2 },
         { "prefill finite values",       256,  1,  4,  512,   512, 2, M_FINITE,  260,   0, s256, 1 },
+        // qwen4exp's QSA attention: the selection as the mask (hundreds of runs per row), n_kv_max set (SW-119, AT-24)
+        { "decode QSA, n_kv_max",        256,  2,  4, 2048,  2048, 1, M_QSA,    1900,   0, 1.0f, 3, 1800 },
+        { "prefill QSA, n_kv_max",       256,  2,  4, 2048,  2048, 4, M_QSA,    1500,   0, 1.0f, 2, 1800 },
     };
     fa_stats st;
     for (const fa_case & c : cases) {
@@ -944,6 +954,48 @@ void test_placement_rules() {
         ggml_free(cl);
     }
     printf("  results that are views, leaf data in host memory: ok\n");
+    // (c) qwen4exp's QSA mask (SW-119, AT-24): the selection [n_kv, n_q] computed on the host as F16, reshaped to the streams of the K view
+    //     and named kq_mask_qsa. The scheduler hands the device a copy of the view, so a RESHAPE of an F16 tensor is a mask the producer
+    //     sees; any other view or a name without kq_mask is not. n_kv_max (a hint) changes nothing.
+    {
+        const int64_t D = 128, nkvh = 2, G = 2, cells = 256, T = 1, E = D * nkvh;
+        ggml_context * ckv = new_ctx(4);
+        ggml_tensor * ck = ggml_new_tensor_3d(ckv, GGML_TYPE_Q8_0, E, cells, 1);
+        ggml_tensor * cv = ggml_new_tensor_3d(ckv, GGML_TYPE_Q8_0, E, cells, 1);
+        ggml_set_name(ck, "cache_k_l0");
+        ggml_set_name(cv, "cache_v_l0");
+        ggml_backend_buffer_t kvb = ggml_backend_alloc_ctx_tensors(ckv, g_tsr);
+        ggml_backend_buffer_clear(kvb, 0);
+        ggml_context * c = new_ctx(32);
+        ggml_tensor * q = ggml_new_tensor_3d(c, GGML_TYPE_F32, D, G * nkvh, T);
+        const size_t rs = ggml_row_size(GGML_TYPE_Q8_0, D), es = ggml_row_size(GGML_TYPE_Q8_0, E);
+        ggml_tensor * k = ggml_permute(c, ggml_view_4d(c, ck, D, nkvh, cells, 1, rs, es, es * cells, 0), 0, 2, 1, 3);
+        ggml_tensor * v = ggml_permute(c, ggml_view_4d(c, cv, D, nkvh, cells, 1, rs, es, es * cells, 0), 0, 2, 1, 3);
+        ggml_tensor * qp = ggml_permute(c, q, 0, 2, 1, 3);
+        const auto fa_with = [&](ggml_tensor * mask, int32_t n_kv_max) {
+            ggml_tensor * fa = ggml_flash_attn_ext(c, qp, k, v, mask, 0.125f, 0.0f, 0.0f);
+            ggml_prec_set_acc(fa, GGML_PREC_F32);
+            if (n_kv_max != 0) ggml_flash_attn_ext_set_n_kv_max(fa, n_kv_max);
+            return fa;
+        };
+        ggml_tensor * base = ggml_new_tensor_2d(c, GGML_TYPE_F16, cells, T);
+        ggml_set_name(base, "indexer_sel-3");
+        ggml_tensor * rs4 = ggml_reshape_4d(c, base, cells, T, 1, 1);
+        ggml_set_name(rs4, "kq_mask_qsa-3");
+        CHECK(ggml_backend_supports_op(g_tsr, fa_with(rs4, 0)), "FLASH_ATTN_EXT with a RESHAPE of an F16 mask");
+        CHECK(ggml_backend_supports_op(g_tsr, fa_with(rs4, 64)), "FLASH_ATTN_EXT with n_kv_max");
+        ggml_tensor * vw = ggml_view_2d(c, ggml_new_tensor_2d(c, GGML_TYPE_F16, cells, T + 1), cells, T, cells * 2, 0);
+        ggml_set_name(vw, "kq_mask_qsa-3");
+        CHECK(!ggml_backend_supports_op(g_tsr, fa_with(vw, 0)), "FLASH_ATTN_EXT with a VIEW of an F16 mask is accepted");
+        ggml_tensor * base2 = ggml_new_tensor_2d(c, GGML_TYPE_F16, cells, T);
+        ggml_tensor * rn = ggml_reshape_4d(c, base2, cells, T, 1, 1);
+        ggml_set_name(rn, "sel_qsa-3");
+        CHECK(!ggml_backend_supports_op(g_tsr, fa_with(rn, 0)), "FLASH_ATTN_EXT with a mask that is not named kq_mask is accepted");
+        ggml_free(c);
+        ggml_backend_buffer_free(kvb);
+        ggml_free(ckv);
+    }
+    printf("  the QSA mask as a RESHAPE view, n_kv_max: ok\n");
 }
 
 }  // namespace

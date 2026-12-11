@@ -30,8 +30,8 @@ design figures.
 - Masks. The host backend reduces llama.cpp's f16 KQ mask to a mask summary of cell runs (§7.3); the device
   never reads f16. Causal and sliding-window prefill tiles use per-row bounds inside `ATTQK`; anything else
   takes a general f32 path.
-- Not supported: attention logit softcap, ALiBi, sinks, sparse `n_kv_max`, DK ≠ DV (MLA), head dimensions other
-  than 64–512, and K-shift. The KV Hadamard rotation is off (§2.5). Attention never uses DQROW (§5.9).
+- Not supported: attention logit softcap, ALiBi, sinks, DK ≠ DV (MLA), head dimensions other than 64–512, and
+  K-shift. `n_kv_max`, a hint that bounds the finite entries of a mask row, is ignored (AT-24). The KV Hadamard rotation is off (§2.5). Attention never uses DQROW (§5.9).
 
 ---
 
@@ -100,7 +100,7 @@ Appendix A records the bit-exact FWHT definition, for a later VU function.
 
 | Op | Device accepts when | Otherwise |
 |---|---|---|
-| `FLASH_ATTN_EXT` | q F32 contiguous per token (`[D, n_head, T]` before the permute); k and v q8_0 views of KV-cache tensors in a Tesseract KV buffer (§4.6); D = DK = DV ∈ {64, 128, 256, 512}; n_head % n_head_kv = 0; mask F16 or none; `max_bias` = 0, `logit_softcap` = 0, no sinks, `n_kv_max` = 0, no K/V rows or bias operand (src[5] to src[7]); precision default or F32; ne3 = n_stream (1 in full mode). k and v start at the plane's cell 0 with cells `row_size(E)` and heads `row_size(D)` apart (llama.cpp's `get_k` and `get_v`); T ≤ 680, so that the MSUM and the FA_NEW indices fit one list's 256 preload lines (SW-43; a longer ubatch's FA runs on the CPU) | false. With a device KV buffer the scheduler would then copy the cache per op, so the backend reports the unsupported feature at graph build (SW R10) |
+| `FLASH_ATTN_EXT` | q F32 contiguous per token (`[D, n_head, T]` before the permute); k and v q8_0 views of KV-cache tensors in a Tesseract KV buffer (§4.6); D = DK = DV ∈ {64, 128, 256, 512}; n_head % n_head_kv = 0; mask F16 or none (a tensor named `*kq_mask*`, or a `RESHAPE` of an F16 tensor with such a name: AT-24); `max_bias` = 0, `logit_softcap` = 0, no sinks, `n_kv_max` ignored (AT-24), no K/V rows or bias operand (src[5] to src[7]); precision default or F32; ne3 = n_stream (1 in full mode). k and v start at the plane's cell 0 with cells `row_size(E)` and heads `row_size(D)` apart (llama.cpp's `get_k` and `get_v`); T ≤ 680, so that the MSUM and the FA_NEW indices fit one list's 256 preload lines (SW-43; a longer ubatch's FA runs on the CPU) | false. With a device KV buffer the scheduler would then copy the cache per op, so the backend reports the unsupported feature at graph build (SW R10) |
 | `SET_ROWS` | dst is a KV-cache tensor (q8_0, Tesseract KV buffer) viewed from cell 0 with rows of E values (`cpy_k` and `cpy_v`, one stream); src F32 with rows of E; idx I64 < 2^31 | false; the scheduler then stops on the pre-allocated cache tensor, after the backend names the cause (SW R10) |
 | Hadamard `MUL_MAT` | never (rotation is off, AT-17) | |
 | Other attention ops (`SOFT_MAX`, attention `MUL_MAT` on the cache) | never (D17: FA only) | |
@@ -832,11 +832,12 @@ planes' beats (the simulator's cycle model reports both).
 | AT-15 | GQA and prefill mapping: MVM slots = (query token, head in the KV-head group); head subsets (hg0, GS) when G > T_MAX; T_q = floor(T_MAX/GS) | K streams once per pass and every G works (Gemma 4 12B global layers: 16 / T_MAX passes) |
 | AT-16 | Units and opcodes: KVST 0x14 (DMA), ATTQK 0x21 and ATTPV 0x22 (MVM), ASMAX, AMASK, AMERGE, ANORM 0x34–0x37 (VU); unit 4 absent; no new error codes | The ops use existing datapaths; a separate queue would only add arbitration |
 | AT-17 | Hadamard KV rotation is off (`LLAMA_ATTN_ROT_DISABLE=1` everywhere, SW-16); the bit-exact FWHT is recorded in Appendix A | Baselines are fixed with rotation off; q8_0 gains little |
-| AT-18 | Unsupported FA features: no attention softcap, ALiBi, sinks, sparse n_kv_max, DK ≠ DV, D outside 64–512, K-shift | No target model uses them; each can be added later without a layout change |
+| AT-18 | Unsupported FA features: no attention softcap, ALiBi, sinks, DK ≠ DV, D outside 64–512, K-shift (`n_kv_max` is ignored, AT-24) | No target model uses them; each can be added later without a layout change |
 | AT-19 | Chunk policy: NCG = min(128 groups, PCAP limit, at least 2 chunks for ≥ 8C groups), segment-aligned; the chunk with this launch's new cells last | Overlaps VU and MVM work; deterministic, so part of the numeric contract |
 | AT-20 | DQROW per VU §5.6 (SPM to f32 on the VU, simulator only); a device embedding lookup would be LD + DQROW, with an f32 `tok_embd` copy for other GGUF types; never used by attention | VU owns the encoding; the lookup stays on the CPU |
 | AT-21 | KV region: symmetric planes allocated top-down from each channel's end; one plane per (layer, stream, K or V); LG from kv_size | Equal channel shares; KV growth stays away from the weights |
 | AT-22 | FA head subsets and chunk planner: head subsets inside each chunk; one chunk planner (`tsr_fa_plan.h`) for `tsr_ref_fa` and the firmware, its rules normative (§6.6); FA_NEW flags word; MK[4] | G > T_MAX cannot run as outer passes; one planner gives bit-identical outputs by construction; MK[3] raced |
+| AT-24 | `FLASH_ATTN_EXT` ignores `n_kv_max`; the mask may be a `RESHAPE` of an F16 tensor that carries a `kq_mask` name (§2.6, §7.3; SW-119) | The hint bounds the finite entries of a row and the dense masked attention gives the same result. The selection of Qwen4's sparse attention is made on the host and reaches FA as a view: the scheduler hands the device a copy of the view, which has the view's name, so the producer summarizes it as any mask. Any other view is refused. |
 
 ---
 

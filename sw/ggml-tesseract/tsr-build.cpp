@@ -695,9 +695,11 @@ static bool tsr_lower_fa(const tsr_build_env & env, bool probe, const ggml_tenso
         return tsr_fail(why, "FLASH_ATTN_EXT with a kv_rows (src[5]) or bias (src[6], src[7]) operand");
     }
     const float scale = tsr_param_f32(node, 0), max_bias = tsr_param_f32(node, 1), softcap = tsr_param_f32(node, 2);
-    const int32_t prec = tsr_param_i32(node, 3), n_kv_max = tsr_param_i32(node, 4);
-    if (max_bias != 0.0f || softcap != 0.0f || n_kv_max != 0 || (prec != GGML_PREC_UNDEFINED && prec != GGML_PREC_F32)) {
-        return tsr_fail(why, "FLASH_ATTN_EXT with ALiBi, a softcap, n_kv_max or a precision other than F32 (AT §2.6)");
+    // n_kv_max (op_params[4]) is a hint that bounds the finite entries of a mask row (qwen4exp's QSA selection); the dense masked
+    // attention that ggml-cpu computes does not read it, and neither does the record (SW-119, AT-24)
+    const int32_t prec = tsr_param_i32(node, 3);
+    if (max_bias != 0.0f || softcap != 0.0f || (prec != GGML_PREC_UNDEFINED && prec != GGML_PREC_F32)) {
+        return tsr_fail(why, "FLASH_ATTN_EXT with ALiBi, a softcap or a precision other than F32 (AT §2.6)");
     }
     const uint32_t D = (uint32_t) q->ne[0], T = (uint32_t) q->ne[1], n_head = (uint32_t) q->ne[2];
     const uint32_t n_kv = (uint32_t) k->ne[1], n_head_kv = (uint32_t) k->ne[2];
@@ -961,6 +963,49 @@ static bool tsr_lower_cpy(const tsr_build_env & env, bool probe, const ggml_tens
     }
     *r = tsr_rec();
     return tsr_fail(why, "%s", first.c_str());
+}
+
+// REPEAT [n, 1, T] -> [n, hc, T] (SW-118): qwen4exp's hyper-connection combines, the first residual of a layer stack (hc_init), the PLE
+// value broadcast and the MTP head's e_norm. Row (s, t) of the result is row t of the source: hc CPY records, record s writing stream s
+// of every token (destination rows hc lines-runs apart). The MoE chain's REPEAT of a per-expert scale has ne[0] = 1: it is the
+// other shape (tsr_moe_probe takes it first).
+static bool tsr_lower_repeat(const tsr_build_env & env, bool probe, const ggml_tensor * node, tsr_rec * r, std::string * why) {
+    const ggml_tensor * s = node->src[0];
+    if (s == nullptr || s->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32) {
+        return tsr_fail(why, "REPEAT: F32 only");
+    }
+    if (s->ne[0] != node->ne[0] || s->ne[1] != 1 || node->ne[1] < 2 || node->ne[1] > 16 || s->ne[2] != node->ne[2] || s->ne[3] != 1 ||
+        node->ne[3] != 1 || (node->ne[0] * 4) % TSR_LINE_BYTES != 0 || node->ne[0] < 16) {
+        return tsr_fail(why, "REPEAT: only [n, 1, T] -> [n, hc, T], hc in 2 .. 16, n a multiple of 16 (the combines of a hyper-connection model)");
+    }
+    if (node->view_src != nullptr || !ggml_is_contiguous(node)) {
+        return tsr_fail(why, "REPEAT: the result must be a tensor of its own");
+    }
+    tsr_rows S;
+    uint32_t dh = 0;
+    if (!tsr_f32_rows(env, probe, s, "source", &S, why) || !tsr_addr(env, probe, node, "result", &dh, why)) {
+        return false;
+    }
+    const uint32_t hc = (uint32_t) node->ne[1], T = (uint32_t) node->ne[2], L = tsr_l16((uint64_t) node->ne[0]);
+    if (S.rows != T || (T > 1 && S.stride < L)) {
+        return tsr_fail(why, "REPEAT: the source rows are not one run of %u token rows", T);
+    }
+    for (uint32_t q = 0; q < hc; ++q) {
+        tsr_rec c;
+        c.kind = opl::K_CPY;
+        c.n_args = opl::cpy::NARGS;
+        const opl::cpy_args w{ dh + q * L, hc * L, S.h, S.stride, L, T };
+        opl::put_args(w, c.args);
+        if (q == 0) {
+            *r = c;
+        } else if (!probe) {
+            r->more.push_back(c);
+        }
+        if (!probe && !tsr_plan_ok(env, c, why)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // FILL (ggml_fill, ggml_fill_inplace): every element of a contiguous F32 tensor becomes the f32 in op_params[0]. llama.cpp's
@@ -1922,6 +1967,9 @@ struct tsr_conv_parts {
     // is not used)
     bool replay = false;
     const ggml_tensor * cont = nullptr;
+    // SW-120, the PLE convolution: the MUL_MAT is the group's anchor (w is its weight [4, 1, C]; concat the CONCAT of the window)
+    bool ple = false;
+    const ggml_tensor * im2col = nullptr;
 };
 
 // SW-113: llama.cpp's rs_replay builds the conv window channels first (build_conv_state_replay, n_seqs = 1):
@@ -1993,7 +2041,16 @@ static bool tsr_conv_state_is_cache(const ggml_tensor * concat) {
     while (t != nullptr && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->src[0] != nullptr) {
         t = t->src[0];
     }
-    return t == nullptr || t->op != GGML_OP_NONE || strncmp(t->name, "cache_r_l", 9) == 0;
+    return t == nullptr || t->op != GGML_OP_NONE || strncmp(t->name, "cache_r_l", 9) == 0 || strncmp(t->name, "cache_ple_r_l", 13) == 0;
+}
+
+// Whether the conv state of the CONCAT is qwen4exp's PLE history (cache_ple_r_l<N>), whose window only the PLE convolution reads.
+static bool tsr_conv_state_is_ple(const ggml_tensor * concat) {
+    const ggml_tensor * t = concat->src[0];
+    while (t != nullptr && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->src[0] != nullptr) {
+        t = t->src[0];
+    }
+    return t != nullptr && t->op == GGML_OP_NONE && strncmp(t->name, "cache_ple_r_l", 13) == 0;
 }
 
 static bool tsr_conv_state_in_device(const tsr_build_env & env, const ggml_tensor * concat) {
@@ -2071,7 +2128,7 @@ static bool tsr_conv_parts_of(const ggml_tensor * conv, tsr_conv_parts * p, std:
     if (w->ne[0] != (int64_t) p->dc || w->ne[1] != (int64_t) p->C || w->ne[2] != 1 || w->ne[3] != 1 || !ggml_is_contiguous(w) ||
         conv->ne[0] != (int64_t) p->C || conv->ne[1] != (int64_t) p->T || conv->ne[2] != (int64_t) p->ns || conv->ne[3] != 1 ||
         !ggml_is_contiguous(conv) || p->dc < 2 || p->dc > opl::sconv::D_CONV_MAX || (p->C & 15u) != 0) {
-        return tsr_fail(why, "SSM_CONV shape: d_conv %u (2 .. 8), C %u (a multiple of 16), T %u, n_seqs %u", p->dc, p->C, p->T, p->ns);
+        return tsr_fail(why, "SSM_CONV shape: d_conv %u (2 .. %u), C %u (a multiple of 16), T %u, n_seqs %u", p->dc, (unsigned) opl::sconv::D_CONV_MAX, p->C, p->T, p->ns);
     }
     p->w = w;
     return true;
@@ -2117,7 +2174,7 @@ bool tsr_lower_conv_window(const tsr_build_env & env, bool probe, const ggml_ten
                         "not in Tesseract memory", env.image.c_str());
     }
     if ((p.C & 15u) != 0 || p.dc < 2 || p.dc > opl::sconv::D_CONV_MAX) {
-        return tsr_fail(why, "CONCAT of a conv state: d_conv %u (2 .. 8), C %u (a multiple of 16)", p.dc, p.C);
+        return tsr_fail(why, "CONCAT of a conv state: d_conv %u (2 .. %u), C %u (a multiple of 16)", p.dc, (unsigned) opl::sconv::D_CONV_MAX, p.C);
     }
     const uint32_t Lc = p.C / 16u;
     tsr_rows X;
@@ -2210,32 +2267,26 @@ static bool tsr_lower_conv_rep(const tsr_build_env & env, bool probe, const tsr_
     return true;
 }
 
-// The fused record. conv: the SSM_CONV node; silu: the SILU node that follows it (or nullptr); cpy: the state
-// CPY node (or nullptr in probe mode, supports_op asks the SSM_CONV alone).
-bool tsr_lower_conv_group(const tsr_build_env & env, bool probe, const ggml_tensor * conv, const ggml_tensor * silu,
-                          const ggml_tensor * cpy, tsr_rec * r, std::string * why, const std::vector<const ggml_tensor *> * slots) {
-    tsr_conv_parts p;
-    if (!tsr_conv_parts_of(conv, &p, why)) {
-        return false;
-    }
-    if (p.replay) {
-        return tsr_lower_conv_rep(env, probe, p, conv, silu, r, why);
-    }
+// The record of a conv group of the dim-0 form (the SSM_CONV node or the PLE convolution): the window of `p` (its CONCAT's result), the
+// taps p.w, the state CPY `cpy` (nullptr in probe mode), the result rows of `out` or, given, `dst` (the device scratch of the PLE
+// group), `silu` the SILU folded in.
+static bool tsr_conv_group_record(const tsr_build_env & env, bool probe, const tsr_conv_parts & p, const ggml_tensor * out,
+                                  const tsr_rows * dst, bool silu, const ggml_tensor * cpy, tsr_rec * r, std::string * why,
+                                  const std::vector<const ggml_tensor *> * slots) {
     if (!probe && cpy == nullptr) {
         return tsr_fail(why, "SSM_CONV: no state CPY in the group (the record would not write the state)");
     }
     if (!tsr_conv_state_in_device(env, p.concat) || tsr_foreign_buffer(env, p.w)) {
         return tsr_fail(why, "SSM_CONV: its state cache or taps are in another backend's memory");
     }
-    const ggml_tensor * out = silu != nullptr ? silu : conv;
-    if (silu != nullptr && (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || silu->src[0] != conv ||
-                            !ggml_are_same_shape(silu, conv))) {
-        return tsr_fail(why, "SSM_CONV + SILU: not a SILU of the convolution");
-    }
     tsr_rows D;
     uint32_t win = 0, sout = 0, wh = 0;
-    if (!tsr_out_rows(env, probe, out, "result", &D, why) || !tsr_addr(env, probe, p.concat, "conv window", &win, why) ||
-        !tsr_addr(env, probe, p.w, "taps", &wh, why)) {
+    if (dst != nullptr) {
+        D = *dst;
+    } else if (!tsr_out_rows(env, probe, out, "result", &D, why)) {
+        return false;
+    }
+    if (!tsr_addr(env, probe, p.concat, "conv window", &win, why) || !tsr_addr(env, probe, p.w, "taps", &wh, why)) {
         return false;
     }
     if (p.T * p.ns > 1 && D.rows != uint64_t(p.T) * p.ns) {
@@ -2263,7 +2314,7 @@ bool tsr_lower_conv_group(const tsr_build_env & env, bool probe, const ggml_tens
     a[c::X] = win + (p.dc - 1u) * p.ns * Lc; a[c::X_TOKEN_STRIDE] = Lc;      // the window: state rows, then token rows
     a[c::STATE_IN] = win; a[c::STATE_OUT] = sout; a[c::W] = wh;
     a[c::N_CH] = p.C; a[c::D_CONV] = p.dc; a[c::N_TOKENS] = p.T; a[c::N_SEQS] = p.ns;
-    a[c::FLAGS] = silu != nullptr ? c::FLAG_SILU : 0u;
+    a[c::FLAGS] = silu ? c::FLAG_SILU : 0u;
     // Rollback snapshots (SW-83): the state after each of the last min(T, K) tokens, slot s being the d_conv - 1 window rows
     // from row T - s. Slot 0 is the record's own STATE_OUT; the others are CPY records from the window into the cache's groups.
     // A slot whose window starts at row 0 (s >= T) is the state before the ubatch: nothing reads it (the GATED_DELTA_NET's
@@ -2316,6 +2367,25 @@ bool tsr_lower_conv_group(const tsr_build_env & env, bool probe, const ggml_tens
         }
     }
     return true;
+}
+
+// The fused record. conv: the SSM_CONV node; silu: the SILU node that follows it (or nullptr); cpy: the state
+// CPY node (or nullptr in probe mode, supports_op asks the SSM_CONV alone).
+bool tsr_lower_conv_group(const tsr_build_env & env, bool probe, const ggml_tensor * conv, const ggml_tensor * silu,
+                          const ggml_tensor * cpy, tsr_rec * r, std::string * why, const std::vector<const ggml_tensor *> * slots) {
+    tsr_conv_parts p;
+    if (!tsr_conv_parts_of(conv, &p, why)) {
+        return false;
+    }
+    if (p.replay) {
+        return tsr_lower_conv_rep(env, probe, p, conv, silu, r, why);
+    }
+    const ggml_tensor * out = silu != nullptr ? silu : conv;
+    if (silu != nullptr && (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || silu->src[0] != conv ||
+                            !ggml_are_same_shape(silu, conv))) {
+        return tsr_fail(why, "SSM_CONV + SILU: not a SILU of the convolution");
+    }
+    return tsr_conv_group_record(env, probe, p, out, nullptr, silu != nullptr, cpy, r, why, slots);
 }
 
 bool tsr_lower_gdn_group(const tsr_build_env & env, const ggml_tensor * node, const ggml_tensor * cpy, bool in_place, tsr_rec * out,
@@ -2385,9 +2455,15 @@ bool tsr_lower_m7(const tsr_build_env & env, bool probe, const ggml_tensor * nod
         case GGML_OP_SUM_ROWS:
         case GGML_OP_CLAMP:
         case GGML_OP_DIV:
-        case GGML_OP_REPEAT:
             return tsr_fail(why, "op %s belongs to a MoE routing or scale chain that did not fuse into one record (the graph differs "
                                  "from llama.cpp's build_moe_ffn: docs/design/06-software-verification.md SW-64)", ggml_op_desc(node));
+        case GGML_OP_REPEAT:
+            if (node->ne[0] == 1) {       // the MoE chain's scale (tsr_moe_probe took the one that fuses)
+                return tsr_fail(why, "op REPEAT belongs to a MoE scale chain that did not fuse into one record (the graph differs "
+                                     "from llama.cpp's build_moe_ffn: docs/design/06-software-verification.md SW-64)");
+            }
+            ok = tsr_lower_repeat(env, probe, node, out, why);
+            break;
         case GGML_OP_CONCAT:         ok = tsr_lower_concat(env, probe, node, out, why); break;
         case GGML_OP_GATED_DELTA_NET:
             if (tsr_gdn_is_replay(node)) {
@@ -2414,6 +2490,9 @@ bool tsr_lower_m7(const tsr_build_env & env, bool probe, const ggml_tensor * nod
     return ok && tsr_plan_ok(env, *out, why);
 }
 
+static bool tsr_ple_conv_parts_of(const ggml_tensor * mm, tsr_conv_parts * p, std::string * why);
+static bool tsr_ple_tail_ok(const ggml_tensor * mm, const ggml_tensor * cont, const ggml_tensor * silu, std::string * why);
+
 bool tsr_build_supports(const tsr_build_env & env, const ggml_tensor * op, std::string * why) {
     if (tsr_node_is_noop(op)) {
         return true;
@@ -2430,14 +2509,67 @@ bool tsr_build_supports(const tsr_build_env & env, const ggml_tensor * op, std::
     // The two nodes of an SSM_CONV group that have no record of their own (the group is the SSM_CONV's):
     // the CONCAT of the conv state with the tokens and the CPY of its last columns into the state cache.
     if (op->op == GGML_OP_CONCAT && tsr_conv_concat_ok(op, nullptr, nullptr) && tsr_conv_state_is_cache(op)) {
+        if (tsr_conv_state_is_ple(op) && op->src[0]->ne[0] + 1 != (int64_t) TSR_PLE_DCONV) {
+            return tsr_fail(why, "CONCAT of the PLE history: d_conv %lld, the PLE convolution is %u", (long long) op->src[0]->ne[0] + 1,
+                            TSR_PLE_DCONV);
+        }
         tsr_rec recs[2];
         uint32_t nr = 0;
         return tsr_lower_conv_window(env, true, op, recs, &nr, why);
     }
-    if (op->op == GGML_OP_CPY && tsr_conv_state_cpy_ok(op, nullptr)) {
-        return (tsr_kind_in_image(env.kinds, opl::K_SSM_CONV) && !tsr_foreign_buffer(env, op)) ||
-               tsr_fail(why, "conv state CPY: SSM_CONV is not in the booted image (%s) or the cache is not in Tesseract memory",
-                        env.image.c_str());
+    // The state CPY of a conv group (SW-120): the device takes it only when its CONCAT is a window the group's records fill (the state
+    // is a recurrent cache, d_conv and C in the record's range), so the CPY is never left to run on a window that no record wrote.
+    if (op->op == GGML_OP_CPY) {
+        const ggml_tensor * c = nullptr;
+        if (tsr_conv_state_cpy_ok(op, &c)) {
+            if (!tsr_conv_state_is_cache(c) || c->src[0]->ne[0] + 1 > (int64_t) opl::sconv::D_CONV_MAX || (c->ne[1] & 15) != 0 ||
+                (tsr_conv_state_is_ple(c) && c->src[0]->ne[0] + 1 != (int64_t) TSR_PLE_DCONV)) {
+                return tsr_fail(why, "conv state CPY: its CONCAT is not the window of a conv group the device runs (d_conv %lld, at most %u; "
+                                     "C %lld, a multiple of 16)", (long long) c->src[0]->ne[0] + 1, (unsigned) opl::sconv::D_CONV_MAX,
+                                (long long) c->ne[1]);
+            }
+            return (tsr_kind_in_image(env.kinds, opl::K_SSM_CONV) && !tsr_foreign_buffer(env, op)) ||
+                   tsr_fail(why, "conv state CPY: SSM_CONV is not in the booted image (%s) or the cache is not in Tesseract memory",
+                            env.image.c_str());
+        }
+    }
+    // The PLE convolution (SW-120): its MUL_MAT is the group's anchor, its IM2COL and CONT have no record.
+    if (op->op == GGML_OP_MUL_MAT && tsr_is_ple_conv_weight(op->src[0])) {
+        const ggml_tensor * x = op->src[1];
+        if (x != nullptr && x->op == GGML_OP_NONE && x->buffer == nullptr && (x->flags & GGML_TENSOR_FLAG_INPUT) == 0) {
+            // llama.cpp's placement probe of the weight (weight_buft_supported): the MUL_MAT of the weight and an F32 leaf [4, 512, C]
+            return (x->type == GGML_TYPE_F32 && x->ne[0] == op->src[0]->ne[0] && x->ne[2] == op->src[0]->ne[2] &&
+                    tsr_kind_in_image(env.kinds, opl::K_SSM_CONV) && tsr_kind_in_image(env.kinds, opl::K_CPY)) ||
+                   tsr_fail(why, "PLE convolution weight: SSM_CONV or CPY is not in the booted image (%s)", env.image.c_str());
+        }
+        tsr_rec r, hop;
+        bool hopped = false;
+        return tsr_lower_ple_conv(env, true, op, nullptr, nullptr, nullptr, &r, &hop, &hopped, why);
+    }
+    if (op->op == GGML_OP_IM2COL || (op->op == GGML_OP_CONT && op->src[0] != nullptr && op->src[0]->op == GGML_OP_PERMUTE &&
+                                      op->src[0]->src[0] != nullptr && tsr_is_ple_conv_weight(op->src[0]->src[0]->src[0]))) {
+        // the IM2COL: the one the PLE convolution's MUL_MAT reads, over the window of a recurrent cache; the CONT: the result of that MUL_MAT
+        const ggml_tensor * mm = nullptr;
+        tsr_conv_parts p;
+        if (op->op == GGML_OP_CONT) {
+            mm = op->src[0]->src[0];
+            tsr_rec r, hop;
+            bool hopped = false;
+            return tsr_ple_tail_ok(mm, op, nullptr, why) && tsr_lower_ple_conv(env, true, mm, nullptr, nullptr, nullptr, &r, &hop, &hopped, why);
+        }
+        const ggml_tensor * pad = op->src[1];
+        const ggml_tensor * concat = pad != nullptr && pad->op == GGML_OP_RESHAPE ? pad->src[0] : nullptr;
+        int32_t ip[7];
+        memcpy(ip, op->op_params, sizeof(ip));
+        if (concat == nullptr || !tsr_conv_concat_ok(concat, &p, nullptr) || !tsr_conv_state_is_cache(concat) || p.dc != TSR_PLE_DCONV ||
+            ip[0] != 1 || ip[1] != 0 || ip[2] != 0 || ip[3] != 0 || ip[4] != TSR_PLE_DIL || ip[5] != 0 || ip[6] != 0 ||
+            op->type != GGML_TYPE_F32 || op->src[0] == nullptr || op->src[0]->ne[0] != TSR_PLE_KERN || op->src[0]->ne[1] != 1) {
+            return tsr_fail(why, "IM2COL is not the dilated 1-D window of the PLE convolution (%d taps at dilation %d over a recurrent cache)",
+                            (int) TSR_PLE_KERN, (int) TSR_PLE_DIL);
+        }
+        tsr_rec recs[2];
+        uint32_t nr = 0;
+        return tsr_lower_conv_window(env, true, concat, recs, &nr, why);
     }
     // llama.cpp asks, before it places an SSM_CONV weight, whether the device runs ggml_ssm_conv(conv_x, w) on a
     // plain F32 [d_conv - 1 + 512, C, 3] input (llama-model-loader.cpp weight_buft_supported). A graph's SSM_CONV
@@ -3089,15 +3221,142 @@ static bool tsr_gdn_state_group(const tsr_build_env & env, const ggml_cgraph * c
 }
 
 
+// ---------------------------------------------------------------------------------------------
+// The PLE convolution (SW-120, tsr-build.h)
+// ---------------------------------------------------------------------------------------------
+bool tsr_is_ple_conv_weight(const ggml_tensor * w) {
+    return w != nullptr && (w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F32) && strstr(w->name, "ple_conv1d") != nullptr &&
+           w->ne[0] == TSR_PLE_KERN && w->ne[1] == 1 && w->ne[2] > 0 && (w->ne[2] & 15) == 0 && w->ne[3] == 1 && ggml_is_contiguous(w);
+}
+
+// The chain of build_ple's convolution, from its MUL_MAT up (shapes: the window [9 + T, C, n_seqs] as [9 + T, 1, C n_seqs], the IM2COL
+// [4, T, C n_seqs] as [4, T, C, n_seqs], the product [1, T, C, n_seqs]).
+static bool tsr_ple_conv_parts_of(const ggml_tensor * mm, tsr_conv_parts * p, std::string * why) {
+    if (mm == nullptr || mm->op != GGML_OP_MUL_MAT || !tsr_is_ple_conv_weight(mm->src[0]) || mm->type != GGML_TYPE_F32 ||
+        mm->src[2] != nullptr || mm->src[3] != nullptr) {
+        return tsr_fail(why, "not the MUL_MAT of the PLE convolution");
+    }
+    const ggml_tensor * w = mm->src[0], * x4 = mm->src[1];
+    const ggml_tensor * im = x4 != nullptr && x4->op == GGML_OP_RESHAPE ? x4->src[0] : nullptr;
+    if (im == nullptr || im->op != GGML_OP_IM2COL || im->type != GGML_TYPE_F32 || im->src[0] == nullptr || im->src[1] == nullptr) {
+        return tsr_fail(why, "PLE convolution: the MUL_MAT does not read a RESHAPE of an IM2COL");
+    }
+    int32_t ip[7];
+    memcpy(ip, im->op_params, sizeof(ip));
+    const ggml_tensor * kshape = im->src[0], * pad = im->src[1];
+    if (ip[0] != 1 || ip[1] != 0 || ip[2] != 0 || ip[3] != 0 || ip[4] != TSR_PLE_DIL || ip[5] != 0 || ip[6] != 0 ||
+        kshape->ne[0] != TSR_PLE_KERN || kshape->ne[1] != 1) {
+        return tsr_fail(why, "PLE convolution: the IM2COL is not 1-D, stride 1, no padding, %d taps at dilation %d", (int) TSR_PLE_KERN,
+                        (int) TSR_PLE_DIL);
+    }
+    const ggml_tensor * concat = pad->op == GGML_OP_RESHAPE ? pad->src[0] : nullptr;
+    tsr_conv_parts q;
+    if (concat == nullptr || !tsr_conv_concat_ok(concat, &q, why)) {
+        return tsr_fail(why, "PLE convolution: the IM2COL does not read a RESHAPE of the CONCAT of the history and the tokens");
+    }
+    const int64_t C = q.C, T = q.T, ns = q.ns;
+    if (q.dc != TSR_PLE_DCONV || q.dc > opl::sconv::D_CONV_MAX || (C & 15) != 0 || w->ne[2] != C || pad->ne[0] != concat->ne[0] ||
+        pad->ne[1] != 1 || pad->ne[2] != C * ns || pad->ne[3] != 1 || im->ne[0] != TSR_PLE_KERN || im->ne[1] != T || im->ne[2] != C * ns ||
+        im->ne[3] != 1 || x4->ne[0] != TSR_PLE_KERN || x4->ne[1] != T || x4->ne[2] != C || x4->ne[3] != ns || mm->ne[0] != 1 ||
+        mm->ne[1] != T || mm->ne[2] != C || mm->ne[3] != ns || !ggml_is_contiguous(mm)) {
+        return tsr_fail(why, "PLE convolution shape: d_conv %u (%u), C %lld (a multiple of 16), T %lld, n_seqs %lld", q.dc, TSR_PLE_DCONV,
+                        (long long) C, (long long) T, (long long) ns);
+    }
+    *p = q;
+    p->w = w;
+    p->ple = true;
+    p->im2col = im;
+    return true;
+}
+
+// build_ple's tail after the MUL_MAT: PERMUTE(2, 1, 0, 3), CONT [C, T, 1, n_seqs], then RESHAPE and SILU of the same values.
+static bool tsr_ple_tail_ok(const ggml_tensor * mm, const ggml_tensor * cont, const ggml_tensor * silu, std::string * why) {
+    if (cont == nullptr || cont->op != GGML_OP_CONT || cont->type != GGML_TYPE_F32 || cont->src[0] == nullptr ||
+        cont->src[0]->op != GGML_OP_PERMUTE || cont->src[0]->src[0] != mm || cont->view_src != nullptr || !ggml_is_contiguous(cont) ||
+        cont->ne[0] != mm->ne[2] || cont->ne[1] != mm->ne[1] || cont->ne[2] != 1 || cont->ne[3] != mm->ne[3]) {
+        return tsr_fail(why, "PLE convolution: the MUL_MAT's result is not permuted into a CONT of [C, T, 1, n_seqs]");
+    }
+    if (silu != nullptr) {
+        const ggml_tensor * v = silu->src[0];
+        if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || silu->type != GGML_TYPE_F32 || v == nullptr ||
+            v->op != GGML_OP_RESHAPE || v->src[0] != cont || ggml_nelements(silu) != ggml_nelements(cont) || silu->view_src != nullptr ||
+            !ggml_is_contiguous(silu)) {
+            return tsr_fail(why, "PLE convolution: not a SILU of the CONT's values");
+        }
+    }
+    return true;
+}
+
+bool tsr_lower_ple_conv(const tsr_build_env & env, bool probe, const ggml_tensor * mm, const ggml_tensor * cont, const ggml_tensor * silu,
+                        const ggml_tensor * cpy, tsr_rec * r, tsr_rec * hop, bool * hopped, std::string * why,
+                        const std::vector<const ggml_tensor *> * slots) {
+    *hopped = false;
+    tsr_conv_parts p;
+    if (!tsr_ple_conv_parts_of(mm, &p, why)) {
+        return false;
+    }
+    if (!tsr_kind_in_image(env.kinds, opl::K_SSM_CONV) || !tsr_kind_in_image(env.kinds, opl::K_CPY)) {
+        return tsr_fail(why, "PLE convolution: SSM_CONV or CPY is not in the booted image (%s)", env.image.c_str());
+    }
+    const uint32_t Lc = p.C / 16u;
+    const uint64_t rows = (uint64_t) p.T * p.ns;
+    tsr_rows Y;                                        // where the result is wanted
+    const ggml_tensor * tail = nullptr;
+    if (probe) {
+        Y.h = 0;
+        Y.rows = rows;
+        Y.stride = Lc;
+        Y.elems = p.C;
+    } else {
+        if (!tsr_ple_tail_ok(mm, cont, silu, why)) {
+            return false;
+        }
+        tail = silu != nullptr ? silu : cont;
+        if (!tsr_out_rows(env, false, tail, "result", &Y, why)) {
+            return false;
+        }
+        if (Y.rows != rows || (rows > 1 && Y.stride < Lc)) {
+            return tsr_fail(why, "PLE convolution: the result rows are not a single run of T·n_seqs rows");
+        }
+    }
+    // ggml-alloc frees the window after the IM2COL that reads it, so the result tensor may lie over it: then through the scratch
+    tsr_rows D = Y;
+    if (!probe && (env.ple_hop || tsr_vr_overlap(tsr_bytes_of(p.concat), tsr_bytes_of(tail)))) {
+        const uint64_t bytes = rows * Lc * TSR_LINE_BYTES;
+        tsr_tloc sc;
+        if (!env.scratch || !env.scratch(bytes, &sc) || sc.off % TSR_BEAT_BYTES != 0 ||
+            (sc.off / TSR_BEAT_BYTES) + rows * Lc > 0x0FFFFFFFull) {
+            return tsr_fail(why, "PLE convolution: its result overlaps the window, and there is no device scratch of %llu KiB",
+                            (unsigned long long) (bytes / 1024));
+        }
+        D.h = tsr_dram_handle(sc.ch, sc.off);
+        D.stride = Lc;
+        *hopped = true;
+        hop->kind = opl::K_CPY;
+        hop->n_args = opl::cpy::NARGS;
+        const opl::cpy_args w{ Y.h, Y.stride, D.h, Lc, Lc, (uint32_t) rows };
+        opl::put_args(w, hop->args);
+        if (!tsr_plan_ok(env, *hop, why)) {
+            return false;
+        }
+    }
+    *r = tsr_rec();
+    if (!tsr_conv_group_record(env, probe, p, nullptr, &D, silu != nullptr, cpy, r, why, slots)) {
+        return false;
+    }
+    return tsr_plan_ok(env, *r, why);
+}
+
 // The SSM_CONV group of node i by the structure of the graph alone (tsr-build.h): its CONCAT (earlier), the state CPYs (one for
 // the final state or, with rollback snapshots, one per slot; all before the SSM_CONV, all reading views of the CONCAT, which
 // has no other reader) and the SILU that follows it (the SSM_CONV's only user), if there is one.
 bool tsr_conv_group_shape(const ggml_cgraph * cg, int i, tsr_conv_shape * out) {
     const int n = cg->n_nodes;
     const ggml_tensor * node = cg->nodes[i];
-    if (node->op != GGML_OP_SSM_CONV) return false;
+    const bool ple = node->op == GGML_OP_MUL_MAT && tsr_is_ple_conv_weight(node->src[0]);     // SW-120: the anchor is its MUL_MAT
+    if (node->op != GGML_OP_SSM_CONV && !ple) return false;
     tsr_conv_parts p;
-    if (!tsr_conv_parts_of(node, &p, nullptr)) {
+    if (!(ple ? tsr_ple_conv_parts_of(node, &p, nullptr) : tsr_conv_parts_of(node, &p, nullptr))) {
         return false;
     }
     if (p.replay) {
@@ -3150,6 +3409,56 @@ bool tsr_conv_group_shape(const ggml_cgraph * cg, int i, tsr_conv_shape * out) {
     if (!cpys_ok) {
         return false;
     }
+    if (ple) {
+        // IM2COL (between the CONCAT and the MUL_MAT), then PERMUTE, CONT, RESHAPE, SILU after the MUL_MAT. The window the record reads
+        // is dead for ggml-alloc after the IM2COL: the nodes from there to the last of the group must be the group's own
+        int iim = -1, iperm = -1, icont = -1, ires = -1, isilu = -1;
+        for (int j = ic + 1; j < i && ic >= 0; ++j) {
+            if (cg->nodes[j] == p.im2col) iim = j;
+        }
+        for (int j = i + 1; j < n; ++j) {
+            const ggml_tensor * u = cg->nodes[j];
+            if (iperm < 0 && u->op == GGML_OP_PERMUTE && u->src[0] == node) {
+                iperm = j;
+            } else if (iperm >= 0 && icont < 0 && u->op == GGML_OP_CONT && u->src[0] == cg->nodes[iperm]) {
+                icont = j;
+                break;
+            }
+        }
+        if (iim < 0 || icont < 0 || ggml_node_get_use_count(cg, i) != 1 || ggml_node_get_use_count(cg, iperm) != 1 ||
+            (cg->nodes[icont]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !tsr_ple_tail_ok(node, cg->nodes[icont], nullptr, nullptr)) {
+            return false;
+        }
+        if (ggml_node_get_use_count(cg, icont) == 1) {
+            for (int j = icont + 1; j < n && isilu < 0; ++j) {
+                const ggml_tensor * u = cg->nodes[j];
+                if (ires < 0 && u->op == GGML_OP_RESHAPE && u->src[0] == cg->nodes[icont]) {
+                    ires = j;
+                } else if (ires >= 0 && u->op == GGML_OP_UNARY && ggml_get_unary_op(u) == GGML_UNARY_OP_SILU && u->src[0] == cg->nodes[ires] &&
+                           ggml_node_get_use_count(cg, ires) == 1 && (u->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+                           tsr_ple_tail_ok(node, cg->nodes[icont], u, nullptr)) {
+                    isilu = j;
+                }
+            }
+        }
+        const int last = isilu >= 0 ? isilu : icont;
+        for (int j = iim + 1; j <= last; ++j) {
+            const ggml_tensor * u = cg->nodes[j];
+            if (j == i || j == iperm || j == icont || j == ires || j == isilu || (u->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+                tsr_node_is_noop(u)) {
+                continue;
+            }
+            return false;
+        }
+        out->concat = ic;
+        out->cpy = icpy;
+        out->cpys = cpys;
+        out->silu = isilu;
+        out->im2col = iim;
+        out->ple_cont = icont;
+        out->ple = true;
+        return true;
+    }
     if (ggml_node_has_n_uses(cg, i, 1)) {
         const int k = tsr_fusion_user(cg, i);
         const ggml_tensor * u = k >= 0 ? cg->nodes[k] : nullptr;
@@ -3183,9 +3492,13 @@ tsr_fusion tsr_build_fusion(const tsr_build_env & env, const ggml_cgraph * cg) {
     f.conv_cpys.assign((size_t) n, {});
     f.conv_silu.assign(n, -1);
     f.conv_cont.assign(n, -1);
-    for (int i = 0; i < n; ++i) {            // SSM_CONV groups (tsr_lower_conv_group)
+    f.conv_ple_im2col.assign(n, -1);
+    f.conv_ple_cont.assign(n, -1);
+    for (int i = 0; i < n; ++i) {            // SSM_CONV groups (tsr_lower_conv_group), the PLE convolution's (tsr_lower_ple_conv)
         const ggml_tensor * node = cg->nodes[i];
-        if (node->op != GGML_OP_SSM_CONV || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || !tsr_kind_in_image(env.kinds, opl::K_SSM_CONV)) {
+        const bool ple_anchor = node->op == GGML_OP_MUL_MAT && tsr_is_ple_conv_weight(node->src[0]);
+        if ((node->op != GGML_OP_SSM_CONV && !ple_anchor) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+            !tsr_kind_in_image(env.kinds, opl::K_SSM_CONV)) {
             continue;
         }
         tsr_conv_shape cs;
@@ -3222,7 +3535,13 @@ tsr_fusion tsr_build_fusion(const tsr_build_env & env, const ggml_cgraph * cg) {
             }
         }
         if (clash) continue;
-        if (isilu >= 0 && !(f.into[isilu] < 0 && tsr_can_hoist(cg, i, isilu, nullptr, cg->nodes[isilu]))) {
+        if (cs.ple) {
+            // the SILU stays where it is: the record writes its tensor directly unless it lies over the window (tsr_lower_ple_conv)
+            f.conv_ple_im2col[i] = cs.im2col;
+            f.conv_ple_cont[i] = cs.ple_cont;
+            f.into[cs.im2col] = i;
+            f.into[cs.ple_cont] = i;
+        } else if (isilu >= 0 && !(f.into[isilu] < 0 && tsr_can_hoist(cg, i, isilu, nullptr, cg->nodes[isilu]))) {
             isilu = -1;
         }
         f.conv_concat[i] = ic;
@@ -3262,7 +3581,7 @@ tsr_fusion tsr_build_fusion(const tsr_build_env & env, const ggml_cgraph * cg) {
     }
     for (int i = 0; i < n; ++i) {
         const ggml_tensor * node = cg->nodes[i];
-        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || f.into[i] >= 0 ||
+        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || f.into[i] >= 0 || f.conv_concat[i] >= 0 ||
             (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_RMS_NORM) || !ggml_node_has_n_uses(cg, i, 1)) {
             continue;
         }

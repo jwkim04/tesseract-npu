@@ -262,6 +262,10 @@ struct tsr_tensor_rec {
     // values, the layout of the SSM_CONV kind; taps = d_conv, 0 for every other tensor. The upload is staged whole
     // (staging / have / complete as for a device-format weight) and converted when complete.
     uint32_t taps = 0;
+    // SW-120: the taps of the PLE convolution, [4, 1, C] F32 or BF16 in ggml's bytes; the device holds the SSM_CONV kernel's
+    // d_conv = 10 rows of C values, row 3 k the weight's tap k and the rest zero (taps_bytes bytes, more than the tensor's)
+    bool     taps_ple = false;
+    size_t   taps_bytes = 0;
 };
 
 enum class tsr_bmode : uint8_t { UNDECIDED, LINEAR, PLACED, HOSTED,
@@ -1067,8 +1071,8 @@ static bool tsr_rec_is_devweight_shape(const tsr_device * d, const tsr_tensor_re
     if (!tsr_type_loadable(r.type)) {
         return false;
     }
-    if (r.ne[1] == 1 && !ggml_is_quantized(r.type)) {
-        return false;   // 1D float vector (norm weight, bias): stays raw (spec: 1D -> AUX)
+    if (r.ne[1] < 16 && !ggml_is_quantized(r.type)) {
+        return false;   // a float vector or a short gain table (norm weight, bias, the [n_embd, hc] grouped-norm gamma): stays raw (spec: 1D -> AUX, SW-117)
     }
     if (r.nb[1] != ggml_row_size(r.type, r.ne[0])) {
         return false;
@@ -1077,6 +1081,7 @@ static bool tsr_rec_is_devweight_shape(const tsr_device * d, const tsr_tensor_re
 }
 
 static bool tsr_rec_is_conv_taps(const tsr_tensor_rec & r);
+static bool tsr_rec_is_ple_taps(const tsr_tensor_rec & r);
 
 // SW-88: into how many row blocks a matrix of N x K is stored so that a MUL_MAT of T_MAX tokens is one tile of the planner
 // (the tokens' x, QA and y fit half the ring: plan.hpp mm_plan), 1 when it is already or no block count 2, 4 or 8 does it
@@ -1135,7 +1140,9 @@ static void tsr_place(tsr_device * d, tsr_tensor_rec & r) {
                 r.w_off, tsr_mib(r.ch_bytes), d->cfg.num_ch, tsr_type_is_native(r.type) ? "" : " (converted)");
         return;
     }
-    const uint64_t size = tsr_pad(std::max<size_t>(r.nbytes, 1), TSR_TENSOR_ALIGN);
+    r.taps_ple = tsr_rec_is_ple_taps(r);
+    r.taps_bytes = r.taps_ple ? (size_t) TSR_PLE_DCONV * (size_t) r.ne[2] * 4 : r.nbytes;
+    const uint64_t size = tsr_pad(std::max<size_t>(r.taps_bytes, 1), TSR_TENSOR_ALIGN);
     if (d->aux.alloc(size, &r.raw_off)) {
         r.raw_region = tsr_raw_region::AUX;
     } else if (tsr_heap_alloc(d, size, &r.raw_off)) {
@@ -1145,10 +1152,10 @@ static void tsr_place(tsr_device * d, tsr_tensor_rec & r) {
     }
     r.kind = tsr_kind::RAW;
     tsr_mon_note_mem(d);
-    r.taps = tsr_rec_is_conv_taps(r) ? (uint32_t) r.ne[0] : 0u;
+    r.taps = r.taps_ple ? TSR_PLE_DCONV : tsr_rec_is_conv_taps(r) ? (uint32_t) r.ne[0] : 0u;
     TSR_DBG(1, "raw    %-28s %-6s [%lld,%lld,%lld,%lld] -> %s ch0+0x%09" PRIx64 " (%zu B)%s\n",
             r.name.c_str(), ggml_type_name(r.type), (long long) r.ne[0], (long long) r.ne[1], (long long) r.ne[2],
-            (long long) r.ne[3], r.raw_region == tsr_raw_region::AUX ? "AUX" : "HEAP", r.raw_off, r.nbytes,
+            (long long) r.ne[3], r.raw_region == tsr_raw_region::AUX ? "AUX" : "HEAP", r.raw_off, r.taps_bytes,
             r.taps != 0 ? " (convolution taps, stored as tap rows)" : "");
 }
 
@@ -1168,8 +1175,35 @@ static bool tsr_rec_is_conv_taps(const tsr_tensor_rec & r) {
            r.nb[0] == 4 && (uint64_t) r.nb[1] == 4 * (uint64_t) r.ne[0];
 }
 
-// ggml tap-fastest rows <-> tap rows (dev[w * C + c] = raw[c * d_conv + w])
+// SW-120: the weight of the PLE convolution ([4, 1, C], tap fastest, F32 or BF16) as the SSM_CONV kernel's taps of d_conv 10
+static bool tsr_rec_is_ple_taps(const tsr_tensor_rec & r) {
+    return (r.type == GGML_TYPE_F32 || r.type == GGML_TYPE_BF16) && r.name.find("ple_conv1d") != std::string::npos &&
+           r.ne[0] == TSR_PLE_KERN && r.ne[1] == 1 && r.ne[2] > 0 && r.ne[2] % 16 == 0 && r.ne[3] == 1 &&
+           r.nb[0] == ggml_type_size(r.type) && (uint64_t) r.nb[1] == (uint64_t) TSR_PLE_KERN * ggml_type_size(r.type) &&
+           (uint64_t) r.nb[2] == (uint64_t) TSR_PLE_KERN * ggml_type_size(r.type);
+}
+
+// ggml tap-fastest rows <-> tap rows (dev[w * C + c] = raw[c * d_conv + w]); the PLE weight: dev[3 k * C + c] = raw[c * 4 + k], F32,
+// the other rows zero (BF16 -> F32 is exact, and back: the low 16 bits are zero)
 static void tsr_taps_to_dev(const tsr_tensor_rec & r, const uint8_t * raw, uint8_t * dev) {
+    if (r.taps_ple) {
+        const size_t C = (size_t) r.ne[2], es = ggml_type_size(r.type);
+        memset(dev, 0, r.taps_bytes);
+        for (size_t c = 0; c < C; ++c) {
+            for (size_t k = 0; k < (size_t) TSR_PLE_KERN; ++k) {
+                uint32_t v;
+                if (r.type == GGML_TYPE_BF16) {
+                    uint16_t h;
+                    memcpy(&h, raw + es * (c * (size_t) TSR_PLE_KERN + k), 2);
+                    v = (uint32_t) h << 16;
+                } else {
+                    memcpy(&v, raw + es * (c * (size_t) TSR_PLE_KERN + k), 4);
+                }
+                memcpy(dev + 4 * ((size_t) TSR_PLE_DIL * k * C + c), &v, 4);
+            }
+        }
+        return;
+    }
     const size_t dc = (size_t) r.ne[0], C = (size_t) r.ne[1];
     for (size_t c = 0; c < C; ++c) {
         for (size_t w = 0; w < dc; ++w) {
@@ -1178,6 +1212,22 @@ static void tsr_taps_to_dev(const tsr_tensor_rec & r, const uint8_t * raw, uint8
     }
 }
 static void tsr_taps_from_dev(const tsr_tensor_rec & r, const uint8_t * dev, uint8_t * raw) {
+    if (r.taps_ple) {
+        const size_t C = (size_t) r.ne[2], es = ggml_type_size(r.type);
+        for (size_t c = 0; c < C; ++c) {
+            for (size_t k = 0; k < (size_t) TSR_PLE_KERN; ++k) {
+                uint32_t v;
+                memcpy(&v, dev + 4 * ((size_t) TSR_PLE_DIL * k * C + c), 4);
+                if (r.type == GGML_TYPE_BF16) {
+                    const uint16_t h = (uint16_t) (v >> 16);
+                    memcpy(raw + es * (c * (size_t) TSR_PLE_KERN + k), &h, 2);
+                } else {
+                    memcpy(raw + es * (c * (size_t) TSR_PLE_KERN + k), &v, 4);
+                }
+            }
+        }
+        return;
+    }
     const size_t dc = (size_t) r.ne[0], C = (size_t) r.ne[1];
     for (size_t c = 0; c < C; ++c) {
         for (size_t w = 0; w < dc; ++w) {
@@ -1186,9 +1236,9 @@ static void tsr_taps_from_dev(const tsr_tensor_rec & r, const uint8_t * dev, uin
     }
 }
 static void tsr_taps_store(tsr_device * d, tsr_tensor_rec & r, const uint8_t * raw) {
-    std::vector<uint8_t> dev(r.nbytes);
+    std::vector<uint8_t> dev(r.taps_bytes);
     tsr_taps_to_dev(r, raw, dev.data());
-    tsr_write(d, 0, r.raw_off, dev.data(), r.nbytes);
+    tsr_write(d, 0, r.raw_off, dev.data(), r.taps_bytes);
     r.complete = true;
     r.staging.clear();
     r.staging.shrink_to_fit();
@@ -1292,8 +1342,8 @@ static void tsr_rec_read(tsr_device * d, const tsr_buffer_ctx * b, tsr_tensor_re
                 }
                 return;
             } else {
-                std::vector<uint8_t> dev(r.nbytes), raw(r.nbytes);
-                tsr_read(d, 0, r.raw_off, dev.data(), r.nbytes);
+                std::vector<uint8_t> dev(r.taps_bytes), raw(r.nbytes);
+                tsr_read(d, 0, r.raw_off, dev.data(), r.taps_bytes);
                 tsr_taps_from_dev(r, dev.data(), raw.data());
                 memcpy(dst, raw.data() + rel, n);
                 return;
@@ -1601,11 +1651,12 @@ static void tsr_window_release(tsr_device * d, tsr_buffer_ctx * b) {
 // An ANY buffer whose recorded tensors are all leaf data (no op result, no input): it becomes HOSTED
 // (tsr_buf_decide); supports_op asks it ahead of the decision (tsr_probe_raw_ok).
 // llama.cpp's recurrent memory (llama-memory-recurrent.cpp) names the per-layer state tensors cache_r_l<N> (the
-// convolution state) and cache_s_l<N> (the Gated DeltaNet state). The graph reads and writes them in place
+// convolution state), cache_s_l<N> (the Gated DeltaNet state) and cache_ple_r_l<N> (qwen4exp's PLE convolution history). The graph reads and writes them in place
 // (GET_ROWS of a cell, FILL of a cell to clear it, CPY of the new state into a cell, the SSM_CONV and
 // GATED_DELTA_NET records), so a buffer that holds them is a device window, not leaf data (SW §7.10).
 static bool tsr_is_state_name(const std::string & n) {
-    return (n.compare(0, 9, "cache_r_l") == 0 || n.compare(0, 9, "cache_s_l") == 0) && n.size() > 9 && n[9] >= '0' && n[9] <= '9';
+    return ((n.compare(0, 9, "cache_r_l") == 0 || n.compare(0, 9, "cache_s_l") == 0) && n.size() > 9 && n[9] >= '0' && n[9] <= '9') ||
+           (n.compare(0, 13, "cache_ple_r_l") == 0 && n.size() > 13 && n[13] >= '0' && n[13] <= '9');   // qwen4exp's PLE history (SW-120)
 }
 
 static bool tsr_buf_leaves_only(const tsr_buffer_ctx * b, const ggml_backend_buffer * gbuf) {
@@ -1790,8 +1841,15 @@ static void tsr_msum_on_write(tsr_device * d, tsr_buffer_ctx * b, const ggml_ten
     if (m == nullptr) {
         return true;
     }
+    // A RESHAPE view of an F16 tensor (qwen4exp's QSA mask: the selection [n_kv, n_q] split into streams, SW-119, AT-24). The device
+    // makes no F16 tensor (AT-14), so the base is computed on the host or is a leaf there, and the scheduler hands the device a
+    // copy of the view, a tensor of its own that carries the view's name. Any other view stays refused: its bytes are not a mask
+    // the producer sees.
+    const bool reshape_of_f16 = m->view_src != nullptr && m->op == GGML_OP_RESHAPE && m->view_offs == 0 &&
+                                m->view_src->type == GGML_TYPE_F16 && ggml_nbytes(m) == ggml_nbytes(m->view_src);
     tsr_msum_layout L;
-    return m->view_src == nullptr && tsr_msum_layout_of(m->name, m->type == GGML_TYPE_F16, m->ne, m->nb, ggml_nbytes(m), &L) &&
+    return (m->view_src == nullptr || reshape_of_f16) &&
+           tsr_msum_layout_of(m->name, m->type == GGML_TYPE_F16, m->ne, m->nb, ggml_nbytes(m), &L) &&
            m->ne[0] == fa->src[1]->ne[1] && m->ne[1] == fa->src[0]->ne[1];
 }
 
@@ -3138,7 +3196,8 @@ static bool tsr_take_top_window(tsr_device * d, uint64_t bytes, uint32_t * ch, u
     return ok;
 }
 
-// SW-76: the scratch window of at least `bytes` bytes (env.scratch). Callers hold dev->mtx.
+// SW-76: the scratch window of at least `bytes` bytes (env.scratch: the multi-tile MOE_ROUTE, the PLE convolution's result, SW-120).
+// Callers hold dev->mtx.
 static bool tsr_scratch_window(tsr_device * d, uint64_t bytes, tsr_tloc * out) {
     if (bytes > d->scr_size) {
         const uint64_t want = tsr_pad(std::max<uint64_t>({ bytes, 2 * d->scr_size, 1ull << 20 }), 1ull << 16);
@@ -3150,7 +3209,7 @@ static bool tsr_scratch_window(tsr_device * d, uint64_t bytes, tsr_tloc * out) {
         d->scr_ch = ch;
         d->scr_off = off;
         d->scr_size = want;
-        TSR_DBG(1, "MOE_ROUTE scratch: %.2f MiB at ch%u+0x%09" PRIx64 "\n", tsr_mib(want), ch, off);
+        TSR_DBG(1, "scratch: %.2f MiB at ch%u+0x%09" PRIx64 "\n", tsr_mib(want), ch, off);
     }
     out->ch = d->scr_ch;
     out->off = d->scr_off;
@@ -3279,6 +3338,11 @@ static tsr_build_env tsr_env_of(tsr_device * d) {
         };
     }
     e.gdn_cell = tsr_gdn_cell_on();
+    static const bool ple_hop = [] {
+        const char * v = getenv("TSR_PLE_CONV_HOP");
+        return v != nullptr && atoi(v) != 0;
+    }();
+    e.ple_hop = ple_hop;
     return e;
 }
 
@@ -3765,7 +3829,8 @@ static void tsr_prof_finish_plan(tsr_gctx & g, const ggml_cgraph * cg, const std
         switch (cg->nodes[kv.first]->op) {
             case GGML_OP_SOFT_MAX:         gr.kind = "MOE_ROUTE"; break;
             case GGML_OP_MUL_MAT_ID:       gr.kind = "MOE_SCALE"; break;
-            case GGML_OP_MUL_MAT:          gr.kind = tanh_m ? "MM_SOFTCAP" : scale_m ? "MM_SCALE" : "MM_ADD"; break;
+            case GGML_OP_MUL_MAT:          gr.kind = tsr_is_ple_conv_weight(cg->nodes[kv.first]->src[0]) ? "SSM_CONV" :
+                                                       tanh_m ? "MM_SOFTCAP" : scale_m ? "MM_SCALE" : "MM_ADD"; break;
             case GGML_OP_RMS_NORM:         gr.kind = "RMS_MUL"; break;
             case GGML_OP_SSM_CONV:         gr.kind = "SSM_CONV"; break;
             case GGML_OP_GATED_DELTA_NET:  gr.kind = "GDN_CELL"; break;
@@ -3809,6 +3874,12 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
             absorbed[g.fusion.conv_silu[i]] = 1;
             host_of[g.fusion.conv_silu[i]] = i;
         }
+        if (g.fusion.conv_ple_cont[i] >= 0) {        // SW-120: the IM2COL and the CONT of the PLE convolution have no record
+            absorbed[(size_t) g.fusion.conv_ple_im2col[i]] = 1;
+            host_of[(size_t) g.fusion.conv_ple_im2col[i]] = i;
+            absorbed[(size_t) g.fusion.conv_ple_cont[i]] = 1;
+            host_of[(size_t) g.fusion.conv_ple_cont[i]] = i;
+        }
         if (g.fusion.conv_concat[i] >= 0) {
             window_of[g.fusion.conv_concat[i]] = i;
             for (int32_t k : g.fusion.conv_cpys[(size_t) i]) {
@@ -3842,6 +3913,9 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
     }
     std::sort(a_pending.begin(), a_pending.end());
     size_t a_next = 0;
+    // SW-120: the CPY of a PLE convolution whose record wrote the device scratch: at the group's last node
+    struct ple_hop_rec { tsr_rec rec; std::string name; };
+    std::map<int, ple_hop_rec> ple_hop;
     const auto lower_replay = [&](int gi) {
         const tsr_gdn_cell & gc = g.fusion.gdn_cell[(size_t) gi];
         tsr_gdn_replay_recs rr;
@@ -3908,10 +3982,57 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
             TSR_DBG(1, "%-11s %-32s (window)\n", tsr_kind_name(recs[0].kind), node->name);
             continue;
         }
+        const auto hop_it = ple_hop.find(i);
+        if (hop_it != ple_hop.end()) {
+            tsr_seg_add_rec(d, seg, hop_it->second.rec, hop_it->second.name, tsr_written_buf(d, node), false);
+            TSR_DBG(1, "%-11s %-32s\n", tsr_kind_name(hop_it->second.rec.kind), hop_it->second.name.c_str());
+            tsr_dump_node(d, seg, node);
+            continue;
+        }
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || tsr_node_is_noop(node) || absorbed[i]) {
             continue;                        // pass 1 (and the second node of a fused pair)
         }
         if (ggml_is_empty(node)) {
+            continue;
+        }
+        if (node->op == GGML_OP_MUL_MAT && g.fusion.conv_ple_cont[i] >= 0) {
+            // SW-120: the PLE convolution, the SSM_CONV record of d_conv 10 on the window the CONCAT's records filled; the IM2COL and
+            // the CONT have no record, the state CPY and the SILU are in it
+            tsr_rec r, hop;
+            bool hopped = false;
+            std::string why;
+            const ggml_tensor * cont = cgraph->nodes[g.fusion.conv_ple_cont[i]];
+            const ggml_tensor * silu = g.fusion.conv_silu[i] >= 0 ? cgraph->nodes[g.fusion.conv_silu[i]] : nullptr;
+            const ggml_tensor * cpy = g.fusion.conv_cpy[i] >= 0 ? cgraph->nodes[g.fusion.conv_cpy[i]] : nullptr;
+            std::vector<const ggml_tensor *> slots;
+            for (int32_t k : g.fusion.conv_cpys[(size_t) i]) {
+                slots.push_back(cgraph->nodes[(size_t) k]);
+            }
+            if (cpy == nullptr || !tsr_lower_ple_conv(g.env, false, node, cont, silu, cpy, &r, &hop, &hopped, &why, &slots)) {
+                GGML_ABORT("tesseract: the PLE convolution at '%s' reached graph_compute but cannot run on the device: %s", node->name,
+                           cpy == nullptr ? "its CONCAT / state CPY group was not found in the graph" : why.c_str());
+            }
+            const ggml_tensor * tail = silu != nullptr ? silu : cont;
+            const int itail = silu != nullptr ? g.fusion.conv_silu[i] : g.fusion.conv_ple_cont[i];
+            const std::string name = std::string(node->name) + " (PLE conv)" + (silu != nullptr ? " + SILU" : "");
+            tsr_seg_add_rec(d, seg, r, name, hopped ? nullptr : tsr_written_buf(d, tail), true);
+            for (tsr_rec & more : r.more) {
+                tsr_seg_add_rec(d, seg, more, name + " (state snapshot)", nullptr, false);
+            }
+            for (const ggml_tensor * sc : slots) {
+                if (sc->view_src != nullptr) {
+                    if (tsr_buffer_ctx * sb = tsr_written_buf(d, sc)) {
+                        seg.written.insert(sb);
+                    }
+                }
+            }
+            if (hopped) {
+                ple_hop[itail] = { hop, name + " (result)" };
+            }
+            TSR_DBG(1, "%-11s %-32s%s\n", tsr_kind_name(r.kind), name.c_str(), hopped ? " (through the scratch)" : "");
+            if (!hopped) {
+                tsr_dump_node(d, seg, tail);
+            }
             continue;
         }
         if (node->op == GGML_OP_SSM_CONV) {
@@ -4591,7 +4712,10 @@ static bool tsr_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) 
         case GGML_OP_TRANSPOSE:
             return true;
         case GGML_OP_MUL_MAT:
-            break;
+            if (!tsr_is_ple_conv_weight(op->src[0])) {
+                break;
+            }
+            [[fallthrough]];       // the PLE convolution's MUL_MAT is the anchor of a group of the builder (SW-120)
         default: {
             std::lock_guard<std::mutex> lock(d->mtx);
             if (!tsr_dev_open_locked(d)) {
@@ -4615,6 +4739,9 @@ static bool tsr_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) 
                                        "R10); keep the cache on the CPU (-nkvo) or disable context shift\n",
                                        ggml_op_desc(op), op->name);
                     });
+                } else if (op->op == GGML_OP_SET_ROWS && base != op && base->buffer != nullptr && base->buffer->size == 0) {
+                    // llama.cpp asks before it places a cache (the indexer cache of a k-pool model: can the device scatter into the
+                    // pooled half of a row, SW-121): a probe in a buffer of no bytes, not a graph that failed
                 } else if (op->op == GGML_OP_SET_ROWS && base != op && tsr_kv_probe_tensor(d, base, &kvs, false)) {
                     // a SET_ROWS into a device KV cache must run here (the scheduler stops on the
                     // pre-allocated tensor otherwise): name the cause first, e.g. several sequence streams

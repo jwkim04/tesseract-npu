@@ -22,6 +22,9 @@ graph   one tiny-model graph test (ggml_tesseract_graph_qwen_tiny, _gemma_tiny, 
         The device run takes no TSR_KINDS from the caller: the tests check the full kind set.
         --launches-per-decode N (default 1): a model whose decode graph has N device splits (CPU islands between them) makes
         N launches per single-token decode, and its decode graphs must have exactly N device splits.
+        --no-floor: a model whose graph reads token ids beyond the embedding (qwen4exp's PLE n-gram hash) has no valid floor (the
+        embedding path computes another input); steps 3's floors and embd identity check are left out and the bound is the absolute
+        --min-kl.
 selftest
         check_graph_log on synthetic logs: with --launches-per-decode N a decode with N launches and N device splits passes and one
         with another count fails (ggml_tesseract_m7_tests_selftest).
@@ -39,6 +42,9 @@ defer   MUL_MAT deferral (SW-92, SW-94; ggml_tesseract_defer_*): klcheck generat
         --expect-identical`: the same tokens, the same logits), launch for launch (the same launch count), the default run must
         have launched at least --min-pairs MUL_MAT_BEGIN / MUL_MAT_END pairs (TSR_STATS' records per kind) and the TSR_MM_DEFER=0
         run none.
+knob    a host lowering choice that must not change a bit (ggml_tesseract_qwen4_ple_hop_tiny): klcheck generates on the device with the
+        default, then replays the same tokens with --env NAME=VALUE set (TSR_DEBUG=1); the logits must be bit-identical and the log of
+        the second run must show the choice (--expect-log REGEX, at least once) while the first run's does not.
 pivot   Tesseract Pivot, the graph scheduler (docs/design/07-graph-scheduler.md; ggml_tesseract_pivot_*): klcheck generates the same tokens on
         the device twice, with the pass on (the default) and with TSR_PIVOT=0; the two runs must be bit-identical (the same tokens, the
         same logits) with the same launches, the same records but for the MUL_MAT_BEGIN / MUL_MAT_END split, a replay of the recorded
@@ -325,6 +331,21 @@ def cmd_graph(a: argparse.Namespace) -> int:
 
     # KL against the CPU backend (klcheck all's phases 2-5 on the device tokens)
     rc_cpu = run([kl, "run", "--device", "cpu", "--tokens", dev, "--out", cpu] + common, quiet=True)
+    if a.no_floor:
+        # A model whose graph reads token ids beyond the embedding (qwen4exp's PLE n-gram hash) computes another input from an embedding
+        # row than from the token: the 1-ulp floors, which feed embeddings, would measure that change and not the nudge (their KL is
+        # orders above any device error, docs/klcheck.md). The bound is the absolute one: mean KL <= --min-kl (a measurement, tiny.cmake).
+        if rc_cpu:
+            print(f"m7_tests: FAIL: the CPU run failed ({rc_cpu})")
+            return 1
+        rc_cmp = run([kl, "compare", "--ref", cpu, "--dev", dev, "--json", str(out / "report.json"), "--min-top1", str(a.min_top1)])
+        mean_kl = json.loads((out / "report.json").read_text())["summary"]["dev"]["kl_mean"]
+        kl_ok = a.min_kl > 0 and mean_kl <= a.min_kl
+        print(f"criterion: mean KL {mean_kl:.4e} <= {a.min_kl:.4e} (--min-kl, no floor): {'ok' if kl_ok else 'FAIL'}")
+        ok = structure_ok and rc_cmp == 0 and kl_ok
+        print(f"m7_tests: {'PASS' if ok else 'FAIL'}: structure {'ok' if structure_ok else 'FAIL'}, "
+              f"KL {'ok' if rc_cmp == 0 and kl_ok else 'FAIL'} (files in {out})")
+        return 0 if ok else 1
     rc_floor = 0
     for i, fl in enumerate(floors, 1):
         rc_floor |= run([kl, "run", "--device", "cpu", "--tokens", dev, "--perturb-ulp", str(i), "--out", fl] + common,
@@ -417,6 +438,51 @@ def cmd_defer(a: argparse.Namespace) -> int:
         print(f"m7_tests: FAIL: {f}")
     print(f"m7_tests: {'FAIL' if fails else 'PASS'}: {pairs} BEGIN / END pairs in {on['launches']} launches, logits "
           f"{'identical' if rc == 0 else 'DIFFER'} with and without TSR_MM_DEFER (files in {out})")
+    return 1 if fails else 0
+
+
+# ---------------------------------------------------------------------------------------------
+# knob: the same device output with a host lowering choice changed
+
+
+def cmd_knob(a: argparse.Namespace) -> int:
+    out = Path(a.out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    kl = a.klcheck
+    common = ["-m", a.model, "--phase", "m7", "-ub", str(a.ub), "-t", str(a.threads)]
+    prompts = ["--prompts", a.prompts] if a.prompts else []
+    knobs = dict(kv.split("=", 1) for kv in a.env)
+    logs = {}
+    for name, extra, tokens in (("default", {}, []), ("knob", knobs, ["--tokens", str(out / "default.klc")])):
+        env = dict(os.environ)
+        env["TSR_DEBUG"] = "1"
+        env.pop("TSR_KINDS", None)
+        for k in knobs:
+            env.pop(k, None)
+        env.update(extra)
+        klc, log = out / f"{name}.klc", out / f"{name}.log"
+        rc = run([kl, "run", "--device", a.device] + prompts + ["--n-prompts", str(a.n_prompts), "-n", str(a.n_gen),
+                  "--prompt-tail", str(a.prompt_tail), "--out", str(klc)] + tokens + common, log=log, env=env, quiet=True)
+        if rc != 0:
+            print("\n".join(log.read_text(errors="replace").splitlines()[-12:]))
+            print(f"m7_tests: FAIL: the device run ({name}) exited with {rc} (log: {log})")
+            return 1
+        logs[name] = [ANSI.sub("", l) for l in log.read_text(errors="replace").splitlines()]
+    fails = []
+    if a.expect_log:
+        rx = re.compile(a.expect_log)
+        n_def = sum(1 for l in logs["default"] if rx.search(l))
+        n_knob = sum(1 for l in logs["knob"] if rx.search(l))
+        if n_knob == 0:
+            fails.append(f"the run with {' '.join(a.env)} has no log line matching /{a.expect_log}/")
+        if n_def != 0:
+            fails.append(f"the default run has {n_def} log lines matching /{a.expect_log}/")
+    rc = run([kl, "compare", "--ref", str(out / "default.klc"), "--dev", str(out / "knob.klc"), "--expect-identical", "-q"])
+    if rc != 0:
+        fails.append(f"the logits with {' '.join(a.env)} differ from the default's")
+    for f in fails:
+        print(f"m7_tests: FAIL: {f}")
+    print(f"m7_tests: {'FAIL' if fails else 'PASS'}: logits {'identical' if rc == 0 else 'DIFFER'} with {' '.join(a.env)} (files in {out})")
     return 1 if fails else 0
 
 
@@ -772,6 +838,9 @@ def main() -> int:
                         "FLASH_ATTN stays on the CPU, T > 680)")
     g.add_argument("--min-prefill-tokens", type=int, default=0,
                    help="require a prefill decode of at least this many tokens in one ubatch")
+    g.add_argument("--no-floor", action="store_true",
+                   help="no 1-ulp floors and no embd identity check (a model whose graph reads token ids beyond the embedding, qwen4exp's "
+                        "PLE): the KL bound is the absolute --min-kl (required)")
     g.add_argument("--launches-per-decode", type=int, default=1, metavar="N",
                    help="launches of a single-token decode, and device splits of its graph (default 1)")
     sub.add_parser("selftest", help="launch rules on synthetic logs")
@@ -807,6 +876,19 @@ def main() -> int:
     d.add_argument("--split", action="store_true",
                    help="the environment has TSR_OPL_SPLIT: the lists are cut after n records, an END comes before each cut, so the two "
                         "runs cut at other nodes and their launch counts may differ; the cuts must still happen")
+    kb = sub.add_parser("knob", help="device output with a host lowering choice changed (bit-identical)")
+    kb.add_argument("--klcheck", required=True)
+    kb.add_argument("--model", required=True)
+    kb.add_argument("--prompts", default="")
+    kb.add_argument("--out-dir", required=True)
+    kb.add_argument("--device", default="sim")
+    kb.add_argument("--env", action="append", required=True, metavar="NAME=VALUE", help="the environment of the second run (repeatable)")
+    kb.add_argument("--expect-log", default="", help="a regex of a TSR_DEBUG line that only the second run may have")
+    kb.add_argument("--n-prompts", type=int, default=2)
+    kb.add_argument("-n", "--n-gen", type=int, default=9)
+    kb.add_argument("--prompt-tail", type=int, default=8)
+    kb.add_argument("-ub", "--ub", type=int, default=16)
+    kb.add_argument("-t", "--threads", type=int, default=4)
     pv = sub.add_parser("pivot", help="device output with and without Tesseract Pivot")
     pv.add_argument("--klcheck", required=True)
     pv.add_argument("--model", required=True)
@@ -832,6 +914,7 @@ def main() -> int:
     a = ap.parse_args()
     try:
         return (cmd_graph(a) if a.cmd == "graph" else cmd_defer(a) if a.cmd == "defer" else cmd_pivot(a) if a.cmd == "pivot"
+                else cmd_knob(a) if a.cmd == "knob"
                 else cmd_cpu_ubatch(a) if a.cmd == "cpu-ubatch" else cmd_selftest(a) if a.cmd == "selftest" else cmd_ops(a))
     except (OSError, subprocess.SubprocessError) as e:
         print(f"m7_tests: error: {e}")

@@ -179,4 +179,6 @@ be bit-identical, rollbacks included. A window of `T` tokens is one launch
   `TSR_KINDS` line, `--phase m6` with `TSR_KINDS=all` shows `m6`, `--phase m7` without the variable shows
   `unset`), and generating 2 prompts of 8 tokens on `sim` and replaying them on `mock` with `--expect-identical`.
 - `ggml_tesseract_graph_*` (`sw/ggml-tesseract/tests/m7_tests.py`) run klcheck on tiny generated models in full mode
-  with the criterion above.
+  with the criterion above. The Qwen4 models have no floor: an embedding row gives the PLE n-gram hash another input than the
+  token, so a floor run measures that change and no device error. Their tests bound the mean KL absolutely
+  (`m7_tests.py graph --no-floor --min-kl`).
