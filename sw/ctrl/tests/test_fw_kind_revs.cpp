@@ -24,6 +24,8 @@
 //         UNARY         TANH, GELU16, SILU, EXP, GELU
 //         MOE_ROUTE     128 and 64 experts: one token, three, tiles of 16 and 4, argsort-shaped and dense ids rows,
 //                       ties and a NaN row
+//         HC_MIX, HC_POST, PLE_GATE   the Qwen4 kinds (SW-122, SW-123): the mixer FULL (Q8_0 and Q4_K weights, T 1 to 3, strided rows),
+//                       HEAD and PRE_ONLY, the combine (with the inject words and with w given), the PLE gate (with the value and gate only)
 //         MUL_MAT_BEGIN, MUL_MAT_END   the MUL_MAT cases that take one T-tile as a BEGIN and its END (T 1 and 3, a bias row,
 //                       ACC_DST, per-token addend rows, dense and strided y rows); the outputs are MUL_MAT's
 //         MUL_MAT_ID    the gate-up form (x shared by the slots, Q4_K) and the down form (x per slot, Q8_0, scale table)
@@ -136,6 +138,8 @@ const char * const WATCH[] = {
     "softplus_run(", "sconv_run(", "gdn_run(",
     // FILL: one general function, no fast entry
     "fill_run(",
+    // the Qwen4 kinds: one general function each
+    "hc_mix_run(", "hc_post_run(", "ple_gate_run(",
     // GATED_DELTA_NET's token block pipeline (the fused path, SW-70) and the two token steps of the head by head
     // pipeline (SW-78): the composition and the fused GDN op
     "gdn_run_tok(", "gdn_step_composed(", "gdn_step_fused(",
@@ -995,6 +999,109 @@ void corpus_fill(launch_ctx & c) {
     }
 }
 
+// The Qwen4 kinds (SW-122, SW-123): HC_MIX, HC_POST and PLE_GATE, each one general function. Data are integers times powers of two (val); the gates
+// and the sigmoid are the VU's own functions, so no libm call enters a digest.
+void put_weights_at(launch_ctx & c, uint32_t fmt, uint32_t N, uint32_t K, uint64_t wbeat) {
+    const uint32_t C = tsr_sim_config(c.sim)->num_ch;
+    const size_t row_bytes = size_t(K / tsr_fmt_block_size(fmt)) * tsr_fmt_ggml_block_bytes(fmt);
+    std::vector<uint8_t> blk(row_bytes);
+    for (uint32_t n = 0; n < N; ++n) {
+        gen_row_blocks(&c.r, fmt, K, blk.data());
+        uint32_t ch;
+        uint64_t off;
+        tsr_row_location(fmt, N, K, C, n, &ch, &off);
+        tsr_repack_row(fmt, blk.data(), K, tsr_sim_dram(c.sim, ch) + (wbeat + off) * LINE);
+    }
+}
+void corpus_hc(launch_ctx & c) {
+    namespace m = opl::hcmix;
+    struct mc { const char * what; uint32_t n, hc, T, flags, fd, fu, n_lo, pad; };
+    static const mc mixes[] = {
+        { "HC_MIX FULL 256 x 4, N_LO 64, Q8_0, T 1", 256, 4, 1, 0, TSR_FMT_Q8_0, TSR_FMT_Q8_0, 64, 0 },
+        { "HC_MIX FULL 256 x 4, N_LO 256, Q4_K, T 3, strided", 256, 4, 3, 0, TSR_FMT_Q4_K, TSR_FMT_Q4_K, 256, 2 },
+        { "HC_MIX FULL 128 x 2, Q8_0 down, Q4_K up, T 2", 128, 2, 2, 0, TSR_FMT_Q8_0, TSR_FMT_Q4_K, 256, 0 },
+        { "HC_MIX FULL 256 x 3, T 2", 256, 3, 2, 0, TSR_FMT_Q8_0, TSR_FMT_Q8_0, 64, 1 },
+        { "HC_MIX HEAD 256 x 4, T 2", 256, 4, 2, m::FLAG_HEAD, TSR_FMT_Q8_0, TSR_FMT_Q8_0, 64, 0 },
+        { "HC_MIX HEAD 128 x 2, T 1", 128, 2, 1, m::FLAG_HEAD, TSR_FMT_Q8_0, TSR_FMT_Q8_0, 64, 0 },
+        { "HC_MIX PRE_ONLY 256 x 4, T 3", 256, 4, 3, m::FLAG_PRE_ONLY, TSR_FMT_Q8_0, TSR_FMT_Q8_0, 64, 1 },
+    };
+    uint64_t wbeat = W_BEAT;
+    const uint32_t C = tsr_sim_config(c.sim)->num_ch;
+    for (const mc & q : mixes) {
+        const uint32_t L = q.n / 16u, hl = q.hc * L, K = q.hc * q.n, xs = hl + q.pad, ds = L + q.pad;
+        const bool head = (q.flags & m::FLAG_HEAD) != 0u, pre = (q.flags & m::FLAG_PRE_ONLY) != 0u;
+        const uint32_t n_down = head ? q.n_lo : q.n_lo + q.hc;
+        const uint32_t x = c.take(uint64_t(q.T) * xs), dst = c.take(uint64_t(q.T) * ds);
+        put_f32_rows(c.sim, &c.r, x, q.T, xs, K, 1.0f);
+        std::vector<region> out;
+        rows_region(out, dst, q.T, ds, L);
+        uint32_t gate = NONE, wn = NONE, inj = NONE, wd = NONE, wu = NONE;
+        const uint32_t js = 1u + q.pad;
+        if (pre) {
+            gate = c.take(uint64_t(q.T) * xs);
+            put_f32_rows(c.sim, &c.r, gate, q.T, xs, K, 2.0f);
+        } else {
+            wn = c.take(uint64_t(q.hc) * L);
+            put_f32_rows(c.sim, &c.r, wn, q.hc, L, q.n, 1.0f);
+            wd = uint32_t(wbeat);
+            put_weights_at(c, q.fd, n_down, K, wbeat);
+            wbeat += (tsr_tensor_ch_beats(q.fd, n_down, K, C) + 63u) & ~63ull;
+            wu = uint32_t(wbeat);
+            put_weights_at(c, q.fu, K, q.n_lo, wbeat);
+            wbeat += (tsr_tensor_ch_beats(q.fu, K, q.n_lo, C) + 63u) & ~63ull;
+        }
+        if (!head && !pre) {
+            inj = c.take(uint64_t(q.T) * js);
+            rows_region(out, inj, q.T, js, 1u);
+        }
+        const uint32_t invn = q.n == 256u ? 0x3B800000u : 0x3C000000u;                                // 2^-8, 2^-7
+        const uint32_t sc = q.hc == 4u ? 0x3E800000u : q.hc == 2u ? 0x3F000000u : 0x3EAAAAABu;       // 1/4, 1/2, 1/3
+        opl::writer w(opl::F_STOP_ON_ERROR, 0x4843u);
+        w.add_hc_mix(opl::hc_mix_args{ dst, ds, x, xs, wn, 0x358637BDu, wd, q.fd, n_down, wu, q.fu, q.n_lo, inj, js, sc, sc, q.n, q.hc, q.T,
+                                       q.flags, gate, xs, NONE, NONE, invn });
+        run(c, opl::K_HC_MIX, q.what, w, out, true, general_path("hc_mix_run("));
+    }
+    struct pc { const char * what; uint32_t n, hc, T, pad; bool post; };
+    static const pc posts[] = {
+        { "HC_POST 256 x 4, T 1", 256, 4, 1, 0, false },
+        { "HC_POST 256 x 4, T 5, strided", 256, 4, 5, 2, false },
+        { "HC_POST 128 x 2, T 3, w given", 128, 2, 3, 1, true },
+    };
+    for (const pc & q : posts) {
+        const uint32_t L = q.n / 16u, hl = q.hc * L, rs = hl + q.pad, xs = L + q.pad, js = 1u + q.pad, ds = hl + q.pad;
+        const uint32_t res = c.take(uint64_t(q.T) * rs), x = c.take(uint64_t(q.T) * xs), inj = c.take(uint64_t(q.T) * js),
+                       dst = c.take(uint64_t(q.T) * ds);
+        put_f32_rows(c.sim, &c.r, res, q.T, rs, hl * 16u, 1.0f);
+        put_f32_rows(c.sim, &c.r, x, q.T, xs, q.n, 1.0f);
+        put_f32_rows(c.sim, &c.r, inj, q.T, js, q.hc, 2.0f);
+        std::vector<region> out;
+        rows_region(out, dst, q.T, ds, hl);
+        opl::writer w(opl::F_STOP_ON_ERROR, 0x4850u);
+        w.add_hc_post(opl::hc_post_args{ dst, ds, res, rs, x, xs, inj, js, q.n, q.hc, q.T, 0x40000000u, q.post ? opl::hcpost::FLAG_POST : 0u });
+        run(c, opl::K_HC_POST, q.what, w, out, true, general_path("hc_post_run("));
+    }
+    struct gc { const char * what; uint32_t n, hc, T, pad; bool only; };
+    static const gc gates[] = {
+        { "PLE_GATE 256 x 4, T 1", 256, 4, 1, 0, false },
+        { "PLE_GATE 256 x 4, T 4, strided", 256, 4, 4, 1, false },
+        { "PLE_GATE 128 x 2, T 3, gate only", 128, 2, 3, 0, true },
+    };
+    for (const gc & q : gates) {
+        const uint32_t L = q.n / 16u, hl = q.hc * L, as = hl + q.pad, vs = L + q.pad, dl = q.only ? 1u : hl, ds = dl + q.pad;
+        const uint32_t a = c.take(uint64_t(q.T) * as), b = c.take(uint64_t(q.T) * as), v = q.only ? NONE : c.take(uint64_t(q.T) * vs),
+                       dst = c.take(uint64_t(q.T) * ds);
+        put_f32_rows(c.sim, &c.r, a, q.T, as, hl * 16u, 1.0f);
+        put_f32_rows(c.sim, &c.r, b, q.T, as, hl * 16u, 0.5f);
+        if (!q.only) put_f32_rows(c.sim, &c.r, v, q.T, vs, q.n, 1.0f);
+        std::vector<region> out;
+        rows_region(out, dst, q.T, ds, dl);
+        const uint32_t scale = q.n == 256u ? 0x3D800000u : 0x3DB504F3u;   // 2^-4, ~2^-3.5
+        opl::writer w(opl::F_STOP_ON_ERROR, 0x504Cu);
+        w.add_ple_gate(opl::ple_gate_args{ dst, ds, a, as, b, as, v, vs, q.n, q.hc, q.T, scale, 0x358637BDu, q.only ? opl::plegate::FLAG_GATE_ONLY : 0u });
+        run(c, opl::K_PLE_GATE, q.what, w, out, true, general_path("ple_gate_run("));
+    }
+}
+
 // The Gated DeltaNet kinds (SW §7.10): small fixed records; inputs are integers times powers of two, so
 // the digests do not depend on libm either (the kinds use the VU's own functions).
 void corpus_gdn(launch_ctx & c, bool fused_dev, bool extras) {
@@ -1431,6 +1538,8 @@ int main(int argc, char ** argv) {
         corpus_mulmat_split(c);
         c.r = corpus_base;
         corpus_fill(c);
+        c.r = corpus_base;
+        corpus_hc(c);
     });
     // The composed path of GATED_DELTA_NET (SW-78): a simulator without CAPS bit 8, the same PRNG state, the corpus of
     // revision 1. Its softplus / ssm_conv digests are the default run's and are not recorded.

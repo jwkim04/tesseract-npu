@@ -10,6 +10,7 @@ add_library(tsr_opl_ref STATIC
     ${TSR_CTRL_DIR}/ref/opl_ref.cpp
     ${TSR_CTRL_DIR}/ref/mulmat_ref.cpp
     ${TSR_CTRL_DIR}/ref/elem_ref.cpp
+    ${TSR_CTRL_DIR}/ref/hc_ref.cpp
     ${TSR_CTRL_DIR}/ref/rmsnorm_ref.cpp
     ${TSR_CTRL_DIR}/ref/rope_ref.cpp
     ${TSR_CTRL_DIR}/ref/kv_ref.cpp

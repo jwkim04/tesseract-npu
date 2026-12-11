@@ -53,35 +53,8 @@ than in 1.7.0; every other kind revision is unchanged. It runs on Tesseract Core
   `test_fw_gdn_rv`, and unit tests of every refusal below. `test-tsr-mtp` adds a state reload, a new sequence on a
   used cell, two sequences, a sequence copy and a joint ubatch of two sequences.
 
-- The backend lowers `REPEAT` of `[n, 1, T]` to `[n, hc, T]` (n a multiple of 16, hc from 2 to 16) as hc `CPY` records,
-  one per stream. The hyper-connection layers of Qwen4 use it for the combine of the residual streams and for the
-  first residual. The `REPEAT` of a per-expert scale in a MoE layer is the other shape and is unchanged. SW-118.
-- The backend lowers `FLASH_ATTN_EXT` with `n_kv_max` set, which it ignores (the hint bounds the finite entries of a
-  mask row, and the record attends over the whole mask), and accepts a mask that is a `RESHAPE` of an F16 tensor
-  (Qwen4's sparse attention). The scheduler gives the device a copy of the view, which carries its name, so the mask
-  summary is made as for any other mask. SW-119 and AT-24.
-- The PLE convolution of Qwen4 (4 taps at a dilation of 3 over a history of 9 columns: `CONCAT`, `IM2COL`, `MUL_MAT`
-  with `ple_conv1d` of `[4, 1, C]`, `PERMUTE`, `CONT`, `SILU` and the store of the history) runs as one `SSM_CONV` record
-  of d_conv 10 whose taps are the weight's at columns 0, 3, 6 and 9 and zero elsewhere. The weight (F32 or BF16) is
-  stored as the kernel's tap rows and read back as it was written. When the result's tensor lies over the window that
-  the record reads, which ggml-alloc has already freed, the record writes into the device scratch and a `CPY` moves
-  the rows. `TSR_PLE_CONV_HOP=1` takes that form always. SW-120.
-- Patch `third_party/patches/0003-qwen4-host-indexer.patch`. The indexer cache of a k-pool model stays in host memory
-  unless the layer's device can scatter the pooled keys into the second half of a cache row, and llama.cpp keeps the
-  fused top-k mask on the CPU when the device has no kernel for it. The CPU then runs the indexer of Qwen4 and the
-  device the rest, without a scheduler abort. SW-121.
-- The tiny Qwen4 models run on the simulator in full mode (ctests `ggml_tesseract_graph_qwen4_tiny`, `_wide` and
-  `_q4km`): a decode token is 7 launches, the CPU taking the PLE gate and the indexer of the sparse-attention layer.
-
 ### Changed
 
-- A float weight of two dimensions with fewer than 16 rows stays raw in device memory instead of becoming a Q8_0
-  matrix. The grouped-norm gammas of Qwen4 (`[n_embd, 4]`) are such weights: the `MUL` by them runs on the device and
-  reads them as written. No weight of the other supported models has this shape. SW-117.
-- The `SSM_CONV` record takes d_conv up to 10 (it was 8), and the planner bounds the token count by the record's own
-  d_conv. The taps detection, the loader's probe, the conv window and the replay window accept d_conv 9 and 10 too. The
-  state `CPY` of a conv group is accepted only when its `CONCAT` is the window of a group the device runs (a recurrent
-  cache, d_conv and C in range) and not before. SW-120.
 - The ITCM budget of the production firmware image is 120 KiB instead of 96 KiB (SW-116, amends SW-75). `tsr-elf`
   takes it as its default; the ITCM is 128 KiB.
 - llama.cpp moves from b11810 to b13085 (`aa16847d7c49c1094d076dc8e1cdd2413b485a98`, ggml 1.2.0). Patch 0001 is
@@ -108,9 +81,7 @@ than in 1.7.0; every other kind revision is unchanged. It runs on Tesseract Core
 - A `MUL_MAT_ID` with an id of -1 in `ids` (the form of llama.cpp's `moe_cache`) is not lowered. A `MUL_MAT_ID` whose x
   lives in host memory (a very large token count, the test case of 65536 tokens) is not staged and aborts in
   `graph_compute`. The ctest `ggml_tesseract_backend_ops_mul_mat_id` leaves these cases out.
-- The replay conv window of Qwen4 runs on the CPU. The hyper-connection mixers and combines, the sparse-attention
-  indexer and the PLE gate of Qwen4 run on the CPU or as records of existing kinds; a decode token is 7 launches on the
-  tiny models.
+- The replay conv window of Qwen4 runs on the CPU, and no Qwen4 model is checked.
 - A ubatch of two sequences with pending tokens runs the conv window, the `SSM_CONV` and the recurrence on the CPU.
   ggml-cpu sums the taps of the `SSM_CONV` with fused multiply-adds, so a conv output can differ from the device's in
   its last bit, and the rows of that ubatch are checked against plain decoding by cosine, not bit for bit.

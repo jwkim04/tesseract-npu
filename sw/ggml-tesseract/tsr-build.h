@@ -342,8 +342,53 @@ struct tsr_gdn_cell {
     uint32_t slot = 0;
 };
 
+// The Qwen4 groups (SW-122, SW-123). llama.cpp's qwen4exp graph builds
+//   hyper-connection mixer (build_hc_mix, il >= 0, fused_dsv4_hc_pre):
+//     RMS_NORM(x) [n, hc, T], MUL by the grouped gamma [n, hc], RESHAPE, MUL_MAT(down_inject [hc n -> n_lo + hc]), SCALE 1/hc, a VIEW of the
+//     first n_lo rows (lo) and a VIEW of the last hc (inject), UNARY SILU(lo), MUL_MAT(up [n_lo -> hc n]), RESHAPE, DSV4_HC_PRE(xn, gate, 1/hc)
+//   combine (build_hc_combine, fused_dsv4_hc_post):
+//     UNARY SIGMOID(inject), SCALE 2, DSV4_HC_POST(x, residual, w)
+//   per-layer embedding gate (build_ple):
+//     MUL(key, query) [n, hc, T], SUM_ROWS, SCALE 1/sqrt(n), UNARY ABS, CLAMP(1e-6, inf), SQRT, UNARY SGN, MUL, UNARY SIGMOID, REPEAT of the value
+//     [n, T] -> [n, hc, T], MUL by the gate
+// one HC_MIX record takes the mixer (at the DSV4_HC_PRE node, T = 1: the inject words go to the line of the SCALE's tensor where its inject view
+// reads them), one HC_POST record the combine (at the DSV4_HC_POST node), one PLE_GATE record the gate chain (at the last MUL; the REPEAT is not a
+// member: the record reads its result, the first stream's row of each token). The members are the nodes before the head that have no other
+// user in the whole graph (the use counts of the graph the split views) and are no output; no node between them and the head writes what the record
+// reads or lies on what it writes. Shapes only; the device, the addresses and the weights are the lowering's.
+struct tsr_hc_mix_group {
+    int rms = -1, mul = -1, mm_down = -1, scale = -1, silu = -1, mm_up = -1, pre = -1;
+};
+struct tsr_hc_post_group {
+    int sigmoid = -1, scale = -1, post = -1;
+};
+struct tsr_ple_gate_group {
+    int mul_kq = -1, sum_rows = -1, scale = -1, abs = -1, clamp = -1, sqrt = -1, sgn = -1, mul_sg = -1, sigmoid = -1, gated = -1;
+};
+// The weights of an HC_MIX record as the backend placed them (resolved weights): the device format and W_OFF in beats.
+struct tsr_mm_w {
+    uint32_t fmt = 0;
+    uint32_t w_off = 0;
+};
+bool tsr_hc_mix_match(const ggml_cgraph * cg, int pre, tsr_hc_mix_group * out);
+bool tsr_hc_post_match(const ggml_cgraph * cg, int post, tsr_hc_post_group * out);
+bool tsr_ple_gate_match(const ggml_cgraph * cg, int gated, tsr_ple_gate_group * out);
+// The records of the groups. probe: supports_op's question (handles 0; the weights' formats are the callers'). False with *why when the group
+// cannot be expressed as one record or the planner refuses it. A tsr_hc_post_group with sigmoid = scale = -1 is the standalone DSV4_HC_POST (w given).
+bool tsr_lower_hc_mix(const tsr_build_env & env, bool probe, const ggml_cgraph * cg, const tsr_hc_mix_group & g, const tsr_mm_w & wd,
+                      const tsr_mm_w & wu, tsr_rec * out, std::string * why);
+bool tsr_lower_hc_post(const tsr_build_env & env, bool probe, const ggml_cgraph * cg, const tsr_hc_post_group & g, tsr_rec * out, std::string * why);
+bool tsr_lower_ple_gate(const tsr_build_env & env, bool probe, const ggml_cgraph * cg, const tsr_ple_gate_group & g, tsr_rec * out,
+                        std::string * why);
+
 struct tsr_fusion {
     std::vector<int32_t> with, into, softcap_mid, softcap_tail;
+    // The Qwen4 groups, by the index of the head node (the DSV4_HC_PRE, the DSV4_HC_POST, the last MUL of the gate): -1 for none; the members have
+    // into[member] = head
+    std::vector<int32_t> hc_mix_of, hc_post_of, ple_of;
+    std::vector<tsr_hc_mix_group> hc_mixes;
+    std::vector<tsr_hc_post_group> hc_posts;
+    std::vector<tsr_ple_gate_group> ples;
     // SW-97: the structure of a logit soft cap behind the MUL_MAT i (SCALE, TANH, SCALE: tsr_softcap_shape, each node free to move
     // to the MUL_MAT's position), whether or not the image has the fused kind: a head stored in row blocks lowers the chain per
     // block. -1 for none. softcap_mid / softcap_tail above are set only when the image has MUL_MAT_SOFTCAP.

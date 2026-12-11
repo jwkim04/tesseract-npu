@@ -139,6 +139,37 @@ struct tsr_kd_fill {
     uint32_t value = 0;                   // the f32 bit pattern
 };
 
+// HC_MIX (the hyper-connection mixer, SW-122; words tsr::opl::hcmix). Tokens are T rows of hc L(n_embd) lines.
+//   mode     FULL (the fused DSV4_HC_PRE region), HEAD (the final mixer, no inject) or PRE_ONLY (DSV4_HC_PRE alone: x is xn, gate the gate)
+//   x        T rows of hc streams of n_embd f32 (FULL, HEAD: the residual; PRE_ONLY: xn); gate (PRE_ONLY): the same shape
+//   w_norm   hc rows of n_embd f32, dense (FULL, HEAD)
+//   w_down   the down(_inject) weight: n_down = n_lo + hc (FULL) or n_lo (HEAD) rows of K = hc n_embd; w_up: hc n_embd rows of K = n_lo
+//   inj      FULL: one line per token (the hc inject words, then zeros); none for HEAD and PRE_ONLY
+//   dst      T rows of L(n_embd) lines
+// The scales are the f32 values of the record (s_down, s_pre: 1 / hc), inv_n = 1 / n_embd is computed here.
+struct tsr_kd_hc_mix {
+    uint32_t mode = 0;                        // tsr::opl::hcmix::FLAG_HEAD / FLAG_PRE_ONLY, or 0 (FULL)
+    tsr_k_rows dst, x, gate, inj;
+    uint32_t w_norm = tsr::opl::HANDLE_NONE;
+    uint32_t w_down = 0, w_up = 0, fmt_down = TSR_FMT_Q8_0, fmt_up = TSR_FMT_Q8_0;
+    uint32_t n_embd = 0, hc = 0, n_lo = 0, T = 0;
+    float eps = 1e-6f, s_down = 1.0f, s_pre = 1.0f;
+};
+// HC_POST (the combine, SW-122): dst = res + x w, w = 2 sigmoid(inject), or with `w_given` the inject words are w (words tsr::opl::hcpost).
+struct tsr_kd_hc_post {
+    tsr_k_rows dst, res, x, inj;
+    uint32_t n_embd = 0, hc = 0, T = 0;
+    bool w_given = false;
+};
+// PLE_GATE (SW-123; words tsr::opl::plegate): gate_r = sigmoid(sgn(s) sqrt(max(|s|, clamp))), s_r = scale sum k_r q_r over the hc stream rows of
+// a (key) and b (query); dst = value * gate_r (T rows of hc L lines), or with gate_only (value none) the gate, one line per token.
+struct tsr_kd_ple_gate {
+    tsr_k_rows dst, a, b, value;
+    uint32_t n = 0, hc = 0, T = 0;
+    float scale = 1.0f, clamp_min = 1e-6f;
+    bool gate_only = false;
+};
+
 // ROPE of T tokens, each row of n_heads heads of head_dim values (heads contiguous): the first n_dims values of every head are
 // rotated, the rest is copied.
 //   pos_src  handle of T I32 positions, line-aligned. A preload source: written before the launch, read at the start of it.
@@ -241,6 +272,9 @@ bool tsr_k_rms_norm(const tsr_kenv & env, const tsr_kd_rms & d, tsr_rec * out, s
 bool tsr_k_glu(const tsr_kenv & env, const tsr_kd_glu & d, tsr_rec * out, std::string * why);
 bool tsr_k_unary(const tsr_kenv & env, const tsr_kd_unary & d, tsr_rec * out, std::string * why);
 bool tsr_k_fill(const tsr_kenv & env, const tsr_kd_fill & d, tsr_rec * out, std::string * why);
+bool tsr_k_hc_mix(const tsr_kenv & env, const tsr_kd_hc_mix & d, tsr_rec * out, std::string * why);
+bool tsr_k_hc_post(const tsr_kenv & env, const tsr_kd_hc_post & d, tsr_rec * out, std::string * why);
+bool tsr_k_ple_gate(const tsr_kenv & env, const tsr_kd_ple_gate & d, tsr_rec * out, std::string * why);
 bool tsr_k_rope(const tsr_kenv & env, const tsr_kd_rope & d, tsr_rec * out, std::string * why);
 bool tsr_k_cpy(const tsr_kenv & env, const tsr_kd_cpy & d, tsr_rec * out, std::string * why);
 bool tsr_k_set_rows_kv(const tsr_kenv & env, const tsr_kd_set_rows & d, tsr_rec * out, std::string * why);

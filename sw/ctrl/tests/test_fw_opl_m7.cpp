@@ -526,8 +526,15 @@ static void t_split() {
     CHECK(opl::kind_rev(opl::K_MUL_MAT_BEGIN) == 1u && opl::kind_rev(opl::K_MUL_MAT_END) == 1u, "revisions");
     CHECK(!strcmp(opl::kind_name(opl::K_MUL_MAT_BEGIN), "MUL_MAT_BEGIN") && !strcmp(opl::kind_name(opl::K_MUL_MAT_END), "MUL_MAT_END"),
           "names");
-    for (uint32_t k : {0x1Fu, 0x23u, 0x2Cu}) CHECK(k == 0x1Fu || (opl::kind_nargs(k) == opl::NARGS_UNDEF && opl::kind_rev(k) == 0u),
-                                                    "0x23-0x2C stay free");
+    for (uint32_t k : {0x1Fu, 0x25u, 0x26u, 0x28u, 0x2Cu}) CHECK(k == 0x1Fu || (opl::kind_nargs(k) == opl::NARGS_UNDEF && opl::kind_rev(k) == 0u),
+                                                    "0x25, 0x26 and 0x28-0x2C stay free (here)");
+    CHECK(opl::K_HC_MIX == 0x23u && opl::K_HC_POST == 0x24u && opl::K_PLE_GATE == 0x27u && opl::kind_nargs(opl::K_HC_MIX) == opl::hcmix::NARGS &&
+              opl::hcmix::NARGS == 25u && opl::kind_nargs(opl::K_HC_POST) == opl::hcpost::NARGS && opl::hcpost::NARGS == 13u &&
+              opl::kind_nargs(opl::K_PLE_GATE) == opl::plegate::NARGS && opl::plegate::NARGS == 14u && opl::kind_rev(opl::K_HC_MIX) == 1u &&
+              opl::kind_rev(opl::K_HC_POST) == 1u && opl::kind_rev(opl::K_PLE_GATE) == 1u && !strcmp(opl::kind_name(opl::K_HC_MIX), "HC_MIX") &&
+              !strcmp(opl::kind_name(opl::K_HC_POST), "HC_POST") && !strcmp(opl::kind_name(opl::K_PLE_GATE), "PLE_GATE") &&
+              opl::slots_for_nargs(opl::hcmix::NARGS) == 2u,
+          "HC_MIX, HC_POST, PLE_GATE: numbers, argument counts, revisions, names, slots");
     CHECK(opl::K_FILL == 0x22u && opl::kind_nargs(opl::K_FILL) == opl::fill::NARGS && opl::fill::NARGS == 5u && opl::kind_rev(opl::K_FILL) == 1u &&
               !strcmp(opl::kind_name(opl::K_FILL), "FILL"),
           "FILL: number, argument count, revision, name");

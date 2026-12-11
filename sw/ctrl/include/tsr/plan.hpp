@@ -470,6 +470,7 @@ TSR_PLAN_HOT constexpr bool plan_gated_delta_net(const uint32_t * args, uint32_t
 #include "tsr/plan_attn.hpp"
 #include "tsr/plan_moe.hpp"
 #include "tsr/plan_gdn.hpp"
+#include "tsr/plan_hc.hpp"
 
 namespace tsr {
 namespace plan {
@@ -534,6 +535,9 @@ constexpr bool plan_kind(const plan_limits & l, uint32_t kind, const uint32_t * 
         case opl::K_CPY:         return plan_cpy(args, n_args, l, out);
         case opl::K_UNARY:       return plan_unary(args, n_args, l, out);
         case opl::K_FILL:        return plan_fill(args, n_args, l, out);
+        case opl::K_HC_MIX:      return plan_hc_mix(args, n_args, l, out);
+        case opl::K_HC_POST:     return plan_hc_post(args, n_args, l, out);
+        case opl::K_PLE_GATE:    return plan_ple_gate(args, n_args, l, out);
         case opl::K_MOE_ROUTE:   return plan_moe_route(args, n_args, l, out);
         case opl::K_MUL_MAT_ID:  return plan_mul_mat_id(args, n_args, l, out);
         case opl::K_MUL_MAT_BEGIN: return plan::plan_mul_mat_begin(args, n_args, l, out);

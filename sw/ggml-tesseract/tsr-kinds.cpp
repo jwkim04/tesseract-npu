@@ -289,6 +289,71 @@ bool tsr_k_fill(const tsr_kenv & env, const tsr_kd_fill & d, tsr_rec * out, std:
 }
 
 // ---------------------------------------------------------------------------------------------
+// HC_MIX, HC_POST, PLE_GATE
+// ---------------------------------------------------------------------------------------------
+bool tsr_k_hc_mix(const tsr_kenv & env, const tsr_kd_hc_mix & d, tsr_rec * out, std::string * why) {
+    namespace m = opl::hcmix;
+    *out = tsr_rec();
+    if (d.n_embd == 0 || (d.n_embd & 15u) != 0 || d.hc < 2 || d.T == 0) {
+        return kfail(why, "HC_MIX: n_embd %u (a multiple of 16), hc %u (at least 2), T %u", d.n_embd, d.hc, d.T);
+    }
+    const bool head = (d.mode & m::FLAG_HEAD) != 0, pre = (d.mode & m::FLAG_PRE_ONLY) != 0;
+    const uint32_t hl = d.hc * tsr_k_lines(d.n_embd);
+    if (!rows_ok("dst", d.dst, d.T, tsr_k_lines(d.n_embd), why) || !rows_ok("x", d.x, d.T, hl, why) ||
+        (pre && !rows_ok("gate", d.gate, d.T, hl, why)) || (!head && !pre && !rows_ok("inj", d.inj, d.T, 1, why))) {
+        return false;
+    }
+    out->kind = opl::K_HC_MIX;
+    out->n_args = m::NARGS;
+    const uint32_t n_down = pre ? 0u : head ? d.n_lo : d.n_lo + d.hc;
+    const uint32_t none = opl::HANDLE_NONE;
+    const opl::hc_mix_args w{ d.dst.h, d.dst.stride, d.x.h, d.x.stride, pre ? none : d.w_norm, bits(d.eps), pre ? none : d.w_down,
+                              d.fmt_down, n_down, pre ? none : d.w_up, d.fmt_up, d.n_lo, (head || pre) ? none : d.inj.h, d.inj.stride,
+                              bits(d.s_down), bits(d.s_pre), d.n_embd, d.hc, d.T, d.mode, pre ? d.gate.h : none, d.gate.stride, none, none,
+                              bits(tsr_fdiv(1.0f, (float) d.n_embd)) };
+    opl::put_args(w, out->args);
+    return finish(env, out, why);
+}
+
+bool tsr_k_hc_post(const tsr_kenv & env, const tsr_kd_hc_post & d, tsr_rec * out, std::string * why) {
+    namespace p = opl::hcpost;
+    *out = tsr_rec();
+    if (d.n_embd == 0 || (d.n_embd & 15u) != 0 || d.hc == 0 || d.T == 0) {
+        return kfail(why, "HC_POST: n_embd %u (a multiple of 16), hc %u, T %u", d.n_embd, d.hc, d.T);
+    }
+    const uint32_t L = tsr_k_lines(d.n_embd);
+    if (!rows_ok("dst", d.dst, d.T, d.hc * L, why) || !rows_ok("res", d.res, d.T, d.hc * L, why) || !rows_ok("x", d.x, d.T, L, why) ||
+        !rows_ok("inj", d.inj, d.T, 1, why)) {
+        return false;
+    }
+    out->kind = opl::K_HC_POST;
+    out->n_args = p::NARGS;
+    const opl::hc_post_args w{ d.dst.h, d.dst.stride, d.res.h, d.res.stride, d.x.h, d.x.stride, d.inj.h, d.inj.stride, d.n_embd, d.hc, d.T,
+                               bits(2.0f), d.w_given ? p::FLAG_POST : 0u };
+    opl::put_args(w, out->args);
+    return finish(env, out, why);
+}
+
+bool tsr_k_ple_gate(const tsr_kenv & env, const tsr_kd_ple_gate & d, tsr_rec * out, std::string * why) {
+    namespace g = opl::plegate;
+    *out = tsr_rec();
+    if (d.n == 0 || (d.n & 15u) != 0 || d.hc == 0 || d.T == 0) {
+        return kfail(why, "PLE_GATE: n %u (a multiple of 16), hc %u, T %u", d.n, d.hc, d.T);
+    }
+    const uint32_t L = tsr_k_lines(d.n), hl = d.hc * L;
+    if (!rows_ok("dst", d.dst, d.T, d.gate_only ? 1u : hl, why) || !rows_ok("a", d.a, d.T, hl, why) || !rows_ok("b", d.b, d.T, hl, why) ||
+        (!d.gate_only && !rows_ok("value", d.value, d.T, L, why))) {
+        return false;
+    }
+    out->kind = opl::K_PLE_GATE;
+    out->n_args = g::NARGS;
+    const opl::ple_gate_args w{ d.dst.h, d.dst.stride, d.a.h, d.a.stride, d.b.h, d.b.stride, d.gate_only ? opl::HANDLE_NONE : d.value.h,
+                                d.value.stride, d.n, d.hc, d.T, bits(d.scale), bits(d.clamp_min), d.gate_only ? g::FLAG_GATE_ONLY : 0u };
+    opl::put_args(w, out->args);
+    return finish(env, out, why);
+}
+
+// ---------------------------------------------------------------------------------------------
 // ROPE
 // ---------------------------------------------------------------------------------------------
 bool tsr_k_rope(const tsr_kenv & env, const tsr_kd_rope & d, tsr_rec * out, std::string * why) {

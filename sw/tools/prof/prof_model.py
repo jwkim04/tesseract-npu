@@ -182,6 +182,12 @@ def shape_of(kind_name, a):
             return "%d x %d" % (a[4], a[5])
         if kind_name == "RMS_NORM":
             return "%d x %d" % (a[4], a[5])
+        if kind_name == "HC_MIX":
+            return "n=%d hc=%d T=%d N_DOWN=%d N_LO=%d" % (a[16], a[17], a[18], a[8], a[11])
+        if kind_name == "HC_POST":
+            return "n=%d hc=%d T=%d" % (a[8], a[9], a[10])
+        if kind_name == "PLE_GATE":
+            return "n=%d hc=%d T=%d" % (a[8], a[9], a[10])
         if kind_name == "GLU":
             return "%d x %d" % (a[6], a[7])
         if kind_name == "ROPE":
