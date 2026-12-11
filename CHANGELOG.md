@@ -87,6 +87,14 @@ The op list has 29 kinds (kind table signature 0xd508), five more than in 1.8.0.
 - `FILL` also takes an F16 tensor of zeros (the keep value of the top-k mask), as words of zeros.
 - The firmware image has five more kinds. The logits of the other tiny models are bit-identical, and their simulated cycle counts move by
   -0.09 % to +0.01 % (the image's code and tables, not the records).
+- A decode graph whose build converted a weight lazily (a 1-D float weight read as a matrix of one row, the shared-expert gate of
+  Qwen4) is kept in the plan cache and runs again from it while the conversion is current and its source buffer is unwritten. It was
+  rebuilt for every launch. A conversion whose source is in a compute buffer (a tensor that a list of the graph may produce) still is. The plan cache hook `ggml_backend_tesseract_plan_counters` reports hits, builds and builds not kept.
+  SW-128.
+- The matchers of the fusion pass and of the indexer region answer their queries about the graph from one index while a
+  `tsr_graph_scope` lives, not by scanning the graph for every match; the results are the same. Tesseract Pivot's analysis of a
+  graph that gets a remembered order builds only what the check needs, and its key, analysis and validator use flat tables, so
+  that the time of such a graph is linear in its nodes. SW-129, PV-21.
 
 ### Known limits
 

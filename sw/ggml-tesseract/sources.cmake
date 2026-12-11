@@ -14,6 +14,8 @@ set(GGML_TESSERACT_SOURCES
     ${GGML_TESSERACT_DIR}/ggml-tesseract.cpp
     ${GGML_TESSERACT_DIR}/tsr-build.cpp
     ${GGML_TESSERACT_DIR}/tsr-build.h
+    ${GGML_TESSERACT_DIR}/tsr-graph-index.cpp
+    ${GGML_TESSERACT_DIR}/tsr-graph-index.h
     ${GGML_TESSERACT_DIR}/tsr-pivot-graph.cpp
     ${GGML_TESSERACT_DIR}/tsr-pivot-graph.h
     ${GGML_TESSERACT_DIR}/tsr-prof.cpp

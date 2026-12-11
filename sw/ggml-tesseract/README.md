@@ -41,14 +41,15 @@ planner (`plan.hpp`, SW-20), so the host refuses exactly what the firmware canno
 | `tsr-opl.*`, `tsr-opl-dev.cpp` | the op-list path (no ggml): the OPL builder, the OPL cache, the `graph` kernel on a transport |
 | `tsr-rec.*`, `tsr-kinds.*` | the record type and its encoding, and one encoder per kind over plain descriptors (no ggml; shared with `sw/rt`) |
 | `tsr-build.*`, `tsr-lower.*` | the graph builder (ggml-aware, device-free) and MUL_MAT shape checks and SPM tiling |
+| `tsr-graph-index.*` | the index of a graph that the matchers of the builder and of the indexer region use while a `tsr_graph_scope` lives (ggml-aware, device-free) |
 | `tsr-pivot.*`, `tsr-pivot-graph.*` | Tesseract Pivot, the graph scheduler (`graph_optimize`; [PV](../../docs/design/07-graph-scheduler.md)): the core (units, machine model, search; no ggml) and the ggml adapter (units from nodes, order constraints, the node validator) |
 | `tsr-weights.*`, `tsr-alloc.*`, `tsr-wlayout.*` | ggml type to device format and back, the first-fit allocator, row repack with symmetric scatter and gather |
 | `tsr-kvbuf.*`, `tsr-msum.*`, `tsr-prof.*` | KV buffers, mask summaries, the plan dump for the profile report ([`docs/prof-dbg.md`](../../docs/prof-dbg.md) §3.1) |
 | `lower.cmake`, `sources.cmake` | `tsr_lower` (the ggml-free files, shared with `sw/rt`) and the source list that llama.cpp's `ggml/src/ggml-tesseract/CMakeLists.txt` (patch 0001) includes |
 
 The public C API is `ggml-tesseract.h` (from patch 0001). `ggml_backend_reg_get_proc_address` returns test hooks
-(`ggml_backend_tesseract_buffer_storage`, `_kv_plane`, `_mask_summary`, `_att_cfg`, and `_counters`, the device's PERF
-counters used by `tsr-mtp`).
+(`ggml_backend_tesseract_buffer_storage`, `_kv_plane`, `_mask_summary`, `_att_cfg`, `_counters`, the device's PERF
+counters used by `tsr-mtp`, and `_plan_counters`, the hits and builds of the plan cache).
 
 ## Environment
 

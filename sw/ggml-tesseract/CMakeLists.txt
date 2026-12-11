@@ -23,7 +23,7 @@ add_test(NAME ggml_tesseract_units COMMAND test-tsr-backend-units)
 # the planners), else they test the ggml-free parts only.
 if (TARGET ggml-base)
     target_sources(test-tsr-backend-units PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tsr-build.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tsr-weights.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/tsr-qsa-match.cpp)
+        ${CMAKE_CURRENT_SOURCE_DIR}/tsr-qsa-match.cpp ${CMAKE_CURRENT_SOURCE_DIR}/tsr-graph-index.cpp)
     target_include_directories(test-tsr-backend-units PRIVATE
         ${TESSERACT_ROOT}/third_party/llama.cpp/ggml/include ${TESSERACT_ROOT}/third_party/llama.cpp/ggml/src)
     target_link_libraries(test-tsr-backend-units PRIVATE ggml-base)
@@ -52,7 +52,7 @@ add_test(NAME ggml_tesseract_pivot COMMAND test-tsr-pivot)
 # Tesseract Pivot's ggml adapter (tsr-pivot-graph: units from nodes, the order constraints, the costs, the node validator) on
 # shape-only graphs in llama.cpp's node order (Gemma 4 26B-A4B and Qwen3.8 27B layers): needs ggml-base, like the builder tests.
 if (TARGET ggml-base)
-    add_executable(test-tsr-pivot-graph tests/test-tsr-pivot-graph.cpp tsr-pivot-graph.cpp tsr-build.cpp tsr-weights.cpp tsr-qsa-match.cpp)
+    add_executable(test-tsr-pivot-graph tests/test-tsr-pivot-graph.cpp tsr-pivot-graph.cpp tsr-build.cpp tsr-weights.cpp tsr-qsa-match.cpp tsr-graph-index.cpp)
     target_link_libraries(test-tsr-pivot-graph PRIVATE tsr_lower ggml-base)
     target_include_directories(test-tsr-pivot-graph PRIVATE
         ${TESSERACT_ROOT}/third_party/llama.cpp/ggml/include ${TESSERACT_ROOT}/third_party/llama.cpp/ggml/src)
@@ -91,9 +91,9 @@ set_tests_properties(ggml_tesseract_opl_launch_mock PROPERTIES ENVIRONMENT
 # The matcher of Qwen4's indexer region (tsr-qsa-match): graphs built with ggml as llama.cpp's build_qsa_sel builds them, the
 # nodes the QSA kinds replace, and the refusals. Needs ggml-base only (no device).
 if (TARGET ggml-base)
-    add_executable(test-tsr-qsa-match tests/test-tsr-qsa-match.cpp tsr-qsa-match.cpp)
+    add_executable(test-tsr-qsa-match tests/test-tsr-qsa-match.cpp tsr-qsa-match.cpp tsr-graph-index.cpp)
     target_link_libraries(test-tsr-qsa-match PRIVATE tsr_lower tsr_ref ggml-base)
-    target_include_directories(test-tsr-qsa-match PRIVATE ${TESSERACT_ROOT}/third_party/llama.cpp/ggml/include ${TESSERACT_ROOT}/sw/ctrl/include)
+    target_include_directories(test-tsr-qsa-match PRIVATE ${TESSERACT_ROOT}/third_party/llama.cpp/ggml/include ${TESSERACT_ROOT}/third_party/llama.cpp/ggml/src ${TESSERACT_ROOT}/sw/ctrl/include)
     target_compile_features(test-tsr-qsa-match PRIVATE cxx_std_17)
     target_compile_options(test-tsr-qsa-match PRIVATE -Wall -Wextra)
     set_target_properties(test-tsr-qsa-match PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

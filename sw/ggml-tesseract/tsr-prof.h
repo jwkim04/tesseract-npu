@@ -90,7 +90,7 @@ struct plan {
     std::vector<group> groups;
     std::vector<list> lists;
     std::vector<src> inputs;                 // tensors the split reads that another backend produced (copied in)
-    std::vector<std::string> dynamic;        // reasons the plan is rebuilt every time (staged MUL_MAT, converted weight)
+    std::vector<std::string> dynamic;        // reasons the plan is rebuilt every time (staged MUL_MAT, a conversion of a compute buffer)
 };
 
 struct launch {
