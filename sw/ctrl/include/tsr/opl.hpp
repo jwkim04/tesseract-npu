@@ -72,7 +72,8 @@ constexpr uint32_t RET_CRC            = 0x80000007u;
 // Kinds (SW §7.2). M6 implements NOP, JOIN and MUL_MAT; M7 the rest; 0x1E and 0x1F are the MoE kinds (the
 // lowest free numbers); 0x20 and 0x21 are the split MUL_MAT (the lowest free numbers after those);
 // 0x22 is FILL (the lowest free number after those); 0x2D-0x2F are the Gated DeltaNet kinds (numbered downward
-// from the top of the free range); 0x23-0x2C are free and 0x30-0x3F are test kinds.
+// from the top of the free range); 0x25 and 0x26 are the QSA kinds; 0x23, 0x24, 0x27-0x2C are free (or taken by other
+// kinds below) and 0x30-0x3F are test kinds.
 // ---------------------------------------------------------------------------------------------
 constexpr uint32_t K_NOP         = 0x00u;   // no tile ops; its ticket is "none"
 constexpr uint32_t K_JOIN        = 0x01u;   // SYNC NOP over dep0, dep1
@@ -95,6 +96,8 @@ constexpr uint32_t K_MUL_MAT_ID  = 0x1Fu;   // MoE: MUL_MAT with the weight chos
 constexpr uint32_t K_MUL_MAT_BEGIN = 0x20u; // MUL_MAT up to the MVM, one T-tile: its ST comes with the MUL_MAT_END (SW §7.4)
 constexpr uint32_t K_MUL_MAT_END = 0x21u;   // the ST of a MUL_MAT_BEGIN's y rows
 constexpr uint32_t K_FILL        = 0x22u;   // rows of one constant f32 word: a store with no source (SW §7.5, SW-109)
+constexpr uint32_t K_QSA_SCORE   = 0x25u;   // Qwen4's indexer: raw key store, pooling, pooled-key store, per-cell scores (SW §7.5, SW-125)
+constexpr uint32_t K_QSA_SELECT  = 0x26u;   // the selection of the best pools and the attention mask it gives (SW §7.5, SW-126)
 // Gated DeltaNet kinds (GDN software baseline; SW §7.10). Numbered from the top of the free range
 // downward: 0x30-0x3F stay the test kinds, 0x1E upward belongs to the next kinds of the other
 // extensions (MoE).
@@ -129,6 +132,8 @@ constexpr uint32_t kind_nargs(uint32_t kind) {
         case K_MUL_MAT_BEGIN: return 12u;
         case K_MUL_MAT_END: return 1u;
         case K_FILL:        return 5u;
+        case K_QSA_SCORE:   return 25u;
+        case K_QSA_SELECT:  return 12u;
         case K_SOFTPLUS:    return 6u;
         case K_SSM_CONV:    return 12u;
         case K_GATED_DELTA_NET: return 22u;
@@ -169,6 +174,8 @@ constexpr uint32_t kind_rev(uint32_t kind) {
         case K_MUL_MAT_BEGIN: return 1u;
         case K_MUL_MAT_END: return 1u;
         case K_FILL:        return 1u;
+        case K_QSA_SCORE:   return 1u;
+        case K_QSA_SELECT:  return 1u;
         case K_SOFTPLUS:    return 1u;
         case K_SSM_CONV:    return 1u;
         case K_GATED_DELTA_NET: return 2u;   // r2 (SW-78): with CAPS bit 8 (the VU's GDN op) and S_v >= 64 the fused path; else r1's bits
@@ -199,6 +206,8 @@ constexpr const char * kind_name(uint32_t kind) {
         case K_MUL_MAT_BEGIN: return "MUL_MAT_BEGIN";
         case K_MUL_MAT_END: return "MUL_MAT_END";
         case K_FILL:        return "FILL";
+        case K_QSA_SCORE:   return "QSA_SCORE";
+        case K_QSA_SELECT:  return "QSA_SELECT";
         case K_SOFTPLUS:    return "SOFTPLUS";
         case K_SSM_CONV:    return "SSM_CONV";
         case K_GATED_DELTA_NET: return "GATED_DELTA_NET";
@@ -402,6 +411,59 @@ constexpr uint32_t PRE_KVIDX_BYTES = 8u;    // SET_ROWS_KV cell index (I64)
 constexpr uint32_t MSUM_MAGIC = 0x4D55534Du, MSUM_GENERAL = 1u, MSUM_HDR_WORDS = 8u, MSUM_ROW_WORDS = 4u;
 constexpr uint32_t msum_bytes(uint32_t n_q) { return 4u * (MSUM_HDR_WORDS + MSUM_ROW_WORDS * n_q); }
 
+// Qwen4's sparse-attention indexer (SW §7.5, SW-124 to SW-126; docs/design/03-attention-kv.md AT-23). The index
+// cache of a layer is two device planes of E = 128 values per cell: RAW (the V layout: the raw key of every token,
+// quantized as q8_0) and MEM (the K layout: the pooled key of the pool a cell belongs to, at all four member cells).
+// Handles, strides in lines, f32 parameters as bit patterns, as for the kinds above.
+//
+// QSA_SCORE (0x25, two slots), per launch:
+//   1. the raw store: the T rows of KRAW (128 f32 each, KRAW_STRIDE lines apart) are quantized (QACT A32) and stored
+//      into RAW at the cells of the I64 indices at the preload byte KIDX (T of them), in token order;
+//   2. pooling: for each of the N_NEW entries i of NEWP (I32 [4, N_NEW], dense, a device tensor: entry i = the four
+//      member cells of a new pool) and NEWPOS (I32, the first N_NEW words: the position of the pool's first member):
+//      an entry whose four cells are equal is padding and is skipped; otherwise the pooled key is the mean of the
+//      four raw keys, RMS-normalized with the weight KNORM_W (n = 128, EPS, INV_D = 1/128), rotated (NEOX, ROPE_DIMS =
+//      n_dims | head_dim << 16, theta scale ROPE_TS, attention factor ROPE_M, frequency scale ROPE_FS) at its position,
+//      quantized, and stored into MEM at the four member cells;
+//   3. the score (unless a no-score flag is set): the query QIDX (G heads of 128 f32 per token, QIDX_STRIDE lines
+//      apart; normed and rotated by the records before it) against MEM: per cell, sum over the heads in order of
+//      max(q_h . k, 0) * W_HEAD. A token row of the output is n_kv f32 scores (ceil(n_kv/16) lines), then the
+//      maxima of each 16-cell group (ceil(that/16) lines); rows are SCORE_STRIDE lines apart. Which cells are scored is
+//      the token's PDESC row. The record is a no-op for cells outside it.
+// GEOM = E/64 (2) | LG << 16. T_HEADS = T | G << 16.
+namespace qsas {
+constexpr uint32_t SCORE = 0, SCORE_STRIDE = 1, KRAW = 2, KRAW_STRIDE = 3, QIDX = 4, QIDX_STRIDE = 5, RAW_PLANE = 6,
+                   MEM_PLANE = 7, GEOM = 8, KIDX = 9, NEWP = 10, NEWPOS = 11, N_NEW = 12, KNORM_W = 13, EPS = 14,
+                   INV_D = 15, ROPE_TS = 16, ROPE_M = 17, ROPE_FS = 18, ROPE_DIMS = 19, W_HEAD = 20, PDESC = 21,
+                   N_KV = 22, T_HEADS = 23, FLAGS = 24, NARGS = 25;
+constexpr uint32_t FLAG_POOL_ONLY = 1u << 0;     // steps 1 and 2 only (the selection is not this record's)
+constexpr uint32_t FLAG_SKIP_SCORE = 1u << 1;    // steps 1 and 2 only (every visible pool is selected by shape)
+constexpr uint32_t FLAGS_KNOWN = FLAG_POOL_ONLY | FLAG_SKIP_SCORE;
+constexpr uint32_t KPOOL = 4u;                   // cells per pool
+constexpr uint32_t D_IDX = 128u;                 // indexer head size = E of the planes
+constexpr uint32_t G_MAX = 8u;                   // indexer heads
+}  // namespace qsas
+// QSA_SELECT (0x26, one slot): the pools to keep, and the f32 mask FLASH_ATTN reads (its MASK handle: row t at MASK +
+// t * MASK_STRIDE lines, N_KV words and -inf up to a whole line). Per token row of the PDESC at the preload byte PDESC:
+// the visible pools are p0 .. p0 + nv - 1; with nv <= K every visible pool is kept, else the K best by score (the
+// SCORE rows of QSA_SCORE, SCORE_STRIDE lines apart; ties to the smaller pool number). The mask row is +0.0 at the
+// cells of the kept pools and at the tail cells, -inf elsewhere. Nothing is written when the PDESC header does not
+// ask for the mask (its rows are then all linear with nv <= K, and FLASH_ATTN reads them from its MSUM).
+// POOL_IDXS (I32 [4, N_POOL], dense) and POOL_CELLS (I32 [N_POOL]) are device tensors; only a row that is not
+// linear reads them.
+namespace qsel {
+constexpr uint32_t MASK = 0, MASK_STRIDE = 1, SCORE = 2, SCORE_STRIDE = 3, PDESC = 4, K = 5, N_KV = 6, T = 7,
+                   POOL_IDXS = 8, POOL_CELLS = 9, N_POOL = 10, FLAGS = 11, NARGS = 12;
+}  // namespace qsel
+// The pool descriptor (preload data, 64-byte aligned): a header of 8 words {PDESC_MAGIC, n_rows, n_kv, flags
+// (bit0 MASK), 4 x 0}, then per token row 8 words {flags (bit0 LINEAR), p0, nv, a, n_tail, tail0, tail1, tail2}.
+// LINEAR: pool p (p0 <= p < p0 + nv) has the member cells a + 4 (p - p0) + k (k < 4) and the tail cells are
+// a + 4 nv + j (j < n_tail <= 3); the tail cells t0 .. t2 are then informative. Not LINEAR: the cells of pool p
+// are POOL_IDXS[p][k], and the tail cells are tail0 .. tail(n_tail - 1).
+constexpr uint32_t PDESC_MAGIC = 0x43445351u, PDESC_MASK = 1u, PDESC_HDR_WORDS = 8u, PDESC_ROW_WORDS = 8u;
+constexpr uint32_t PDESC_LINEAR = 1u;
+constexpr uint32_t pdesc_bytes(uint32_t n_q) { return 4u * (PDESC_HDR_WORDS + PDESC_ROW_WORDS * n_q); }
+
 // ---------------------------------------------------------------------------------------------
 // Layouts
 // ---------------------------------------------------------------------------------------------
@@ -576,6 +638,13 @@ struct unary_args {      // UNARY (0x1B)
 struct fill_args {       // FILL (0x22); value: f32 bits
     uint32_t dst, dst_stride, n, rows, value;
 };
+struct qsa_score_args {  // QSA_SCORE (0x25); eps, inv_d, rope_ts, rope_m, rope_fs, w_head: f32 bits
+    uint32_t score, score_stride, kraw, kraw_stride, qidx, qidx_stride, raw_plane, mem_plane, geom, kidx, newp, newpos,
+        n_new, knorm_w, eps, inv_d, rope_ts, rope_m, rope_fs, rope_dims, w_head, pdesc, n_kv, t_heads, flags;
+};
+struct qsa_select_args { // QSA_SELECT (0x26)
+    uint32_t mask, mask_stride, score, score_stride, pdesc, k, n_kv, t, pool_idxs, pool_cells, n_pool, flags;
+};
 struct moe_route_args {  // MOE_ROUTE (0x1E)
     uint32_t logits, logits_stride, ids, ids_stride, w, n_expert, n_used, t, flags;
 };
@@ -652,6 +721,23 @@ template <> struct args_of<fill_args> {
     static constexpr uint32_t fill_args::* F[NARGS] = {&fill_args::dst, &fill_args::dst_stride, &fill_args::n,
         &fill_args::rows, &fill_args::value};
 };
+template <> struct args_of<qsa_score_args> {
+    static constexpr uint32_t NARGS = qsas::NARGS;
+    static constexpr uint32_t qsa_score_args::* F[NARGS] = {&qsa_score_args::score, &qsa_score_args::score_stride,
+        &qsa_score_args::kraw, &qsa_score_args::kraw_stride, &qsa_score_args::qidx, &qsa_score_args::qidx_stride,
+        &qsa_score_args::raw_plane, &qsa_score_args::mem_plane, &qsa_score_args::geom, &qsa_score_args::kidx,
+        &qsa_score_args::newp, &qsa_score_args::newpos, &qsa_score_args::n_new, &qsa_score_args::knorm_w,
+        &qsa_score_args::eps, &qsa_score_args::inv_d, &qsa_score_args::rope_ts, &qsa_score_args::rope_m,
+        &qsa_score_args::rope_fs, &qsa_score_args::rope_dims, &qsa_score_args::w_head, &qsa_score_args::pdesc,
+        &qsa_score_args::n_kv, &qsa_score_args::t_heads, &qsa_score_args::flags};
+};
+template <> struct args_of<qsa_select_args> {
+    static constexpr uint32_t NARGS = qsel::NARGS;
+    static constexpr uint32_t qsa_select_args::* F[NARGS] = {&qsa_select_args::mask, &qsa_select_args::mask_stride,
+        &qsa_select_args::score, &qsa_select_args::score_stride, &qsa_select_args::pdesc, &qsa_select_args::k,
+        &qsa_select_args::n_kv, &qsa_select_args::t, &qsa_select_args::pool_idxs, &qsa_select_args::pool_cells,
+        &qsa_select_args::n_pool, &qsa_select_args::flags};
+};
 template <> struct args_of<moe_route_args> {
     static constexpr uint32_t NARGS = moer::NARGS;
     static constexpr uint32_t moe_route_args::* F[NARGS] = {&moe_route_args::logits, &moe_route_args::logits_stride,
@@ -691,6 +777,7 @@ static_assert(args_layout_ok<ew_args>() && args_layout_ok<scale_args>() && args_
                   args_layout_ok<glu_args>() && args_layout_ok<rope_args>() && args_layout_ok<get_rows_args>() &&
                   args_layout_ok<set_rows_kv_args>() && args_layout_ok<flash_attn_args>() &&
                   args_layout_ok<cpy_args>() && args_layout_ok<unary_args>() && args_layout_ok<fill_args>() &&
+                  args_layout_ok<qsa_score_args>() && args_layout_ok<qsa_select_args>() &&
                   args_layout_ok<moe_route_args>() && args_layout_ok<mul_mat_id_args>(),
               "opl.hpp: M7 argument structs: one field per word, each once");
 static_assert(args_of<ew_args>::F[ew::B_PERIOD] == &ew_args::b_period && args_of<scale_args>::F[scl::B] == &scale_args::b &&
@@ -707,6 +794,10 @@ static_assert(args_of<ew_args>::F[ew::B_PERIOD] == &ew_args::b_period && args_of
                   args_of<cpy_args>::F[cpy::ROWS] == &cpy_args::rows &&
                   args_of<unary_args>::F[unary::FUNC] == &unary_args::func &&
                   args_of<fill_args>::F[fill::VALUE] == &fill_args::value &&
+                  args_of<qsa_score_args>::F[qsas::FLAGS] == &qsa_score_args::flags &&
+                  args_of<qsa_score_args>::F[qsas::SCORE] == &qsa_score_args::score &&
+                  args_of<qsa_select_args>::F[qsel::FLAGS] == &qsa_select_args::flags &&
+                  args_of<qsa_select_args>::F[qsel::K] == &qsa_select_args::k &&
                   args_of<moe_route_args>::F[moer::T] == &moe_route_args::t &&
                   args_of<moe_route_args>::F[moer::FLAGS] == &moe_route_args::flags &&
                   args_of<mul_mat_id_args>::F[mmid::EXP_STRIDE] == &mul_mat_id_args::exp_stride &&
@@ -721,12 +812,15 @@ static_assert(ew::NARGS == kind_nargs(K_ADD) && ew::NARGS == kind_nargs(K_MUL) &
                   moer::NARGS == kind_nargs(K_MOE_ROUTE) && mmid::NARGS == kind_nargs(K_MUL_MAT_ID) &&
                   mm::NARGS == kind_nargs(K_MUL_MAT) && mm::NARGS == kind_nargs(K_MUL_MAT_BEGIN) &&
                   mmend::NARGS == kind_nargs(K_MUL_MAT_END) && fill::NARGS == kind_nargs(K_FILL) &&
+                  qsas::NARGS == kind_nargs(K_QSA_SCORE) && qsel::NARGS == kind_nargs(K_QSA_SELECT) &&
                   softplus::NARGS == kind_nargs(K_SOFTPLUS) &&
                   sconv::NARGS == kind_nargs(K_SSM_CONV) && gdn::NARGS == kind_nargs(K_GATED_DELTA_NET),
               "opl.hpp: argument counts = the SW §7.2 table");
 static_assert(slots_for_nargs(fa::NARGS) == 2u && slots_for_nargs(rope::NARGS) == 1u &&
                   slots_for_nargs(gdn::NARGS) == 2u && slots_for_nargs(sconv::NARGS) == 1u,
               "FLASH_ATTN and GATED_DELTA_NET take two slots, ROPE and SSM_CONV one");
+static_assert(slots_for_nargs(qsas::NARGS) == 2u && slots_for_nargs(qsel::NARGS) == 1u,
+              "QSA_SCORE takes two slots, QSA_SELECT one");
 
 // A preload reference [off, off + bytes) inside a preload area of pre_lines lines, off a multiple
 // of `align` (a power of two).
@@ -737,6 +831,7 @@ constexpr bool pre_range_ok(uint32_t off, uint64_t bytes, uint32_t align, uint32
 // an SPM operand (ROPE positions) or where the kind addresses it by lines (the MSUM image); the
 // element size where only the RISC-V reads it (GET_ROWS ids, SET_ROWS_KV indices).
 constexpr uint32_t PRE_POS_ALIGN = 64u, PRE_ID_ALIGN = 4u, PRE_KVIDX_ALIGN = 8u, PRE_MSUM_ALIGN = 64u;
+constexpr uint32_t PRE_PDESC_ALIGN = 64u;   // the QSA pool descriptor (line-aligned; its rows are read by the RISC-V)
 
 // Structural checks of an M7 record's argument words that hold on every device (SW §7.2), with the
 // list's preload area of pre_lines lines: the enumerations (GLU variant, UNARY func, ROPE mode bits,
@@ -786,6 +881,15 @@ constexpr uint32_t check_args(uint32_t kind, const uint32_t * a, uint32_t n_args
             break;
         case K_UNARY:
             ok = a[unary::FUNC] <= unary::FUNC_MAX;
+            break;
+        case K_QSA_SCORE:
+            ok = (a[qsas::FLAGS] & ~qsas::FLAGS_KNOWN) == 0u &&
+                 pre_range_ok(a[qsas::KIDX], uint64_t(PRE_KVIDX_BYTES) * (a[qsas::T_HEADS] & 0xFFFFu), PRE_KVIDX_ALIGN,
+                              pre_lines) &&
+                 pre_range_ok(a[qsas::PDESC], pdesc_bytes(a[qsas::T_HEADS] & 0xFFFFu), PRE_PDESC_ALIGN, pre_lines);
+            break;
+        case K_QSA_SELECT:
+            ok = a[qsel::FLAGS] == 0u && pre_range_ok(a[qsel::PDESC], pdesc_bytes(a[qsel::T]), PRE_PDESC_ALIGN, pre_lines);
             break;
         case K_MOE_ROUTE:
             ok = a[moer::FLAGS] == 0u;
@@ -1105,6 +1209,13 @@ public:
     uint32_t add_fill(const fill_args & a, const uint32_t * deps = nullptr, uint32_t n_deps = 0, uint32_t kflags = 0) {
         return add_kind(K_FILL, a, deps, n_deps, kflags);
     }
+    uint32_t add_qsa_score(const qsa_score_args & a, const uint32_t * deps = nullptr, uint32_t n_deps = 0, uint32_t kflags = 0) {
+        return add_kind(K_QSA_SCORE, a, deps, n_deps, kflags);
+    }
+    uint32_t add_qsa_select(const qsa_select_args & a, const uint32_t * deps = nullptr, uint32_t n_deps = 0,
+                            uint32_t kflags = 0) {
+        return add_kind(K_QSA_SELECT, a, deps, n_deps, kflags);
+    }
     uint32_t add_moe_route(const moe_route_args & a, const uint32_t * deps = nullptr, uint32_t n_deps = 0,
                            uint32_t kflags = 0) {
         return add_kind(K_MOE_ROUTE, a, deps, n_deps, kflags);
@@ -1150,6 +1261,12 @@ public:
     uint32_t add_fill(const fill_args & a, std::initializer_list<uint32_t> deps, uint32_t kflags = 0) {
         return add_kind(K_FILL, a, deps, kflags);
     }
+    uint32_t add_qsa_score(const qsa_score_args & a, std::initializer_list<uint32_t> deps, uint32_t kflags = 0) {
+        return add_kind(K_QSA_SCORE, a, deps, kflags);
+    }
+    uint32_t add_qsa_select(const qsa_select_args & a, std::initializer_list<uint32_t> deps, uint32_t kflags = 0) {
+        return add_kind(K_QSA_SELECT, a, deps, kflags);
+    }
     uint32_t add_moe_route(const moe_route_args & a, std::initializer_list<uint32_t> deps, uint32_t kflags = 0) {
         return add_kind(K_MOE_ROUTE, a, deps, kflags);
     }
@@ -1176,6 +1293,7 @@ public:
     uint32_t pre_ids(uint32_t src, uint32_t n_ids) { return add_preload(src, PRE_ID_BYTES * n_ids); }
     uint32_t pre_kv_idx(uint32_t src, uint32_t n_rows) { return add_preload(src, PRE_KVIDX_BYTES * n_rows); }
     uint32_t pre_msum(uint32_t src, uint32_t n_q) { return add_preload(src, msum_bytes(n_q)); }
+    uint32_t pre_pdesc(uint32_t src, uint32_t n_q) { return add_preload(src, pdesc_bytes(n_q)); }
 
     // An f32 parameter's argument word (SW §7.2: f32 parameters are bit patterns the host computed).
     static uint32_t f32_bits(float f) {

@@ -7,6 +7,7 @@
 
 #include "elem_ref.hpp"
 #include "kvfa_ref.hpp"
+#include "qsa_ref.hpp"
 #include "rmsnorm_ref.hpp"
 #include "rope_ref.hpp"
 #include "tsr/opl.hpp"
@@ -111,6 +112,17 @@ int opl_exec(const uint8_t * blob, size_t bytes, const dram_view & d, const opl_
                 rc = flash_attn_ref(d, a, pre.data(), pre.size(), ck, cv, att);
                 break;
             }
+            case opl::K_QSA_SCORE: {
+                uint8_t * rp[TSR_NUM_CH_MAX];
+                uint8_t * mp[TSR_NUM_CH_MAX];
+                if (!planes(d, a[opl::qsas::RAW_PLANE], a[opl::qsas::GEOM], rp) || !planes(d, a[opl::qsas::MEM_PLANE], a[opl::qsas::GEOM], mp))
+                    return fail(why, OX_RANGE, i, r.kind, "an index plane is outside the DRAM view");
+                rc = qsa_score_ref(d, a, pre.data(), pre.size(), rp, mp, d.num_ch);
+                break;
+            }
+            case opl::K_QSA_SELECT:
+                rc = qsa_select_ref(d, a, pre.data(), pre.size());
+                break;
             case opl::K_ADD:
             case opl::K_MUL:
             case opl::K_SCALE:

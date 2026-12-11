@@ -1,5 +1,5 @@
 # sw/ctrl/tests/oplref.cmake — tsr_opl_ref: the host reference executor of an op-list blob (sw/ctrl/ref/opl_ref.cpp) with the
-# per-kind references it composes (mulmat_ref, elem_ref, rmsnorm_ref, rope_ref, kv_ref, fattn_ref), as one static PIC library.
+# per-kind references it composes (mulmat_ref, elem_ref, rmsnorm_ref, rope_ref, kv_ref, fattn_ref, qsa_ref), as one static PIC library.
 # Linked by the runtime sw/rt (tsr_rt: graph_run_ref) and by the tests of the framework-free encoders (ggml_tesseract_kinds).
 # Included by sw/ctrl/host/CMakeLists.txt (main project, after the snippets that define the kinds' tests).
 #
@@ -13,6 +13,7 @@ add_library(tsr_opl_ref STATIC
     ${TSR_CTRL_DIR}/ref/rmsnorm_ref.cpp
     ${TSR_CTRL_DIR}/ref/rope_ref.cpp
     ${TSR_CTRL_DIR}/ref/kv_ref.cpp
+    ${TSR_CTRL_DIR}/ref/qsa_ref.cpp
     ${TSR_CTRL_DIR}/ref/fattn_ref.cpp)
 set_target_properties(tsr_opl_ref PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF
                       POSITION_INDEPENDENT_CODE ON)

@@ -526,8 +526,12 @@ static void t_split() {
     CHECK(opl::kind_rev(opl::K_MUL_MAT_BEGIN) == 1u && opl::kind_rev(opl::K_MUL_MAT_END) == 1u, "revisions");
     CHECK(!strcmp(opl::kind_name(opl::K_MUL_MAT_BEGIN), "MUL_MAT_BEGIN") && !strcmp(opl::kind_name(opl::K_MUL_MAT_END), "MUL_MAT_END"),
           "names");
-    for (uint32_t k : {0x1Fu, 0x23u, 0x2Cu}) CHECK(k == 0x1Fu || (opl::kind_nargs(k) == opl::NARGS_UNDEF && opl::kind_rev(k) == 0u),
+    for (uint32_t k : {0x1Fu, 0x28u, 0x2Cu}) CHECK(k == 0x1Fu || (opl::kind_nargs(k) == opl::NARGS_UNDEF && opl::kind_rev(k) == 0u),
                                                     "0x23-0x2C stay free");
+    CHECK(opl::K_QSA_SCORE == 0x25u && opl::K_QSA_SELECT == 0x26u && opl::kind_nargs(opl::K_QSA_SCORE) == 25u && opl::kind_nargs(opl::K_QSA_SELECT) == 12u &&
+              opl::kind_rev(opl::K_QSA_SCORE) == 1u && opl::kind_rev(opl::K_QSA_SELECT) == 1u && !strcmp(opl::kind_name(opl::K_QSA_SCORE), "QSA_SCORE") &&
+              !strcmp(opl::kind_name(opl::K_QSA_SELECT), "QSA_SELECT"),
+          "QSA_SCORE and QSA_SELECT: numbers, argument counts, revisions, names");
     CHECK(opl::K_FILL == 0x22u && opl::kind_nargs(opl::K_FILL) == opl::fill::NARGS && opl::fill::NARGS == 5u && opl::kind_rev(opl::K_FILL) == 1u &&
               !strcmp(opl::kind_name(opl::K_FILL), "FILL"),
           "FILL: number, argument count, revision, name");

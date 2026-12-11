@@ -173,6 +173,10 @@ ticket kind_cpy(const volatile uint32_t * args, uint32_t n_args, uint32_t kflags
 ticket kind_unary(const volatile uint32_t * args, uint32_t n_args, uint32_t kflags, deps d, kind_ctx & ctx);
 // 0x22 FILL (SW §7.5; sw/ctrl/kernels/k_elem.cpp; no fast path):
 ticket kind_fill(const volatile uint32_t * args, uint32_t n_args, uint32_t kflags, deps d, kind_ctx & ctx);
+// The QSA kinds (SW §7.5, SW-124 to SW-126; sw/ctrl/kernels/k_qsa.cpp): 0x25 QSA_SCORE, 0x26 QSA_SELECT (no fast paths). QSA_SELECT
+// reads device-computed data with the RISC-V and joins inside the op stream, as the MoE kinds do.
+ticket kind_qsa_score(const volatile uint32_t * args, uint32_t n_args, uint32_t kflags, deps d, kind_ctx & ctx);
+ticket kind_qsa_select(const volatile uint32_t * args, uint32_t n_args, uint32_t kflags, deps d, kind_ctx & ctx);
 // The MoE kinds (SW §7.5, SW-60 to SW-65; sw/ctrl/kernels/k_moe.cpp): 0x1E MOE_ROUTE, 0x1F MUL_MAT_ID. They read
 // device-computed data with the RISC-V and join inside the op stream (header comment of k_moe.cpp).
 ticket kind_moe_route(const volatile uint32_t * args, uint32_t n_args, uint32_t kflags, deps d, kind_ctx & ctx);
