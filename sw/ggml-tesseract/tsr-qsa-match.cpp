@@ -71,6 +71,7 @@ bool tsr_qsa_match(ggml_cgraph * g, int i_sel, tsr_qsa_region * out, std::string
     if (!is_leaf_input(pidx, GGML_TYPE_I32) || !is_leaf_input(tail, GGML_TYPE_I32) || pidx->ne[0] != 4 || tail->ne[0] != 3) {
         return m.fail("the pool lists of the selection are not I32 graph inputs of 4 and 3 cells per entry", "", 0);
     }
+    if (sel->type != GGML_TYPE_F16) return m.fail("the selection's mask is not F16 (FLASH_ATTN's mask)", "", 0);
     out->sel = sel;
     out->pool_idxs = pidx;
     out->tail_idxs = tail;
@@ -145,6 +146,7 @@ bool tsr_qsa_match(ggml_cgraph * g, int i_sel, tsr_qsa_region * out, std::string
         if ((mode != GGML_ROPE_TYPE_NEOX && mode != GGML_ROPE_TYPE_IMROPE) || pf32(rope, 7) != 0.0f || pi32(rope, 15) != 0 || rope->src[2] != nullptr) {
             return m.fail("the pooled key's rotation is not a plain NEOX / IMROPE one", "", 0);
         }
+        out->imrope = mode == GGML_ROPE_TYPE_IMROPE;
         out->n_dims = pi32(rope, 1);
         out->freq_base = pf32(rope, 5);
         out->freq_scale = pf32(rope, 6);
@@ -177,6 +179,11 @@ bool tsr_qsa_match(ggml_cgraph * g, int i_sel, tsr_qsa_region * out, std::string
         for (int k = 0; k < 4; ++k) {
             const ggml_tensor * s = slices[k];
             if (s == nullptr || s->op != GGML_OP_VIEW || s->view_src == nullptr || s->view_offs != (size_t) k * s->view_src->nb[1]) return m.fail("a member slice is not the view of its member", "", 0);
+            // the slice of member k of every pool: [128, n_new] F32, the pools four gathered rows apart (a view of the reshape of the
+            // gather is a view of the gather itself)
+            if (s->type != GGML_TYPE_F32 || s->ne[0] != 128 || s->ne[1] != (int64_t) out->n_new || s->nb[1] != 4 * s->view_src->nb[1]) {
+                return m.fail("a member slice is not [128, n_new] with the stride of the pools", "", 0);
+            }
             m.in_region.insert(s);
             if (rows == nullptr) rows = s->view_src;
             else if (rows != s->view_src) return m.fail("the member slices are views of different tensors", "", 0);

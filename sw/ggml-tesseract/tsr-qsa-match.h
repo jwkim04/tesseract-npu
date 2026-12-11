@@ -15,7 +15,10 @@
 //   TOP_K_MASK(FILL(0), TOP_K(score, K), score, pool_idxs, tail_idxs)                [n_kv, T]
 // The nodes that the matcher absorbs (everything but the two projections and the q chain, which keep their records) are those
 // QSA_SCORE and QSA_SELECT replace. The matcher refuses what the kinds do not do: a constant that is not the one checked
-// (the FILL values, the 1/4), a node with a consumer outside the region, shapes that are not [128 x G] heads with kpool 4.
+// (the FILL values, the 1/4), a node with a consumer outside the region, shapes that are not [128 x G] heads with kpool 4,
+// a rotation of the pooled key that is not plain NEOX / IMROPE (YaRN, frequency factors), member slices of another shape or
+// stride, a mask that is not F16. The backend must refuse the layer on exactly this predicate (an op the backend takes at graph
+// build time cannot move to the CPU afterwards).
 #pragma once
 
 #include <cstdint>
@@ -47,6 +50,7 @@ struct tsr_qsa_region {
     int32_t n_dims = 0;                           // the rotation of the pooled key
     float freq_base = 0.0f, freq_scale = 1.0f, attn_factor = 1.0f;
     float w_head = 0.0f;                          // the FILL of the head weights
+    bool imrope = false;                          // the pooled key's rotation is IMROPE: tsr_qsa_build checks new_pool_pos (sections 0 to 2 equal)
     // the nodes (graph indices, ascending) the two records replace, the TOP_K_MASK last
     std::vector<int> absorbed;
 };

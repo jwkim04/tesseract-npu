@@ -9,10 +9,10 @@
 namespace opl = tsr::opl;
 
 namespace {
-bool fail(std::string * why, const char * fmt, unsigned a = 0, unsigned b = 0, unsigned c = 0) {
+bool fail(std::string * why, const char * fmt, int a = 0, int b = 0, int c = 0, int d = 0) {
     if (why != nullptr) {
         char buf[256];
-        snprintf(buf, sizeof buf, fmt, a, b, c);
+        snprintf(buf, sizeof buf, fmt, a, b, c, d);
         *why = buf;
     }
     return false;
@@ -24,6 +24,14 @@ bool tsr_qsa_build(const tsr_qsa_inputs & in, uint32_t mask_h, tsr_qsa_desc * ou
     if (in.n_tokens == 0 || in.n_pool == 0 || in.n_kv == 0 || in.k == 0 || in.pool_cells == nullptr || in.pool_idxs == nullptr ||
         in.pool_mask == nullptr || in.tail_idxs == nullptr) {
         return fail(why, "QSA inputs: %u tokens, %u pools, K %u", in.n_tokens, in.n_pool, in.k);
+    }
+    if (in.new_pool_pos != nullptr) {
+        for (uint32_t i = 0; i < in.n_new; ++i) {
+            const int32_t p0 = in.new_pool_pos[i], p1 = in.new_pool_pos[in.n_new + i], p2 = in.new_pool_pos[2u * in.n_new + i];
+            if (p0 != p1 || p0 != p2) {
+                return fail(why, "QSA new pool %u has M-RoPE positions that differ between sections (t %d, h %d, w %d)", i, p0, p1, p2);
+            }
+        }
     }
     out->rows.resize(in.n_tokens);
     out->all_linear = out->all_small = true;

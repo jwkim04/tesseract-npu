@@ -33,6 +33,10 @@ struct knobs {
     const char * cache_name = "cache_idx_k_l3";
     bool extra_consumer = false;
     int rope_mode = GGML_ROPE_TYPE_IMROPE;
+    float ext_factor = 0.0f;           // YaRN: the pooled key's rotation
+    bool freq_factors = false;         // a frequency factor tensor on the pooled key's rotation
+    bool bad_stride = false;           // the member slices with the stride of a row instead of the stride of a pool
+    ggml_type mask_type = GGML_TYPE_F16;
 };
 
 struct built {
@@ -78,14 +82,15 @@ static built build(const knobs & k) {
     rows = ggml_reshape_3d(c, rows, D, 4, k.n_new);
     ggml_tensor * pooled_new = nullptr;
     for (int64_t i = 0; i < 4; ++i) {
-        ggml_tensor * slice = ggml_view_2d(c, rows, D, k.n_new, rows->nb[2], i * rows->nb[1]);
+        ggml_tensor * slice = ggml_view_2d(c, rows, D, k.n_new, k.bad_stride ? rows->nb[1] : rows->nb[2], i * rows->nb[1]);
         pooled_new = pooled_new ? ggml_add(c, pooled_new, slice) : ggml_cont(c, slice);
     }
     pooled_new = ggml_scale(c, pooled_new, k.quarter);
     ggml_tensor * extra = k.extra_consumer ? ggml_sqr(c, pooled_new) : nullptr;
     pooled_new = ggml_mul(c, ggml_rms_norm(c, pooled_new, 1e-6f), knorm);
     pooled_new = ggml_reshape_3d(c, pooled_new, D, 1, k.n_new);
-    pooled_new = ggml_rope_multi(c, pooled_new, new_pos, nullptr, 64, const_cast<int *>(sections), k.rope_mode, 4096, 1.0e7f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    ggml_tensor * ff = k.freq_factors ? ggml_new_tensor_1d(c, GGML_TYPE_F32, 32) : nullptr;
+    pooled_new = ggml_rope_multi(c, pooled_new, new_pos, ff, 64, const_cast<int *>(sections), k.rope_mode, 4096, 1.0e7f, 1.0f, k.ext_factor, 1.0f, 0.0f, 0.0f);
     pooled_new = ggml_reshape_2d(c, pooled_new, D, k.n_new);
     ggml_tensor * scat = ggml_set_rows(c, pooled_v, pooled_new, new_rep);
     ggml_tensor * pooled = ggml_get_rows(c, pooled_v, pool_cells);
@@ -97,7 +102,7 @@ static built build(const knobs & k) {
     ggml_tensor * weights = ggml_fill(c, ggml_new_tensor_2d(c, GGML_TYPE_F32, k.G, T), k.w);
     ggml_tensor * score = ggml_lightning_indexer(c, q, pooled, weights, pool_mask);
     ggml_tensor * top_k = ggml_top_k(c, score, (int) std::min<int64_t>(k.K, k.n_pool));
-    ggml_tensor * keepf = ggml_fill(c, ggml_new_tensor_1d(c, GGML_TYPE_F16, k.n_kv), k.keep);
+    ggml_tensor * keepf = ggml_fill(c, ggml_new_tensor_1d(c, k.mask_type, k.n_kv), k.keep);
     ggml_tensor * sel = ggml_top_k_mask(c, keepf, top_k, score, pool_idxs, tail_idxs);
 
     b.g = ggml_new_graph(c);
@@ -117,6 +122,7 @@ static void ok_case(const char * what, const knobs & k) {
     CHECK(ok, "%s: %s", what, why.c_str());
     if (ok) {
         CHECK(r.T == k.T && r.G == k.G && r.n_new == k.n_new && r.n_pool == k.n_pool && r.n_kv == k.n_kv && r.K == (uint32_t) std::min(k.K, k.n_pool), "%s: shapes", what);
+        CHECK(r.imrope == (k.rope_mode == GGML_ROPE_TYPE_IMROPE), "%s: the rotation's mode (IMROPE %d)", what, (int) r.imrope);
         CHECK(r.n_dims == 64 && r.freq_base == 1.0e7f && r.attn_factor == 1.0f && r.eps == 1e-6f, "%s: numbers", what);
         CHECK(r.k_raw != nullptr && r.k_raw->op == GGML_OP_MUL_MAT && r.q != nullptr && r.q->op == GGML_OP_ROPE && r.cache != nullptr &&
                   strcmp(r.cache->name, k.cache_name) == 0 && r.sel == ggml_graph_node(b.g, b.i_sel),
@@ -193,6 +199,11 @@ int main() {
     { knobs k; k.extra_consumer = true; refuse_case("a consumer of the mean", k, "reads a node of the region"); }
     { knobs k; k.G = 9; refuse_case("9 heads", k, "ROPE result"); }
     { knobs k; k.rope_mode = GGML_ROPE_TYPE_NORMAL; refuse_case("a normal rotation", k, "plain NEOX"); }
+    // what the kinds do not do in the pooled key's rotation, the slices and the mask (the backend refuses the layer on the same predicate)
+    { knobs k; k.ext_factor = 1.0f; refuse_case("a YaRN rotation (ext_factor)", k, "plain NEOX"); }
+    { knobs k; k.freq_factors = true; refuse_case("frequency factors", k, "plain NEOX"); }
+    { knobs k; k.bad_stride = true; refuse_case("member slices with another stride", k, "stride of the pools"); }
+    { knobs k; k.mask_type = GGML_TYPE_F32; refuse_case("an F32 mask", k, "F16"); }
     // not a TOP_K_MASK node
     {
         built b = build(knobs{});

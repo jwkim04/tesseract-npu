@@ -1380,6 +1380,26 @@ static void test_qsa_producer() {
     bad.mask[40] = 0u;                                         // a second run
     in.pool_mask = bad.mask.data();
     CHECK(!tsr_qsa_build(in, 0, &d, &why) && why.find("one run") != std::string::npos, "two runs are refused: %s", why.c_str());
+    // the IMROPE positions of the new pools (QSA_SCORE rotates with section 0): equal sections pass, any difference is refused
+    bad = make_scn({ one }, { { 0, 20 } }, 2048, 64, 4);
+    in.pool_mask = bad.mask.data();
+    const uint32_t n_new = 3;
+    std::vector<int32_t> npos(4u * n_new, 0);
+    for (uint32_t i = 0; i < n_new; ++i) npos[i] = npos[n_new + i] = npos[2u * n_new + i] = (int32_t) (8u + 4u * i);
+    npos[3u * n_new + 1] = 77;                                 // the fourth section is not rotated with
+    in.new_pool_pos = npos.data();
+    in.n_new = n_new;
+    CHECK(tsr_qsa_build(in, 0, &d, &why), "equal M-RoPE sections are accepted: %s", why.c_str());
+    for (uint32_t sec = 1; sec <= 2; ++sec) {
+        for (uint32_t i = 0; i < n_new; ++i) {
+            npos[sec * n_new + i] += 1;
+            CHECK(!tsr_qsa_build(in, 0, &d, &why) && why.find("M-RoPE") != std::string::npos,
+                  "section %u of pool %u differing is refused: %s", sec, i, why.c_str());
+            npos[sec * n_new + i] -= 1;
+        }
+    }
+    in.new_pool_pos = nullptr;                                 // a NEOX rotation has no sections
+    CHECK(tsr_qsa_build(in, 0, &d, &why), "no positions to check: %s", why.c_str());
 }
 
 // ---------------------------------------------------------------------------------------------
