@@ -408,7 +408,9 @@ if (TARGET llama AND TARGET tsr_tiny_models AND TARGET ggml-tesseract)
     foreach (_c "state|state|TSR_SIM_TMAX=1" "state_tmax4|state|TSR_SIM_TMAX=4"
                 "ctx_4096|ctx 4096 1 80|TSR_SIM_TMAX=1" "ctx_32768|ctx 32768 1 80|TSR_SIM_TMAX=1" "ctx_131072|ctx 131072 1 40|TSR_SIM_TMAX=1"
                 "np2|ctx 4096 2 60|TSR_SIM_TMAX=4" "np5|ctx 4096 5 60|TSR_SIM_TMAX=8" "np5_tmax1|ctx 4096 5 60|TSR_SIM_TMAX=1"
-                "no_qsa|ctx 4096 1 80|TSR_SIM_TMAX=1@TSR_KINDS=all,-QSA_SCORE")
+                "no_qsa|ctx 4096 1 80|TSR_SIM_TMAX=1@TSR_KINDS=all,-QSA_SCORE"
+                # llama.cpp's attention rotation on (the default with a q8_0 cache): the indexer cache stays on the host, the run goes through
+                "rot_default|ctx 4096 1 80|TSR_SIM_TMAX=1@LLAMA_ATTN_ROT_DISABLE=0")
         string(REPLACE "|" ";" _f "${_c}")
         list(GET _f 0 _n)
         list(GET _f 1 _args)
@@ -418,6 +420,29 @@ if (TARGET llama AND TARGET tsr_tiny_models AND TARGET ggml-tesseract)
         add_test(NAME ggml_tesseract_qwen4_indexer_${_n} COMMAND test-tsr-qwen4-indexer ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf ${_args})
         set_tests_properties(ggml_tesseract_qwen4_indexer_${_n} PROPERTIES TIMEOUT 900
             ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;LLAMA_ATTN_ROT_DISABLE=1;${_env}")
+    endforeach()
+    # The device logits against those with the indexer on the CPU, bit for bit (TSR_KINDS=all,-QSA_SCORE,-QSA_SELECT: the cache lives on the host and the
+    # CPU selects with the inputs the device made): the rows of several sequences whose pools are not one run of consecutive cells (the general rows of
+    # QSA_SELECT, np2 and np5), and a ubatch of more tokens than a QSA_SCORE record takes (the pool-only stores in several records: chunks of 64 and of 8 tokens with
+    # TSR_TEST_QSA_CHUNK, and the real ubatch of 2,048 tokens against the chunk of 2,000, a slow test).
+    # The CPU-only comparison of those runs is a sanity bound: the selection flips between the two numerics.
+    foreach (_c "np2_hostsel|4096 2 60|TSR_SIM_TMAX=4" "np5_hostsel|4096 5 60|TSR_SIM_TMAX=8" "chunk64|4096 1 300 256|TSR_SIM_TMAX=1@TSR_TEST_QSA_CHUNK=64"
+                "chunk8_tmax4|4096 1 120 64|TSR_SIM_TMAX=4@TSR_TEST_QSA_CHUNK=8" "ub2048|4096 1 2100 2048|TSR_SIM_TMAX=1")
+        string(REPLACE "|" ";" _f "${_c}")
+        list(GET _f 0 _n)
+        list(GET _f 1 _args)
+        list(GET _f 2 _env)
+        string(REPLACE "@" ";" _env "${_env}")
+        add_test(NAME ggml_tesseract_qwen4_indexer_${_n}
+                 COMMAND sh -c "rm -f \"$0\" && TSR_TEST_DUMP=\"$0\" \"$1\" \"$2\" ctx $3 && \
+                               TSR_KINDS=all,-QSA_SCORE,-QSA_SELECT TSR_TEST_COMPARE=\"$0\" \"$1\" \"$2\" ctx $3"
+                         ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/qwen4_indexer_${_n}.logits $<TARGET_FILE:test-tsr-qwen4-indexer>
+                         ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf "${_args}")
+        set_tests_properties(ggml_tesseract_qwen4_indexer_${_n} PROPERTIES TIMEOUT 1800
+            ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;LLAMA_ATTN_ROT_DISABLE=1;${_env}")
+        if (_n STREQUAL "ub2048")           # 4 minutes alone: the chunk tests above take the same path with a short ubatch
+            set_tests_properties(ggml_tesseract_qwen4_indexer_${_n} PROPERTIES LABELS slow)
+        endif()
     endforeach()
 endif()
 

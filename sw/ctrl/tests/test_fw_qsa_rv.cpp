@@ -18,7 +18,9 @@
 //             both      a list with QSA_SCORE, then QSA_SELECT on its score rows; a NaN in the pooled key of a pool (its score
 //                       and group maximum must be NaN, its cells -inf in the mask)
 //             errors    records with bad cells (a score cell, a member cell of a pool that is kept or dropped, a tail cell
-//                       outside the cache): KERNEL_ERR / RET_BAD_RECORD
+//                       outside the cache), and QSA_SCORE records that score with a descriptor entry cut short (the header alone,
+//                       one row short; the whole descriptor and the POOL_ONLY / SKIP_SCORE forms with the header alone are
+//                       accepted): KERNEL_ERR / RET_BAD_RECORD
 //             cpu       QSA_SCORE and QSA_SELECT against ggml-cpu running the layer of llama.cpp b13085 (LIGHTNING_INDEXER, TOP_K_MASK,
 //                       the pooled key chain): the scores within a stated bound of the row's largest, the masks equal
 //       Every run fills the stack of the image (8 KiB) and reports how deep a launch went; more than 6 KiB fails.
@@ -688,6 +690,8 @@ struct scp {
     bool trap = false;                // the raw keys of make_planes' order trap
     int nan_pool = -1;                // the pooled key of this pool of row 0 (linear, a = 0) makes its dot product inf - inf = NaN: its
                                       // score and group maximum must be NaN and QSA_SELECT must drop it
+    uint32_t pdesc_rows = ~0u;        // the rows of the descriptor that the record's preload entry (the last of the area) holds: fewer than T cuts it short
+    bool err = false;                 // the kernel must refuse the record (KERNEL_ERR / BAD_RECORD)
 };
 
 void make_score(const scp & p, std::vector<qcase> & out) {
@@ -775,6 +779,8 @@ void make_score(const scp & p, std::vector<qcase> & out) {
         const std::vector<uint32_t> img = pdesc_image(T, p.n_kv, p.then_select, pd);
         memcpy(pdb.data(), img.data(), pdb.size());
     }
+    if (p.pdesc_rows < T) pdb.resize(4u * (tsr::opl::PDESC_HDR_WORDS + tsr::opl::PDESC_ROW_WORDS * p.pdesc_rows));     // a descriptor cut short
+    q.err = p.err;
     list_builder lb(q);
     const uint32_t pre_k = lb.pre(kidx_h, kidx, true);
     const uint32_t pre_pd = lb.pre(pdesc_h, pdb, false);
@@ -856,7 +862,34 @@ std::vector<scp> score_cases() {
     v.push_back({ "skip-score", 4, 512, 3, 4, 100, 2, {}, qs::FLAG_SKIP_SCORE, 3, 0 });
     v.push_back({ "freq-scale", 4, 512, 1, 4, 100, 3, { lin(0, 40) }, 0, 3, 0, true });
     v.push_back({ "no-new", 4, 512, 2, 4, 100, 0, { lin(0, 40), lin(0, 41) }, 0, 3, 0 });
+    // the descriptor's rows are read only by a record that scores: with POOL_ONLY or SKIP_SCORE the preload entry is the header alone and the record is
+    // accepted (the next cases are refused with the scoring form)
+    {
+        scp h = { "pool-only-header", 8, 1024, 40, 4, 300, 12, {}, qs::FLAG_POOL_ONLY, 3, 4 };
+        h.pdesc_rows = 0;
+        v.push_back(h);
+        scp k = { "skip-score-header", 4, 512, 3, 4, 100, 2, {}, qs::FLAG_SKIP_SCORE, 3, 0 };
+        k.pdesc_rows = 0;
+        v.push_back(k);
+    }
     v.push_back({ "order-trap", 4, 512, 1, 4, 200, 6, { lin(0, 40) }, 0, 0, 0, false, false, false, 8, true });
+    return v;
+}
+
+// QSA_SCORE records that score and whose descriptor entry is cut short: the header alone, and one row short (the kernel reads T rows of it)
+std::vector<scp> score_error_cases() {
+    std::vector<scp> v;
+    auto lin = [](uint32_t a, uint32_t nv) { rowp r; r.linear = true; r.a = a; r.nv = nv; return r; };
+    scp h = { "bad-pdesc-header-only", 4, 512, 3, 4, 100, 2, { lin(0, 20), lin(0, 21), lin(0, 22) }, 0, 3, 0 };
+    h.pdesc_rows = 0;
+    h.err = true;
+    v.push_back(h);
+    scp r1 = { "bad-pdesc-one-row-short", 4, 512, 2, 4, 100, 2, { lin(0, 20), lin(0, 21) }, 0, 3, 0 };
+    r1.pdesc_rows = 1;
+    r1.err = true;
+    v.push_back(r1);
+    scp ok = { "pdesc-whole", 4, 512, 2, 4, 100, 2, { lin(0, 20), lin(0, 21) }, 0, 3, 0 };      // the same record with its whole descriptor: accepted
+    v.push_back(ok);
     return v;
 }
 
@@ -1180,6 +1213,13 @@ int main(int argc, char ** argv) {
                 selp s = p;
                 s.t_max = tm;
                 make_select(s, cases);
+            }
+        for (const auto & p : score_error_cases())
+            for (uint32_t tm : tmaxs) {
+                scp s = p;
+                s.t_max = tm;
+                if (s.T > tm) continue;                             // the score takes T <= T_MAX
+                make_score(s, cases);
             }
     } else if (group == "score" || group == "both") {
         for (const auto & p : group == "score" ? score_cases() : both_cases())

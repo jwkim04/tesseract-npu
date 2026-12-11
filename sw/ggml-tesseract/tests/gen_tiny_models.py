@@ -45,6 +45,9 @@ graphs from (SW §8 "Ops in the two model families"):
                           expert on every layer; the indexer keeps 16 cells (4 pools of 4): the selection runs from 20 tokens on
   qwen4-tiny-wide-q8_0.gguf
                           the same weights with an indexer budget of 256 cells (64 pools): every pool of a short sequence is selected
+  qwen4-tiny-2pool-q8_0.gguf
+                          8 layers: the first four of the file above, then Gated DeltaNet 4-6 and a second QSA layer 7 (two indexer
+                          caches and two k-pool layers in one graph)
   qwen4-tiny-q4km.gguf    the same weights in the types of the ggml-org Q4_K_M file: Q4_K experts, BF16 where that file has BF16,
                           Q8_0 for the rest, F32 for norms, router and convolution taps
   qwen4-tiny-mtp-q8_0.gguf
@@ -604,7 +607,7 @@ def qwen4_types(name: str, arr: np.ndarray, variant: str) -> QT:
     return QT.Q8_0
 
 
-def qwen4_spec(seed: int, top_k: int = 16, mtp: bool = False) -> dict:
+def qwen4_spec(seed: int, top_k: int = 16, mtp: bool = False, layers: int = 4, qsa_layers: tuple = ()) -> dict:
     """Qwen4-35B-A3B (llama.cpp "qwen4exp"): hyper-connections, Gated DeltaNet and sparse-attention layers, a PLE module,
     a MoE with a shared expert. Tensor names, ggml shapes and metadata keys are those of the ggml-org GGUFs.
 
@@ -618,8 +621,11 @@ def qwen4_spec(seed: int, top_k: int = 16, mtp: bool = False) -> dict:
     top_k is the indexer's budget in cells: 16 is 4 pools, so the selection runs from 20 tokens on; 256 is
     64 pools, which a sequence of up to 255 tokens never fills.
     mtp: the sidecar of the real mtp-*.gguf: block_count 5 with block 4 alone (a QSA layer with its MoE), the nextn tensors, the
-    trunk's token_embd and output, no PLE and no per-layer table."""
-    E, V, L = 256, 64, 4
+    trunk's token_embd and output, no PLE and no per-layer table.
+    layers: 8 gives two QSA layers (3 and 7, each with its own indexer cache, pooled keys and mask) in one graph; the first four
+    layers are the 4-layer file's."""
+    E, V, L = 256, 64, layers
+    qsa_at = set(qsa_layers) if qsa_layers else {il for il in range(L) if il % 4 == 3}
     HC, LR = 4, 256
     HD, NI = HC * E, LR + HC                      # 1024 stream width, 260 rows of down_inject
     S, HK, HV = 32, 4, 16                         # Gated DeltaNet: state size, key heads, value heads
@@ -687,8 +693,8 @@ def qwen4_spec(seed: int, top_k: int = 16, mtp: bool = False) -> dict:
     ple_rows = (sum(primes) + 511) // 512 * 512
     voc = vocab_qwen4()
     n_layer_all = L + (1 if mtp else 0)
-    ratios = [0] * (L - 1) + [KPOOL] + ([KPOOL] if mtp else [])
-    recurrent = [True] * (L - 1) + [False] + ([False] if mtp else [])
+    ratios = [KPOOL if il in qsa_at else 0 for il in range(L)] + ([KPOOL] if mtp else [])
+    recurrent = [il not in qsa_at for il in range(L)] + ([False] if mtp else [])
 
     t["token_embd.weight"] = n((V, E), 1.0)
     t["output_hc_norm.weight"] = n((HD,), 0.1, 1.0)
@@ -698,7 +704,7 @@ def qwen4_spec(seed: int, top_k: int = 16, mtp: bool = False) -> dict:
     t["per_layer_token_embd.weight"] = np.concatenate(
         [n((sum(primes), PDIM), 1.0), np.zeros((ple_rows - sum(primes), PDIM), np.float32)])
     for il in range(L):
-        block(il, f"blk.{il}.", r, il == L - 1, il == PLE_LAYER)
+        block(il, f"blk.{il}.", r, il in qsa_at, il == PLE_LAYER)
     if mtp:
         trunk = {k: v for k, v in t.items() if k in ("token_embd.weight", "output.weight")}
         t.clear()
@@ -713,7 +719,7 @@ def qwen4_spec(seed: int, top_k: int = 16, mtp: bool = False) -> dict:
         t[p + "hc_head_down.weight"] = rm.normal((LR, HD), 1.0 / math.sqrt(HD))
         t[p + "hc_head_up.weight"] = rm.normal((HD, LR), 2.0 / math.sqrt(LR))
 
-    name = "qwen4-tiny" + ("-mtp" if mtp else "-wide" if top_k > 16 else "")
+    name = "qwen4-tiny" + ("-mtp" if mtp else "-wide" if top_k > 16 else "-2pool" if layers == 8 else "")
     kv = {
         "general.architecture": "qwen4exp",
         "general.type": "model",
@@ -967,11 +973,12 @@ def check_qwen4_contract(r: "gguf.GGUFReader", variant: str) -> None:
     need(FX % 256 == 0, f"expert width {FX} is not a multiple of 256 (Q4_K rows)")
     need(top_k == (256 if wide else 16), f"indexer budget {top_k}")
     ratios = [int(x) for x in kv("attention.compress_ratios")]
-    need(ratios == [0] * (L - 1) + [4] * (L_all - L + 1) and len(ratios) == L_all, f"compress ratios {ratios}: pools of 4 cells on the QSA layers")
+    need(ratios == [4 if il % 4 == 3 else 0 for il in range(L)] + [4] * (L_all - L) and len(ratios) == L_all,
+         f"compress ratios {ratios}: pools of 4 cells on the QSA layers")
     rec = [bool(x) for x in kv("attention.recurrent_layers")]
-    need(rec == [True] * (L - 1) + [False] * (L_all - L + 1), f"recurrent layers {rec}: 3 Gated DeltaNet to 1 QSA")
+    need(rec == [il % 4 != 3 for il in range(L)] + [False] * (L_all - L), f"recurrent layers {rec}: 3 Gated DeltaNet to 1 QSA")
     if not mtp:
-        need(L == 4, f"{L} layers")
+        need(L == (8 if name.endswith("-2pool") else 4), f"{L} layers")
         need((kv("ssm.state_size"), kv("ssm.group_count"), kv("ssm.time_step_rank"), kv("ssm.conv_kernel")) == (32, 4, 16, 4),
              "Gated DeltaNet of S 32, 4 key heads, 16 value heads, kernel 4")
         pk, ng, per = kv("ple.conv_kernel"), kv("ple.ngram_size"), kv("ple.heads_per_ngram")
@@ -1033,7 +1040,7 @@ def check_model(spec: dict, variant: str, path: Path) -> None:
 
 
 SPECS = {"qwen2": qwen2_spec, "qwen35": qwen35_spec, "qwen35big": lambda seed: qwen35_spec(seed, True), "gemma4": gemma4_spec,
-         "qwen4": qwen4_spec, "qwen4wide": lambda seed: qwen4_spec(seed, 256), "qwen4mtp": lambda seed: qwen4_spec(seed, 16, True),
+         "qwen4": qwen4_spec, "qwen4wide": lambda seed: qwen4_spec(seed, 256), "qwen4two": lambda seed: qwen4_spec(seed, 16, False, 8), "qwen4mtp": lambda seed: qwen4_spec(seed, 16, True),
          "gemma4shared": lambda seed: gemma4_spec(seed, True), "gemma4moe": lambda seed: gemma4_spec(seed, False, True), "qwen3moe": qwen3moe_spec, "qwen35mtp": lambda seed: qwen35_spec(seed, False, True),
          "qwen35bigmtp": lambda seed: qwen35_spec(seed, True, True)}
 OUTPUTS = [("qwen2-tiny-q8_0.gguf", "qwen2", "q8_0"),
@@ -1050,6 +1057,7 @@ OUTPUTS = [("qwen2-tiny-q8_0.gguf", "qwen2", "q8_0"),
            ("qwen4-tiny-q8_0.gguf", "qwen4", "q8_0"),
            ("qwen4-tiny-wide-q8_0.gguf", "qwen4wide", "q8_0"),
            ("qwen4-tiny-q4km.gguf", "qwen4", "q4km"),
+           ("qwen4-tiny-2pool-q8_0.gguf", "qwen4two", "q8_0"),
            ("qwen4-tiny-mtp-q8_0.gguf", "qwen4mtp", "mtp")]
 
 

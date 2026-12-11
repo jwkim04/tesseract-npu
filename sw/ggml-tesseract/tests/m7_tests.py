@@ -51,10 +51,11 @@ pivot   Tesseract Pivot, the graph scheduler (docs/design/07-graph-scheduler.md;
         tokens in verification windows (--verify-k, the batches of speculative decoding) must be bit-identical too, the pass must have
         made at least --min-moves moves (its TSR_DEBUG lines), every structure must have been searched once and every later graph of it
         must have got the remembered order, with one structure per node count (the permutation is a function of the graph's structure:
-        ggml-alloc replays the reserve graph's allocation by node index) and the knob off none. --expect moe | gdn checks the decode launch of the
+        ggml-alloc replays the reserve graph's allocation by node index) and the knob off none. --expect moe | gdn | qsa checks the decode launch of the
         pass-on run (TSR_DEBUG=2's record listing): moe: in every layer the dense ffn_gate product is a MUL_MAT_BEGIN in front of the
         MOE_ROUTE and its MUL_MAT_END comes after the layer's MUL_MAT_ID records, the up product's END too; gdn: in every layer with a
-        GATED_DELTA_NET record the z product is a MUL_MAT_BEGIN in front of it with its MUL_MAT_END behind it.
+        GATED_DELTA_NET record the z product is a MUL_MAT_BEGIN in front of it with its MUL_MAT_END behind it; qsa: QSA_SCORE and QSA_SELECT
+        are adjacent records and no matrix product streams beneath the selection (PV-20: the projections come first in llama.cpp's graph).
 ops     test-backend-ops on the device for one op filter: every supported case must pass, at least
         --min-run cases must be supported (so that a supports_op regression cannot pass as "all
         unsupported"), and the unsupported cases are counted and listed (the full list in --list).
@@ -477,17 +478,6 @@ def cmd_knob(a: argparse.Namespace) -> int:
             fails.append(f"the run with {' '.join(a.env)} has no log line matching /{a.expect_log}/")
         if n_def != 0:
             fails.append(f"the default run has {n_def} log lines matching /{a.expect_log}/")
-    if a.close_kl > 0.0:
-        # not bit for bit: the knob moves work to the CPU, whose libm and summation order differ (the kinds' own corners); the logits agree at the
-        # level of klcheck's criterion, the mean KL against the default run and its top-1 agreement
-        rc = run([kl, "compare", "--ref", str(out / "default.klc"), "--dev", str(out / "knob.klc"), "--min-kl", str(a.close_kl),
-                  "--min-top1", str(a.close_top1), "-q"])
-        if rc != 0:
-            fails.append(f"the logits with {' '.join(a.env)} differ from the default's by more than a mean KL of {a.close_kl} or a top-1 of {a.close_top1}")
-        for f in fails:
-            print(f"m7_tests: FAIL: {f}")
-        print(f"m7_tests: {'FAIL' if fails else 'PASS'}: logits {'close' if rc == 0 else 'DIFFER'} with {' '.join(a.env)} (files in {out})")
-        return 1 if fails else 0
     if a.expect_log_default:
         rx = re.compile(a.expect_log_default)
         n_def = sum(1 for l in logs["default"] if rx.search(l))
@@ -496,6 +486,26 @@ def cmd_knob(a: argparse.Namespace) -> int:
             fails.append(f"the default run has no log line matching /{a.expect_log_default}/")
         if n_knob != 0:
             fails.append(f"the run with {' '.join(a.env)} has {n_knob} log lines matching /{a.expect_log_default}/")
+    if a.close_kl > 0.0:
+        # not bit for bit: the knob moves work to the CPU, whose libm and summation order differ (the kinds' own corners); the logits agree at the
+        # level of the two bounds, the mean KL against the default run and the top-1 agreement. klcheck compare applies a KL bound only together
+        # with a floor, so the mean KL is read from its report and compared here.
+        rc = run([kl, "compare", "--ref", str(out / "default.klc"), "--dev", str(out / "knob.klc"), "--json", str(out / "close.json"),
+                  "--min-top1", str(a.close_top1), "-q"])
+        summary = json.loads((out / "close.json").read_text())["summary"]["dev"]
+        mean_kl = summary["kl_mean"]
+        if summary["bit_identical"] < a.close_identical * summary["n"]:
+            fails.append(f"only {summary['bit_identical']} of {summary['n']} rows with {' '.join(a.env)} equal the default's bit for bit "
+                         f"(at least {a.close_identical:g} of them)")
+        if rc != 0:
+            fails.append(f"the top-1 agreement of the logits with {' '.join(a.env)} and the default's is below {a.close_top1}")
+        if not mean_kl <= a.close_kl:
+            fails.append(f"the mean KL of the logits with {' '.join(a.env)} against the default's is {mean_kl:.4e}, above {a.close_kl:g}")
+        for f in fails:
+            print(f"m7_tests: FAIL: {f}")
+        print(f"m7_tests: {'FAIL' if fails else 'PASS'}: logits {'close' if not fails else 'DIFFER'} with {' '.join(a.env)}: mean KL {mean_kl:.4e} "
+              f"<= {a.close_kl:g}, top-1 >= {a.close_top1}, {summary['bit_identical']} of {summary['n']} rows bit-identical (files in {out})")
+        return 1 if fails else 0
     rc = run([kl, "compare", "--ref", str(out / "default.klc"), "--dev", str(out / "knob.klc"), "--expect-identical", "-q"])
     if rc != 0:
         fails.append(f"the logits with {' '.join(a.env)} differ from the default's")
@@ -548,6 +558,26 @@ def check_plan(recs: list[tuple[int, str, str]], expect: str) -> list[str]:
         end = named(None, f"l_out-{il}")
         return (start[0] if start else -1, end[0] if end else len(recs))
 
+    if expect == "qsa":
+        # PV-20: llama.cpp's graph puts the projections of a sparse-attention layer (wq, wk, wv) and their consumers in front of the indexer, and the
+        # pass only moves units to earlier places, so no matrix product streams under the selection: at every QSA_SELECT record no MUL_MAT_BEGIN
+        # is open, and the score is the record in front of it
+        score = [i for i, k, n in recs if k == "QSA_SCORE" and "(stores)" not in n]
+        sel = [i for i, k, n in recs if k == "QSA_SELECT"]
+        if not score or len(score) != len(sel):
+            return [f"QSA_SCORE records {score}, QSA_SELECT records {sel}: one pair per sparse-attention layer was expected"]
+        for s_i, e_i in zip(score, sel):
+            if not s_i < e_i or any(s_i < i < e_i for i, _, _ in recs):
+                fails.append(f"QSA_SCORE {s_i} and QSA_SELECT {e_i} are not adjacent records")
+            streams = []        # the matrix products with a BEGIN before the selection and their END after it
+            for i, k, n in recs:
+                if k == "MUL_MAT_BEGIN" and i < e_i:
+                    ends = [j for j, k2, n2 in recs if k2 == "MUL_MAT_END" and n2 == n and j > i]
+                    if not ends or ends[0] > e_i:
+                        streams.append(n)
+            if streams:
+                fails.append(f"QSA_SELECT {e_i}: the matrix products {streams} stream beneath it (PV-20 says none does)")
+        return fails
     layers = sorted({int(m.group(1)) for _, k, n in recs for m in [re.search(r"ffn_gate-(\d+)$", n)] if m and k == "MUL_MAT_BEGIN"}) \
         if expect == "moe" else sorted({int(m.group(1)) for _, k, n in recs for m in [re.search(r"(?:^| )z-(\d+)$", n)] if m})
     if not layers:
@@ -906,6 +936,8 @@ def main() -> int:
     kb.add_argument("--close-kl", type=float, default=0.0, metavar="KL",
                     help="do not ask for bit identity: the mean KL of the second run against the first must be at most KL")
     kb.add_argument("--close-top1", type=float, default=0.9, metavar="F", help="with --close-kl: the top-1 agreement at least F")
+    kb.add_argument("--close-identical", type=float, default=0.0, metavar="F",
+                    help="with --close-kl: at least the fraction F of the rows bit-identical (a near tie of a selection moves a few rows)")
     kb.add_argument("--expect-log", default="", help="a regex of a TSR_DEBUG line that only the second run may have")
     kb.add_argument("--n-prompts", type=int, default=2)
     kb.add_argument("-n", "--n-gen", type=int, default=9)
@@ -925,7 +957,7 @@ def main() -> int:
     pv.add_argument("-t", "--threads", type=int, default=4)
     pv.add_argument("--min-moves", type=int, default=1, help="moves the pass must have made in the default run")
     pv.add_argument("--verify-k", type=int, default=0, help="also replay the tokens in verification windows of K + 1 tokens, with and without the pass")
-    pv.add_argument("--expect", choices=("moe", "gdn"), default="", help="check the decode launch's records (see the module text)")
+    pv.add_argument("--expect", choices=("moe", "gdn", "qsa"), default="", help="check the decode launch's records (see the module text)")
     o = sub.add_parser("ops", help="test-backend-ops for one op on the device")
     o.add_argument("--test-backend-ops", required=True)
     o.add_argument("--backend", default="Tesseract0")

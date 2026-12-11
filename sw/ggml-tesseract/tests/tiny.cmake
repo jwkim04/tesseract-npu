@@ -69,9 +69,9 @@
 # with a router, Q8_0 activations and the F32 router converted to Q8_0 are the error, not the records of the kinds.
 # The `_tmax4` variants run T_MAX 4 with ubatches of 4 tokens: a prefill ubatch is then the full form of the indexer (several rows, several pools
 # visible per row). The ggml_tesseract_qwen4_kind_* tests replay the generated tokens with one kind turned off (TSR_KINDS=all,-X): the logits equal
-# the full-kind run bit for bit for HC_MIX, HC_POST and the narrow model's indexer, and to a mean KL of 1e-5 for PLE_GATE and for the wide model's indexer.
-# ggml_tesseract_qwen4_indexer_* (tests/test-tsr-qwen4-indexer.cpp) run llama.cpp's own API: a state saved on the device and loaded on the CPU and
-# back, contexts of 4,096, 32,768 and 131,072 cells, two and five sequences, and the indexer cache on the host without QSA_SCORE.
+# the full-kind run bit for bit for HC_MIX, HC_POST and the narrow model's indexer, and to a mean KL of 1e-5 for PLE_GATE and of 1.5e-4 for the wide model's indexer.
+# ggml_tesseract_qwen4_indexer_* (tests/test-tsr-qwen4-indexer.cpp) run llama.cpp's own API: a state saved on the device and loaded into another device context, contexts of 4,096,
+# 32,768 and 131,072 cells, two and five sequences, and the indexer cache on the host without QSA_SCORE.
 # The Qwen4 models also run on the CPU (m7_tests.py cpu-ubatch, ggml_tesseract_cpu_qwen4_tiny, _wide and _q4km): klcheck generates
 # 4 prompts x 9 tokens in ubatches of 16 (the long prompts of 254 and 335 tokens are 16 and 21 chunks), replays the recorded tokens as a
 # batch in ubatches of 16 and of 512 (a whole sequence in one ubatch); the runs must complete without a non-finite logit. That is the
@@ -154,7 +154,8 @@ set(_tiny_outputs ${TSR_TINY_MODEL_DIR}/qwen2-tiny-q8_0.gguf ${TSR_TINY_MODEL_DI
                   ${TSR_TINY_MODEL_DIR}/qwen3moe-tiny-q4_k.gguf ${TSR_TINY_MODEL_DIR}/qwen35-tiny-mtp-q8_0.gguf
                   ${TSR_TINY_MODEL_DIR}/qwen35-tiny-s128-mtp-q8_0.gguf
                   ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf ${TSR_TINY_MODEL_DIR}/qwen4-tiny-wide-q8_0.gguf
-                  ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q4km.gguf ${TSR_TINY_MODEL_DIR}/qwen4-tiny-mtp-q8_0.gguf
+                  ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q4km.gguf ${TSR_TINY_MODEL_DIR}/qwen4-tiny-2pool-q8_0.gguf
+                  ${TSR_TINY_MODEL_DIR}/qwen4-tiny-mtp-q8_0.gguf
                   ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt)
 add_custom_command(
     OUTPUT ${_tiny_outputs}
@@ -175,7 +176,7 @@ add_custom_target(tsr_tiny_models ALL DEPENDS ${_tiny_outputs})
 add_test(NAME ggml_tesseract_gen_qwen4_tiny
          COMMAND ${CMAKE_COMMAND} -E env PYTHONPATH=${_tiny_gguf_py}
                  ${_tiny_py} ${CMAKE_CURRENT_LIST_DIR}/gen_tiny_models.py --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/gen_qwen4_tiny
-                 --only qwen4-tiny-q8_0.gguf qwen4-tiny-wide-q8_0.gguf qwen4-tiny-q4km.gguf qwen4-tiny-mtp-q8_0.gguf
+                 --only qwen4-tiny-q8_0.gguf qwen4-tiny-wide-q8_0.gguf qwen4-tiny-q4km.gguf qwen4-tiny-2pool-q8_0.gguf qwen4-tiny-mtp-q8_0.gguf
                  --check --same-as ${TSR_TINY_MODEL_DIR})
 set_tests_properties(ggml_tesseract_gen_qwen4_tiny PROPERTIES TIMEOUT 300)
 add_test(NAME ggml_tesseract_m7_tests_selftest COMMAND ${_tiny_py} ${CMAKE_CURRENT_LIST_DIR}/m7_tests.py selftest)
@@ -204,7 +205,8 @@ if (TARGET llama)
         "ggml_tesseract_graph_qwen3moe_tiny_q4k|qwen3moe-tiny-q4_k.gguf|1e-3|0.95"
         "ggml_tesseract_graph_qwen4_tiny|qwen4-tiny-q8_0.gguf|3e-2|0.85"
         "ggml_tesseract_graph_qwen4_tiny_wide|qwen4-tiny-wide-q8_0.gguf|1e-2|0.90"
-        "ggml_tesseract_graph_qwen4_tiny_q4km|qwen4-tiny-q4km.gguf|8e-2|0.85")
+        "ggml_tesseract_graph_qwen4_tiny_q4km|qwen4-tiny-q4km.gguf|8e-2|0.85"
+        "ggml_tesseract_graph_qwen4_tiny_2pool|qwen4-tiny-2pool-q8_0.gguf|3e-1|0.75")
     foreach (_case ${_tiny_graph_cases})
         string(REPLACE "|" ";" _f "${_case}")
         list(GET _f 0 _name)
@@ -216,7 +218,7 @@ if (TARGET llama)
             set(_cells_arg --gdn-cells all)   # SW-82: every GATED_DELTA_NET record runs on its state cache cell
         endif()
         if (_model MATCHES "^qwen4")
-            # the floor of a PLE model is no measure (the text above); 7 launches and 7 device splits per decode token; prefill any
+            # the floor of a PLE model is no measure (the text above); one launch and one device split per decode token; prefill any
             set(_cells_arg --no-floor --launches-per-decode 1 --prefill any)
         endif()
         add_test(NAME ${_name}
@@ -285,7 +287,8 @@ if (TARGET llama)
     # GATED_DELTA_NET record with its MUL_MAT_END behind it.
     # name | model | --min-moves | extra arguments
     foreach (_pv "qwen2|qwen2-tiny-q8_0|0|" "gemma4|gemma4-tiny-q8_0|1|" "gemma4moe|gemma4-tiny-moe-q8_0|1|--expect=moe"
-                 "qwen35|qwen35-tiny-q8_0|1|--expect=gdn" "qwen3moe|qwen3moe-tiny-q8_0|0|")
+                 "qwen35|qwen35-tiny-q8_0|1|--expect=gdn" "qwen3moe|qwen3moe-tiny-q8_0|0|"
+                 "qwen4|qwen4-tiny-q8_0|1|--expect=qsa" "qwen4two|qwen4-tiny-2pool-q8_0|1|--expect=qsa")
         string(REPLACE "|" ";" _pvf "${_pv}")
         list(GET _pvf 0 _pvn)
         list(GET _pvf 1 _pvm)
@@ -344,7 +347,8 @@ if (TARGET llama)
     # of several tokens, several pools visible per row), the decode token the same with one row. The bounds are those of T_MAX 1.
     foreach (_c "ggml_tesseract_graph_qwen4_tiny_tmax4|qwen4-tiny-q8_0.gguf|3e-2|0.85"
                 "ggml_tesseract_graph_qwen4_tiny_wide_tmax4|qwen4-tiny-wide-q8_0.gguf|1e-2|0.90"
-                "ggml_tesseract_graph_qwen4_tiny_q4km_tmax4|qwen4-tiny-q4km.gguf|8e-2|0.85")
+                "ggml_tesseract_graph_qwen4_tiny_q4km_tmax4|qwen4-tiny-q4km.gguf|8e-2|0.85"
+                "ggml_tesseract_graph_qwen4_tiny_2pool_tmax4|qwen4-tiny-2pool-q8_0.gguf|3e-1|0.75")
         string(REPLACE "|" ";" _f "${_c}")
         list(GET _f 0 _name)
         list(GET _f 1 _model)
@@ -363,34 +367,42 @@ if (TARGET llama)
     #   HC_MIX, HC_POST, both: bit for bit (the decomposed chains are the kinds' own order of operations; the sum of four -0 is the one corner
     #                          where they differ, and the tiny models do not reach it)
     #   QSA_SCORE (with QSA_SELECT): the indexer cache then lives in host memory and the CPU selects the pools. The narrow model (4 pools kept) gives
-    #                          the same logits bit for bit: the device's selection is the CPU's at every token of these prompts. The wide model (64 pools)
-    #                          differs in 1 of 32 rows (a pool at a near tie: the device's mean of four keys rounds once, the CPU's three times): a mean
-    #                          KL of 8e-6, every top-1
+    #                          the same logits bit for bit: the device's selection is the CPU's at every token of these prompts. The wide model (64 pools; four
+    #                          prompts, the fourth of 335 tokens so that its selection is active) differs in 3 to 5 of 64 rows (a pool at a near tie: the
+    #                          device's mean of four keys rounds once, the CPU's three times): a mean KL of 1.5e-4, every top-1; the bound is 5e-4. The
+    #                          two-pool model has a layer behind its first k-pool layer: a near tie in an early row changes the recurrent states and the
+    #                          KV of the layers behind it, so later rows move by a little (mean KL 4e-3 at T_MAX 1 and 1.3e-2 at T_MAX 4, bound 5e-2). A
+    #                          random schedule of the simulator and TSR_PIVOT=0 give its default logits bit for bit
     #   PLE_GATE: the CPU's square root and sigmoid are not the device's; the logits agree to a mean KL of 1.3e-5 and every top-1
     add_test(NAME ggml_tesseract_qwen4_kind_hc_mix_tiny
              COMMAND ${_tiny_py} ${_tiny_m7} knob --klcheck $<TARGET_FILE:klcheck>
                      --model ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
                      --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_kind_hc_mix_tiny
-                     --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_KINDS=all,-HC_MIX)
+                     --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_KINDS=all,-HC_MIX
+                     --expect-log-default "^\\[tesseract\\] HC_MIX ")
     add_test(NAME ggml_tesseract_qwen4_kind_hc_post_tiny
              COMMAND ${_tiny_py} ${_tiny_m7} knob --klcheck $<TARGET_FILE:klcheck>
                      --model ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
                      --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_kind_hc_post_tiny
-                     --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_KINDS=all,-HC_POST)
+                     --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_KINDS=all,-HC_POST
+                     --expect-log-default "^\\[tesseract\\] HC_POST ")
     add_test(NAME ggml_tesseract_qwen4_kind_hc_both_tiny
              COMMAND ${_tiny_py} ${_tiny_m7} knob --klcheck $<TARGET_FILE:klcheck>
                      --model ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
                      --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_kind_hc_both_tiny
-                     --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_KINDS=all,-HC_MIX,-HC_POST)
+                     --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_KINDS=all,-HC_MIX,-HC_POST
+                     --expect-log-default "^\\[tesseract\\] HC_(MIX|POST) ")
     add_test(NAME ggml_tesseract_qwen4_kind_ple_gate_tiny
              COMMAND ${_tiny_py} ${_tiny_m7} knob --klcheck $<TARGET_FILE:klcheck>
                      --model ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
                      --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_kind_ple_gate_tiny
-                     --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_KINDS=all,-PLE_GATE --close-kl 1e-4 --close-top1 0.97)
+                     --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_KINDS=all,-PLE_GATE
+                     --expect-log-default "^\\[tesseract\\] PLE_GATE " --close-kl 1e-4 --close-top1 0.97)
     # the indexer off at T_MAX 1 (decode token: the full form with one row; prefill: the stores alone) and at T_MAX 4 with ubatches of 4 tokens (prefill:
     # the full form with up to four rows); the first run must launch QSA_SCORE records and the second none
-    foreach (_c "qsa|qwen4-tiny-q8_0.gguf|16|TSR_SIM_TMAX=1|0" "qsa_wide|qwen4-tiny-wide-q8_0.gguf|16|TSR_SIM_TMAX=1|1e-4"
-                "qsa_tmax4|qwen4-tiny-q8_0.gguf|4|TSR_SIM_TMAX=4|0" "qsa_wide_tmax4|qwen4-tiny-wide-q8_0.gguf|4|TSR_SIM_TMAX=4|1e-4")
+    foreach (_c "qsa|qwen4-tiny-q8_0.gguf|16|TSR_SIM_TMAX=1|0" "qsa_wide|qwen4-tiny-wide-q8_0.gguf|16|TSR_SIM_TMAX=1|5e-4"
+                "qsa_tmax4|qwen4-tiny-q8_0.gguf|4|TSR_SIM_TMAX=4|0" "qsa_wide_tmax4|qwen4-tiny-wide-q8_0.gguf|4|TSR_SIM_TMAX=4|5e-4"
+                "qsa_2pool|qwen4-tiny-2pool-q8_0.gguf|16|TSR_SIM_TMAX=1|5e-2" "qsa_2pool_tmax4|qwen4-tiny-2pool-q8_0.gguf|4|TSR_SIM_TMAX=4|5e-2")
         string(REPLACE "|" ";" _f "${_c}")
         list(GET _f 0 _n)
         list(GET _f 1 _model)
@@ -398,16 +410,46 @@ if (TARGET llama)
         list(GET _f 3 _tm)
         list(GET _f 4 _kl)
         set(_close "")
+        set(_nprompts 2)
+        if (_n MATCHES "wide")             # four prompts: the fourth has 335 tokens, 83 pools of 64 kept, so the wide model's selection is active in its last rows
+            set(_nprompts 4)
+        endif()
         if (NOT _kl STREQUAL "0")
-            set(_close --close-kl ${_kl} --close-top1 0.97)      # the wide model keeps 64 pools: its device scores are the CPU's to the last bits only
+            # the wide model keeps 64 pools: a pool at a near tie moves one row. The two-pool model has a layer after the first QSA layer: a pool at a
+            # near tie in an early row changes the recurrent states and the KV of the layers behind it, so later rows move by a little (no bit identity)
+            set(_close --close-kl ${_kl} --close-top1 0.97)
+            if (_n STREQUAL "qsa_wide" OR _n STREQUAL "qsa_wide_tmax4")
+                list(APPEND _close --close-identical 0.85)
+            endif()
         endif()
         add_test(NAME ggml_tesseract_qwen4_kind_${_n}_tiny
                  COMMAND ${_tiny_py} ${_tiny_m7} knob --klcheck $<TARGET_FILE:klcheck>
                          --model ${TSR_TINY_MODEL_DIR}/${_model} --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
                          --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_kind_${_n}_tiny
-                         --n-prompts 2 -n 9 --prompt-tail 8 -ub ${_ub} -t 4 --env TSR_KINDS=all,-QSA_SCORE,-QSA_SELECT
+                         --n-prompts ${_nprompts} -n 9 --prompt-tail 8 -ub ${_ub} -t 4 --env TSR_KINDS=all,-QSA_SCORE,-QSA_SELECT
                          --expect-log-default "^\\[tesseract\\] QSA_SCORE " ${_close})
         set_tests_properties(ggml_tesseract_qwen4_kind_${_n}_tiny PROPERTIES TIMEOUT 1800 ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;${_tm}")
+    endforeach()
+    # Two k-pool layers share one device area (scores, mask, descriptor, mask summary and the copies of the inputs and the raw keys): layer 7's records
+    # rewrite what layer 3's FLASH_ATTN read, and the records order that by the area's hazards. A random schedule of the simulator's units and the pass
+    # of Tesseract Pivot moved off must give the default's logits bit for bit (every one of the model's two indexers selects: 4 of 64 pools).
+    foreach (_c "sched|TSR_SIM_SCHED=random:5|TSR_SIM_TMAX=4|4" "sched_tmax1|TSR_SIM_SCHED=random:9|TSR_SIM_TMAX=1|16"
+                "pivot|TSR_PIVOT=0|TSR_SIM_TMAX=4|4")
+        string(REPLACE "|" ";" _f "${_c}")
+        list(GET _f 0 _n)
+        list(GET _f 1 _knob)
+        list(GET _f 2 _tm)
+        list(GET _f 3 _ub)
+        set(_expect "")
+        if (_n STREQUAL "pivot")            # the pass's lines (TSR_DEBUG=1) are only in the default run
+            set(_expect --expect-log-default "^\\[tesseract\\] pivot")
+        endif()
+        add_test(NAME ggml_tesseract_qwen4_2pool_${_n}
+                 COMMAND ${_tiny_py} ${_tiny_m7} knob --klcheck $<TARGET_FILE:klcheck>
+                         --model ${TSR_TINY_MODEL_DIR}/qwen4-tiny-2pool-q8_0.gguf --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
+                         --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_2pool_${_n}
+                         --n-prompts 2 -n 9 --prompt-tail 8 -ub ${_ub} -t 4 --env ${_knob} ${_expect})
+        set_tests_properties(ggml_tesseract_qwen4_2pool_${_n} PROPERTIES TIMEOUT 1800 ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;${_tm}")
     endforeach()
     set_tests_properties(ggml_tesseract_qwen4_kind_hc_mix_tiny ggml_tesseract_qwen4_kind_hc_post_tiny ggml_tesseract_qwen4_kind_hc_both_tiny
                          ggml_tesseract_qwen4_kind_ple_gate_tiny PROPERTIES TIMEOUT 900 ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal")

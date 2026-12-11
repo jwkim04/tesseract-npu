@@ -1773,10 +1773,11 @@ static void test_ple_group() {
     CHECK(tsr_pivot_check_order(orig, u, order, &why));
 }
 
-// The indexer of a sparse-attention layer (SW-125, SW-126, PV-19, PV-20): llama.cpp's build_qsa_sel in its node order, then the layer's projections
-// wq, wk and wv, which in the pinned graph come after the indexer. The score is an attention unit and the selection a BLOCK unit, so the search puts
-// the projections between them: QSA_SCORE, the projections, QSA_SELECT. The region's other nodes cost nothing, the order is valid, and the matcher
-// takes the region of the permuted graph again.
+// The indexer of a sparse-attention layer (SW-125, SW-126, PV-19, PV-20): llama.cpp's build_qsa_sel and the layer's projections wq, wk and wv in the
+// pinned graph's node order. FLASH_ATTN_EXT's sources q, k and v are expanded before its mask, so the projections and their consumers come first and the
+// indexer after them (the record list of the tiny Qwen4 model has that order: ggml_tesseract_pivot_qwen4). The score is an attention unit and the
+// selection a BLOCK unit; the region's other nodes cost nothing, the order is valid, and the matcher takes the region of the permuted graph again.
+// The pass only moves units to earlier places, so the projections stay in front of the score and no stream runs beneath the selection (PV-20).
 struct qsa_layer {
     ggml_context * ctx = nullptr;
     ggml_cgraph * gf = nullptr;
@@ -1823,7 +1824,7 @@ static void build_qsa_layer(qsa_layer & b, int64_t T) {
     b.li = ggml_lightning_indexer(c, q, pooled, weights, pool_mask);
     b.top_k = ggml_top_k(c, b.li, (int) K);
     b.sel = ggml_top_k_mask(c, ggml_fill(c, ggml_new_tensor_1d(c, GGML_TYPE_F16, n_kv), 0.0f), b.top_k, b.li, pool_idxs, tail_idxs);
-    // the layer's projections: Q (and its gate), K and V, built after the indexer in the pinned graph
+    // the layer's projections: Q (and its gate), K and V, with their consumers; expanded in front of the indexer, as FLASH_ATTN_EXT's sources are
     ggml_tensor * wq = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, 2048, 4096), * wk = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, 2048, 512);
     ggml_tensor * wv = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, 2048, 512);
     b.mm_q = ggml_mul_mat(c, wq, cur);
@@ -1831,17 +1832,17 @@ static void build_qsa_layer(qsa_layer & b, int64_t T) {
     b.mm_v = ggml_mul_mat(c, wv, cur);
     ggml_tensor * use = ggml_add(c, ggml_add(c, ggml_sum(c, b.mm_q), ggml_sum(c, b.mm_k)), ggml_sum(c, b.mm_v));
     b.gf = ggml_new_graph(c);
+    ggml_build_forward_expand(b.gf, use);
     ggml_build_forward_expand(b.gf, cpy);
     ggml_build_forward_expand(b.gf, scat);
     ggml_build_forward_expand(b.gf, b.sel);
-    ggml_build_forward_expand(b.gf, use);
 }
 
 static void test_qsa_layer(int64_t T) {
     qsa_layer b;
     build_qsa_layer(b, T);
     const std::vector<ggml_tensor *> orig = nodes_of(b.gf);
-    CHECK(node_index(b.gf, b.sel) < node_index(b.gf, b.mm_q) && node_index(b.gf, b.li) < node_index(b.gf, b.sel));      // the pinned order
+    CHECK(node_index(b.gf, b.mm_v) < node_index(b.gf, b.li) && node_index(b.gf, b.li) < node_index(b.gf, b.sel));      // the pinned order: projections first
     tsr_pivot_report rep;
     tsr_pivot_optimize(b.gf, card_dev(), tsr_pivot_params(), &rep);
     CHECK(rep.ran && rep.applied && !rep.refused);
@@ -1854,20 +1855,52 @@ static void test_qsa_layer(int64_t T) {
     CHECK(ub.cls == TSR_PIVOT_BLOCK && ub.body == tsr_pivot_costs::QSA_SELECT_BODY);
     const tsr_pivot_unit & ut = rep.graph.units[(size_t) unit_of(rep.graph, orig, b.top_k)];
     CHECK(ut.cls == TSR_PIVOT_GLUE && ut.body == 0);                                                                       // the top-k runs in QSA_SELECT
-    // PV-20: QSA_SCORE, then the projections (their BEGINs), then QSA_SELECT. The search hoists the projections that gain: the Q product, the
-    // longest stream, always, and at least one more
-    int between = 0;
+    // PV-20: the projections stay in front of the score (the search moves units to earlier places only), so none lies between the score and the
+    // selection: the selection runs with no matrix product streaming beneath it
     for (const ggml_tensor * mm : { b.mm_q, b.mm_k, b.mm_v }) {
-        between += node_index(cg, b.li) < node_index(cg, mm) && node_index(cg, mm) < node_index(cg, b.sel) ? 1 : 0;
+        CHECK(node_index(cg, mm) < node_index(cg, b.li));
     }
-    CHECK(node_index(cg, b.li) < node_index(cg, b.mm_q) && node_index(cg, b.mm_q) < node_index(cg, b.sel));
-    CHECK(between >= 2);
+    CHECK(node_index(cg, b.li) < node_index(cg, b.sel));
     CHECK(tsr_pivot_check_order(orig, rep.graph, rep.node_order));
     // the permuted graph still has its region
     int i_sel = node_index(cg, b.sel);
     tsr_qsa_region r;
     std::string why;
     CHECK(tsr_qsa_match(b.gf, i_sel, &r, &why));
+}
+
+// The hyper-connection mixer (SW-122, PV-19): the DSV4_HC_PRE group of llama.cpp's build_hc_mix, a weight product of the down matrix, a SCALE with its views, a
+// SILU, a weight product of the up matrix. One MVM unit streams both matrices: its MVM time is that of the down and the up beats together and its QACT
+// that of both activations (K = 4 n for the down matrix, n_lo for the up matrix).
+static void test_hc_mix_unit() {
+    ggml_init_params ip = { 16u << 20, nullptr, true };
+    ggml_context * c = ggml_init(ip);
+    const int64_t n = 256, hc = 4, n_lo = 64, n_dn = n_lo + hc;
+    ggml_tensor * x = ggml_new_tensor_3d(c, GGML_TYPE_F32, n, hc, 1), * gamma = ggml_new_tensor_2d(c, GGML_TYPE_F32, n, hc);
+    ggml_tensor * wd = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, hc * n, n_dn), * wu = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, n_lo, hc * n);
+    ggml_tensor * rms = ggml_rms_norm(c, x, 1e-6f), * mul = ggml_mul(c, rms, gamma);
+    ggml_tensor * xn2 = ggml_reshape_2d(c, mul, hc * n, 1);
+    ggml_tensor * down = ggml_mul_mat(c, wd, xn2), * sc = ggml_scale_bias(c, down, 1.0f / (float) hc, 0.0f);
+    ggml_tensor * lo = ggml_view_2d(c, sc, n_lo, 1, sc->nb[1], 0), * inj = ggml_view_2d(c, sc, hc, 1, sc->nb[1], (size_t) n_lo * 4);
+    ggml_tensor * silu = ggml_silu(c, lo), * up = ggml_mul_mat(c, wu, silu);
+    ggml_tensor * pre = ggml_dsv4_hc_pre_gated(c, ggml_reshape_3d(c, xn2, n, hc, 1), ggml_reshape_3d(c, up, n, hc, 1), 1.0f / (float) hc);
+    ggml_tensor * blk = ggml_scale(c, pre, 0.5f), * w = ggml_scale(c, ggml_sigmoid(c, inj), 2.0f);
+    ggml_tensor * post = ggml_dsv4_hc_post(c, blk, x, w, nullptr);
+    ggml_cgraph * gf = ggml_new_graph(c);
+    ggml_build_forward_expand(gf, post);
+    const std::vector<ggml_tensor *> orig = nodes_of(gf);
+    tsr_pivot_graph g;
+    CHECK(tsr_pivot_analyze(gf, card_dev(), &g));
+    const int u_mix = unit_of(g, orig, down);
+    CHECK(unit_of(g, orig, up) == u_mix && unit_of(g, orig, pre) == u_mix);                                          // one record, one unit
+    const tsr_pivot_unit & m = g.units[(size_t) u_mix];
+    const int64_t bd = ((n_dn + 3) / 4) * tsr::plan::row_beats(tsr::plan::FMT_Q8_0, hc * n);
+    const int64_t bu = ((hc * n + 3) / 4) * tsr::plan::row_beats(tsr::plan::FMT_Q8_0, n_lo);
+    CHECK(m.cls == TSR_PIVOT_MVM);
+    CHECK(m.mvm == (bd + bu) * 100 / 141);                                                                           // both matrices stream
+    CHECK(m.mvm > bd * 100 / 141 + 1);
+    CHECK(m.qact == (16 * (hc * n / 32) + 44) + (16 * (n_lo / 32) + 44));                                              // both activations
+    ggml_free(c);
 }
 
 int main(int argc, char ** argv) {
@@ -1884,6 +1917,7 @@ int main(int argc, char ** argv) {
     test_moves_qwen(64);
     test_qsa_layer(1);
     test_qsa_layer(4);
+    test_hc_mix_unit();
     for (bool snap : { false, true }) {
         test_replay_layer(1, false, snap);
         test_replay_layer(2, true, snap);

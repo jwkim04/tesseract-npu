@@ -1096,6 +1096,34 @@ static void test_kind_ranges() {
     h.kind_ranges(opl::K_SET_ROWS_KV, w, 0, r2, w2);
     const uint32_t s1 = h.add(opl::K_SET_ROWS_KV, w, opl::setrows::NARGS, r2, w2, 2);
     CHECK(h.op(f0).dep0 == s0 && h.op(s1).dep0 == f0 && h.op(s1).dep1 == opl::DEP_NONE);
+    // QSA_SELECT (SW-126) writes the f32 mask rows that a FLASH_ATTN reads as its mask (2 rows of L(300) = 19 lines at a stride of 21): the range orders
+    // that FLASH_ATTN after it, and a later QSA_SELECT of the next layer's mask area after that FLASH_ATTN (WAR). QSA_SCORE reads and writes both planes
+    // (4 channels each) and writes its score rows.
+    {
+        tsr_opl_builder q(4);
+        const uint32_t C = tsr_dram_handle(2, 0x500000), P = tsr_dram_handle(2, 0x600000), S = tsr_dram_handle(2, 0x700000);
+        opl::put_args(opl::qsa_select_args{ B, 21, S, 40, 0, 4, 300, 2, P, P, 64, 0 }, w);
+        q.kind_ranges(opl::K_QSA_SELECT, w, 0, rd, wr);
+        CHECK(wr.size() == 1 && wr[0].ch == 1 && wr[0].lo == b0 && wr[0].hi == b0 + 21 * 64 + 19 * 64);
+        const uint32_t sel0 = q.add(opl::K_QSA_SELECT, w, opl::qsel::NARGS, rd, wr, 0);
+        opl::flash_attn_args fa = f;
+        fa.mask = B;
+        opl::put_args(fa, w);
+        q.kind_ranges(opl::K_FLASH_ATTN, w, 0, r2, w2);
+        const uint32_t fa0 = q.add(opl::K_FLASH_ATTN, w, opl::fa::NARGS, r2, w2, 1);
+        CHECKM(q.op(fa0).dep0 == sel0 || q.op(fa0).dep1 == sel0, "FLASH_ATTN does not depend on the QSA_SELECT that writes its mask (deps %u, %u)", q.op(fa0).dep0, q.op(fa0).dep1);
+        opl::put_args(opl::qsa_select_args{ B, 21, S, 40, 0, 4, 300, 2, P, P, 64, 0 }, w);
+        q.kind_ranges(opl::K_QSA_SELECT, w, 0, rd, wr);
+        const uint32_t sel1 = q.add(opl::K_QSA_SELECT, w, opl::qsel::NARGS, rd, wr, 2);
+        CHECKM(q.op(sel1).dep0 == fa0 || q.op(sel1).dep1 == fa0, "the next QSA_SELECT does not wait for the FLASH_ATTN that read the mask");
+        (void) C;
+        opl::qsa_score_args sc{};
+        sc.score = S; sc.score_stride = 40; sc.kraw = A; sc.kraw_stride = 8; sc.qidx = B; sc.qidx_stride = 34; sc.raw_plane = 0x4000; sc.mem_plane = 0x5000;
+        sc.geom = geom; sc.n_kv = 300; sc.t_heads = 2u | (4u << 16);
+        opl::put_args(sc, w);
+        q.kind_ranges(opl::K_QSA_SCORE, w, 0, rd, wr);
+        CHECK(wr.size() == 4 + 4 + 1 && wr[8].lo == 0x700000ull && rd.size() >= 2 + 4 + 4);
+    }
     // MUL_MAT_BEGIN: the ranges of its MUL_MAT (y is its write); MUL_MAT_END: word 0 is an op index, not a handle: none
     uint32_t m[mm::NARGS];
     mm_args(m, 0x10000, 0x20000, 0x800000u, 32, 64, 2, TSR_FMT_Q8_0, tsr_dram_handle(0, 0x30000), 0, 0);
@@ -4849,6 +4877,43 @@ static void test_qwen4_qsa_group() {
             CHECKM(tsr_lower_qsa(env, false, f.qsas[0], &a, &c, &why), "%s", why.c_str());
             CHECK(a.kind == opl::K_QSA_SCORE && (a.args[q::FLAGS] & q::FLAG_POOL_ONLY) != 0 && a.args[q::T_HEADS] == (16u | 1u << 16) && c.kind == 0);
             CHECKM(a.pre.size() == 2 && a.pre[1].bytes == 4u * opl::PDESC_HDR_WORDS, "the descriptor entry is the header (%u bytes)", a.pre.size() == 2 ? a.pre[1].bytes : 0u);
+        }
+        ggml_free(b.ctx);
+    }
+    // -- the pool-only form of a ubatch longer than one record's cell-index preload (2,000 tokens): records of at most 2,000 tokens, the stores first and
+    // the pooling in the last; each record's preload entries fit a list (256 lines)
+    {
+        qsa_knobs k;
+        k.T = 4500;
+        qsa_built b = build_qsa_graph(k);
+        ggml_cgraph * g = ggml_new_graph(b.ctx);
+        for (int i = 0; i < b.g->n_nodes; ++i) {
+            const ggml_tensor * n = b.g->nodes[i];
+            if (n->op == GGML_OP_LIGHTNING_INDEXER || n->op == GGML_OP_TOP_K || n->op == GGML_OP_TOP_K_MASK || n->op == GGML_OP_FILL) continue;
+            ggml_build_forward_expand(g, b.g->nodes[i]);
+        }
+        place_graph(g);
+        const tsr_fusion f = tsr_build_fusion(env, g);
+        CHECKM(f.qsa_refused.empty() && f.qsas.size() == 1 && f.qsas[0].pool_only, "pool-only group of 4,500 tokens (%zu groups, %zu refused)", f.qsas.size(), f.qsa_refused.size());
+        if (f.qsas.size() == 1) {
+            tsr_rec a, c;
+            std::string why;
+            CHECKM(tsr_lower_qsa(env, false, f.qsas[0], &a, &c, &why), "%s", why.c_str());
+            CHECK(a.more.size() == 2);
+            if (a.more.size() == 2) {
+                const tsr_rec * rs[3] = { &a, &a.more[0], &a.more[1] };
+                const uint32_t want_t[3] = { 2000u, 2000u, 500u };
+                for (int i = 0; i < 3; ++i) {
+                    CHECKM(rs[i]->kind == opl::K_QSA_SCORE && (rs[i]->args[q::FLAGS] & q::FLAG_POOL_ONLY) != 0 && rs[i]->args[q::T_HEADS] == (want_t[i] | 1u << 16),
+                           "record %d: T_HEADS 0x%x", i, rs[i]->args[q::T_HEADS]);
+                    CHECKM(rs[i]->args[q::N_NEW] == (i == 2 ? 2u : 0u), "record %d: %u new pools (the pooling is in the last record)", i, rs[i]->args[q::N_NEW]);
+                    CHECK(rs[i]->pre.size() == 2 && rs[i]->pre[0].bytes == opl::PRE_KVIDX_BYTES * want_t[i] && rs[i]->pre[1].bytes == 4u * opl::PDESC_HDR_WORDS);
+                    if (i > 0) {      // the cell indices and the raw keys of the tokens after the earlier chunks (a handle counts 64-byte lines)
+                        CHECK(rs[i]->pre[0].src == rs[i - 1]->pre[0].src + want_t[i - 1] * opl::PRE_KVIDX_BYTES / 64u);
+                        CHECK(rs[i]->args[q::KRAW] == rs[i - 1]->args[q::KRAW] + want_t[i - 1] * rs[i - 1]->args[q::KRAW_STRIDE]);
+                    }
+                }
+            }
         }
         ggml_free(b.ctx);
     }

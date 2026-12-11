@@ -9,11 +9,13 @@
 //     state of one sequence, and a sequence removed and decoded again. A state does not cross to the CPU backend with Gated DeltaNet layers in
 //     the model: the device keeps the convolution state in its own layout (SW-68), so the cross-backend direction is covered at the level of the
 //     cache's bytes by ggml_tesseract_kvbuf (tests/test-tsr-kvbuf.cpp) and not by this model.
-//   test-tsr-qwen4-indexer <model.gguf> ctx <n_ctx> <n_seq_max> [prompt_len]
-//     A context of n_ctx cells and n_seq_max sequences. The shapes of the probe and of the reserve (n_new up to one new pool per
+//   test-tsr-qwen4-indexer <model.gguf> ctx <n_ctx> <n_seq_max> [prompt_len [n_ubatch]]
+//     A context of n_ctx cells and n_seq_max sequences (ubatches of n_ubatch tokens, 16 unless given: a longer prompt decodes in ubatches of
+//     more tokens than T_MAX, whose stores run in the pool-only form, in records of at most 2,000 tokens). The shapes of the probe and of the reserve (n_new up to one new pool per
 //     four cells, T = n_ubatch) must plan on the device: the log says "fused top-k mask enabled" and that the indexer cache lives on
 //     the device. Every sequence decodes a prompt and a few single-token steps; no logit is non-finite. With TSR_KINDS without
 //     QSA_SCORE the cache stays on the host (the log says so) and the run goes through.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -50,11 +52,11 @@ bool log_has(const char * s) {
     return g_log.find(s) != std::string::npos;
 }
 
-llama_context * make_ctx(llama_model * m, bool on_device, uint32_t n_ctx, uint32_t n_seq) {
+llama_context * make_ctx(llama_model * m, bool on_device, uint32_t n_ctx, uint32_t n_seq, uint32_t n_ub = 16) {
     llama_context_params p = llama_context_default_params();
     p.n_ctx = n_ctx;
-    p.n_batch = 256;
-    p.n_ubatch = 16;
+    p.n_batch = std::max<uint32_t>(std::max<uint32_t>(256u, n_ub), std::min<uint32_t>(n_ctx, 4096u));
+    p.n_ubatch = n_ub;
     p.n_seq_max = n_seq;
     p.kv_unified = true;
     p.n_threads = 4;
@@ -190,20 +192,46 @@ std::vector<std::vector<float>> run_sequences(llama_context * c, const llama_mod
     return last;
 }
 
-int run_ctx(llama_model * mdev, llama_model * mcpu, uint32_t n_ctx, uint32_t n_seq, size_t plen) {
+int run_ctx(llama_model * mdev, llama_model * mcpu, uint32_t n_ctx, uint32_t n_seq, size_t plen, uint32_t n_ub) {
     g_log.clear();
-    llama_context * A = make_ctx(mdev, true, n_ctx, n_seq);
+    llama_context * A = make_ctx(mdev, true, n_ctx, n_seq, n_ub);
     CHECK(A != nullptr, "a context of %u cells and %u sequences", n_ctx, n_seq);
     if (A == nullptr) return 0;
-    const bool host = getenv("TSR_KINDS") != nullptr && strstr(getenv("TSR_KINDS"), "-QSA_SCORE") != nullptr;
+    // the indexer cache stays on the host without QSA_SCORE, and with llama.cpp's attention rotation on (LLAMA_ATTN_ROT_DISABLE unset or 0: its
+    // CPU products split the indexer's nodes over two devices, patch 0003)
+    const char * rot_off = getenv("LLAMA_ATTN_ROT_DISABLE");
+    const bool rot_on = rot_off == nullptr || atoi(rot_off) == 0;
+    const bool host = rot_on || (getenv("TSR_KINDS") != nullptr && strstr(getenv("TSR_KINDS"), "-QSA_SCORE") != nullptr);
     CHECK(log_has("fused top-k mask enabled"), "the log has no \"fused top-k mask enabled\" (the probe and reserve shapes of %u cells)", n_ctx);
-    CHECK(log_has("indexer KV cache stays in host memory") == host, "the indexer cache is on the %s (TSR_KINDS: %s)", host ? "host" : "device",
-          getenv("TSR_KINDS") ? getenv("TSR_KINDS") : "unset");
+    CHECK(log_has("indexer KV cache stays in host memory") == host, "the indexer cache is on the %s (TSR_KINDS: %s, attention rotation %s)", host ? "host" : "device",
+          getenv("TSR_KINDS") ? getenv("TSR_KINDS") : "unset", rot_on ? "on" : "off");
     int bad = 0;
     const std::vector<std::vector<float>> dev = run_sequences(A, mdev, n_seq, plen, &bad);
     CHECK(bad == 0, "%d non-finite logits", bad);
+    // the logits of the run with the indexer on the CPU against these (TSR_TEST_DUMP / TSR_TEST_COMPARE, the header)
+    if (const char * f = getenv("TSR_TEST_DUMP")) {
+        FILE * fp = fopen(f, "wb");
+        CHECK(fp != nullptr, "cannot write %s", f);
+        for (size_t s = 0; fp != nullptr && s < dev.size(); ++s) fwrite(dev[s].data(), 4, dev[s].size(), fp);
+        if (fp != nullptr) fclose(fp);
+    }
+    if (const char * f = getenv("TSR_TEST_COMPARE")) {
+        FILE * fp = fopen(f, "rb");
+        CHECK(fp != nullptr, "cannot read %s", f);
+        double same = 0;
+        for (size_t s = 0; fp != nullptr && s < dev.size(); ++s) {
+            std::vector<float> ref(dev[s].size());
+            CHECK(fread(ref.data(), 4, ref.size(), fp) == ref.size(), "%s is shorter than the logits", f);
+            int a1 = 0, a2 = 0;
+            const double n = nmse(dev[s], ref, &a1, &a2);
+            CHECK(n <= 1e-9 && a1 == a2, "sequence %zu: the logits with the indexer on the CPU differ from the dumped ones: NMSE %.3e", s, n);
+            same = std::max(same, n);
+        }
+        if (fp != nullptr) fclose(fp);
+        printf("against the dumped logits of the run with the indexer on the device: NMSE at most %.3e\n", same);
+    }
     // the same sequences on the CPU: the logits agree at the model's device-vs-CPU level (the sequences of a batch do not mix)
-    llama_context * C = make_ctx(mcpu, false, n_ctx, n_seq);
+    llama_context * C = make_ctx(mcpu, false, n_ctx, n_seq, n_ub);
     CHECK(C != nullptr, "a CPU context");
     double worst = 0;
     if (C != nullptr) {
@@ -225,7 +253,7 @@ int run_ctx(llama_model * mdev, llama_model * mcpu, uint32_t n_ctx, uint32_t n_s
 
 int main(int argc, char ** argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s <model.gguf> state | ctx <n_ctx> <n_seq_max> [prompt_len]\n", argv[0]);
+        fprintf(stderr, "usage: %s <model.gguf> state | ctx <n_ctx> <n_seq_max> [prompt_len [n_ubatch]]\n", argv[0]);
         return 2;
     }
     llama_log_set(log_cb, nullptr);
@@ -242,7 +270,8 @@ int main(int argc, char ** argv) {
     if (!strcmp(argv[2], "state")) {
         run_state(mdev);
     } else if (!strcmp(argv[2], "ctx") && argc >= 5) {
-        run_ctx(mdev, mcpu, (uint32_t) atoi(argv[3]), (uint32_t) atoi(argv[4]), argc >= 6 ? (size_t) atoi(argv[5]) : 40);
+        run_ctx(mdev, mcpu, (uint32_t) atoi(argv[3]), (uint32_t) atoi(argv[4]), argc >= 6 ? (size_t) atoi(argv[5]) : 40,
+                argc >= 7 ? (uint32_t) atoi(argv[6]) : 16u);
     } else {
         fprintf(stderr, "unknown mode\n");
         return 2;
