@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <set>
 
@@ -35,7 +36,10 @@ struct matcher {
         return false;
     }
     bool op(const ggml_tensor * t, ggml_op o, const char * what) {
-        if (t == nullptr || t->op != o) return fail("%s is not a %s node", what, 0), false;
+        if (t == nullptr || t->op != o) {
+            std::string m = std::string(what) + " is not a " + ggml_op_name(o) + " node";
+            return fail("%s", m.c_str());
+        }
         in_region.insert(t);
         return true;
     }
@@ -272,6 +276,15 @@ bool tsr_qsa_match_pool(ggml_cgraph * g, int i_store, tsr_qsa_region * out, std:
     return true;
 }
 
+uint32_t tsr_qsa_pool_chunk() {
+    static const uint32_t chunk = [] {
+        const char * e = getenv("TSR_TEST_QSA_CHUNK");
+        const long v = e != nullptr ? atol(e) : 0;
+        return v >= 8 && v <= (long) TSR_QSA_POOL_CHUNK_MAX && v % 8 == 0 ? (uint32_t) v : TSR_QSA_POOL_CHUNK_MAX;
+    }();
+    return chunk;
+}
+
 bool tsr_qsa_lower(const tsr_kenv & env, const tsr_qsa_region & r, const tsr_qsa_dev & dev, tsr_rec * score, tsr_rec * select,
                    std::string * why) {
     auto no = [why](const char * w) {
@@ -323,7 +336,26 @@ bool tsr_qsa_lower(const tsr_kenv & env, const tsr_qsa_region & r, const tsr_qsa
     e.pool_cells = pcell;
     if (pool) {
         *select = tsr_rec();
-        return tsr_k_qsa_score(env, s, score, why);
+        if (s.T <= tsr_qsa_pool_chunk()) {
+            return tsr_k_qsa_score(env, s, score, why);
+        }
+        // A ubatch of more tokens than one record's cell-index preload holds: the raw stores in records of at most tsr_qsa_pool_chunk() tokens
+        // (the first in *score, the others in score->more, in order), the pooling in the last (the planes are read and written by every record, so
+        // the records run in order)
+        const uint32_t n_new = s.n_new, T = s.T;
+        std::vector<tsr_rec> recs;
+        for (uint32_t t0 = 0; t0 < T; t0 += tsr_qsa_pool_chunk()) {
+            tsr_kd_qsa_score c = s;
+            c.T = std::min(tsr_qsa_pool_chunk(), T - t0);
+            c.kidx_src = s.kidx_src + t0 / 8u;                        // a handle counts 64-byte lines: 8 cell indices of 8 bytes
+            c.kraw.h = s.kraw.h + t0 * s.kraw.stride;
+            c.n_new = t0 + c.T == T ? n_new : 0u;
+            recs.emplace_back();
+            if (!tsr_k_qsa_score(env, c, &recs.back(), why)) return false;
+        }
+        *score = std::move(recs.front());
+        score->more.assign(std::make_move_iterator(recs.begin() + 1), std::make_move_iterator(recs.end()));
+        return true;
     }
     return tsr_k_qsa_score(env, s, score, why) && tsr_k_qsa_select(env, e, select, why);
 }

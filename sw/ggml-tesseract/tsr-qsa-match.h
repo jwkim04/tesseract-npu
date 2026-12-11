@@ -61,7 +61,8 @@ bool tsr_qsa_match(ggml_cgraph * g, int i_sel, tsr_qsa_region * out, std::string
 
 // The region of the stores alone (the form for a ubatch of more tokens than T_MAX, whose selection runs on the CPU): the nodes from the
 // layer's raw store to the pooled store at graph node i_store (a SET_ROWS into the pooled half of the index cache), without the
-// query, the score and the selection (q, pool_*, tail_idxs, sel stay unset). tsr_qsa_lower then gives QSA_SCORE in the POOL_ONLY form.
+// query, the score and the selection (q, pool_*, tail_idxs, sel stay unset). tsr_qsa_lower then gives QSA_SCORE in the POOL_ONLY form (in score->more
+// the further records of a ubatch longer than tsr_qsa_pool_chunk() tokens).
 bool tsr_qsa_match_pool(ggml_cgraph * g, int i_store, tsr_qsa_region * out, std::string * why);
 
 // What the backend gives the lowering of a matched region: the device addresses and the areas the records use.
@@ -79,6 +80,14 @@ struct tsr_qsa_dev {
     tsr_k_rows score, mask;
     bool pool_only = false, skip_score = false;
 };
+
+// A QSA_SCORE record takes the cell indices of its tokens as one preload entry of 8 bytes per token, in a list of at most 256 preload lines with the
+// descriptor header: the pool-only form (the stores and the pooling of a ubatch whose selection runs on the CPU) of a longer ubatch is lowered as records of
+// at most tsr_qsa_pool_chunk() tokens (a multiple of 8: a handle counts 64-byte lines), the pooling in the last one. The chunk is
+// TSR_QSA_POOL_CHUNK_MAX tokens; TSR_TEST_QSA_CHUNK (a multiple of 8 from 8 to that) takes a smaller one, so a test reaches the several-record form with
+// a short ubatch.
+constexpr uint32_t TSR_QSA_POOL_CHUNK_MAX = 2000u;
+uint32_t tsr_qsa_pool_chunk();
 
 // The records of a matched region (the pool-only region has QSA_SCORE only, *select is then empty): QSA_SCORE (placed at the LIGHTNING_INDEXER node: the query chain's records come before it)
 // and QSA_SELECT (at the TOP_K_MASK node). False with *why when a tensor has no address or an encoder refuses (the planners').

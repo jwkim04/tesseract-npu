@@ -2511,8 +2511,8 @@ static bool tsr_qsa_planes(const tsr_build_env & env, bool probe, const ggml_ten
     return true;
 }
 
-// The shapes of the worst graph a context of this cache can build: the probe at T = T_MAX tokens, the reserve at the longest ubatch (the form
-// of its stores does not depend on the token count), n_new up to one new pool per four cells, n_kv = the cells of the cache, G up to 8 heads.
+// The shapes of the worst graph a context of this cache can build: the probe at T = T_MAX tokens, the reserve at the longest ubatch (the pool-only
+// form takes any number of tokens in records of tsr_qsa_pool_chunk() tokens, so one such record is the worst), n_new up to one new pool per four cells, n_kv = the cells of the cache, G up to 8 heads.
 // A cache whose worst shape the planners refuse stays on the host (patch 0003), and no later graph is bigger.
 static bool tsr_qsa_shapes_ok(const tsr_build_env & env, const tsr_k_kv & kv, uint32_t kv_size, std::string * why) {
     namespace q = tsr::plan::qsa;
@@ -2536,7 +2536,7 @@ static bool tsr_qsa_shapes_ok(const tsr_build_env & env, const tsr_k_kv & kv, ui
         return false;
     }
     s.pool_only = true;
-    s.T = 512u;
+    s.T = tsr_qsa_pool_chunk();           // a longer ubatch is lowered as records of this many tokens (tsr_qsa_lower)
     if (!tsr_k_qsa_score(ke, s, &r, why)) {
         return false;
     }
@@ -2662,7 +2662,8 @@ bool tsr_lower_qsa(const tsr_build_env & env, bool probe, const tsr_qsa_group & 
         dev.kidx_src = A.kidx;
     }
     // the preload entries of the records alone (as in a list cut just before them): the cell indices and the descriptor
-    const uint64_t pre = ((uint64_t) opl::PRE_KVIDX_BYTES * r.T + opl::PRE_ALIGN - 1) / opl::PRE_ALIGN +
+    const uint32_t T_rec = grp.pool_only ? std::min(r.T, tsr_qsa_pool_chunk()) : r.T;       // the pool-only form takes a long ubatch in records of this many tokens
+    const uint64_t pre = ((uint64_t) opl::PRE_KVIDX_BYTES * T_rec + opl::PRE_ALIGN - 1) / opl::PRE_ALIGN +
                          ((uint64_t) (grp.pool_only ? 4u * opl::PDESC_HDR_WORDS : opl::pdesc_bytes(r.T)) + opl::PRE_ALIGN - 1) / opl::PRE_ALIGN;
     if (pre > opl::PRE_MAX_LINES) {
         return tsr_fail(why, "the indexer of %u tokens: its cell indices and descriptor need %llu preload lines (at most %u): use a smaller -ub", r.T,
@@ -2772,7 +2773,8 @@ static void tsr_qsa_find_groups(const tsr_build_env & env, const ggml_cgraph * c
             continue;
         }
         if (tsr_qsa_full(env, grp.r.T)) {
-            f->qsa_refused.push_back({ i, "the layer's TOP_K_MASK did not form a group" });
+            f->qsa_refused.push_back({ i, "the layer's TOP_K_MASK did not form a group (when it is in another split of the graph: a node that the device does not run lies between the "
+                                  "pooled store and the mask, as the attention rotation's CPU products do: LLAMA_ATTN_ROT_DISABLE=1 turns that rotation off)" });
             continue;
         }
         if (!free_region(grp.r, { i })) {

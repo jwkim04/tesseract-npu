@@ -4454,6 +4454,11 @@ static void tsr_build_and_run(tsr_device * d, ggml_cgraph * cgraph, uint64_t key
             }
             const char * what = is_sel ? "QSA_SELECT" : q.pool_only ? "QSA_SCORE (stores)" : "QSA_SCORE";
             tsr_seg_add_rec(d, seg, is_sel ? b : a, std::string(node->name) + " (" + what + ")", nullptr, true);
+            if (!is_sel) {
+                for (tsr_rec & more : a.more) {          // a pool-only form of a long ubatch: the stores in records of tsr_qsa_pool_chunk() tokens
+                    tsr_seg_add_rec(d, seg, more, std::string(node->name) + " (" + what + ")", nullptr, true);
+                }
+            }
             TSR_DBG(1, "%-11s %-32s\n", what, node->name);
             continue;
         }

@@ -17,10 +17,18 @@ index 4485e4436..3a9d5dbe4 100644
                  LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
                          "is assigned to device %s (usually due to missing support)\n",
 diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
-index 3866d5980..f46a551b9 100644
+index 3866d5980..28bfc7cd9 100644
 --- a/src/llama-memory-hybrid-idx.cpp
 +++ b/src/llama-memory-hybrid-idx.cpp
-@@ -16,6 +16,41 @@
+@@ -8,6 +8,7 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <cmath>
++#include <cstdlib>
+ #include <iterator>
+ #include <stdexcept>
+ #include <type_traits>
+@@ -16,6 +17,53 @@
  // llama_memory_hybrid_idx
  //
  
@@ -59,10 +67,22 @@ index 3866d5980..f46a551b9 100644
 +    return ok;
 +}
 +
++// Whether llama.cpp's attention rotation is on for the K or V cache of the attention layers (llama_kv_cache: LLAMA_ATTN_ROT_DISABLE, model.attn_rot,
++// a quantized cache, a head size that is a multiple of 64). Its Hadamard products run on the CPU and lie in graph order between the indexer's
++// pooled store and the layer's top-k mask, so the indexer's nodes fall into two splits of the scheduler and no backend can take them as one group.
++static bool idx_attn_rot_on(const llama_model & model, ggml_type type_k, ggml_type type_v) {
++    const char * env_rot_disable = getenv("LLAMA_ATTN_ROT_DISABLE");
++    if (!model.attn_rot || (env_rot_disable != nullptr && atoi(env_rot_disable) != 0)) {
++        return false;
++    }
++    return (ggml_is_quantized(type_k) && model.hparams.n_embd_head_k() % 64 == 0) ||
++           (ggml_is_quantized(type_v) && model.hparams.n_embd_head_v() % 64 == 0);
++}
++
  llama_memory_hybrid_idx::llama_memory_hybrid_idx(
          const llama_model & model,
                       bool   no_alloc,
-@@ -63,10 +98,24 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+@@ -63,10 +111,28 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
          hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
          hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
  
@@ -75,7 +95,11 @@ index 3866d5980..f46a551b9 100644
 +                    offload_idx = idx_kpool_set_rows_supported(model, hparams_idx, il, type_k, kv_size, unified ? 1 : n_seq_max);
 +                }
 +            }
-+            if (!offload_idx) {
++            if (offload_idx && idx_attn_rot_on(model, type_k, type_v)) {
++                offload_idx = false;
++                LLAMA_LOG_INFO("%s: the indexer KV cache stays in host memory: the attention rotation (set LLAMA_ATTN_ROT_DISABLE=1 to turn it off) splits "
++                        "the indexer's nodes over two devices\n", __func__);
++            } else if (!offload_idx) {
 +                LLAMA_LOG_INFO("%s: the indexer KV cache stays in host memory: the device cannot scatter the pooled keys into it\n", __func__);
 +            }
 +        }
