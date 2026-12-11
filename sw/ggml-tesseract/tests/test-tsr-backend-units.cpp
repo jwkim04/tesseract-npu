@@ -1262,6 +1262,13 @@ static tsr_build_env fake_env(fake_kv * kv, uint32_t t_max = 8) {
         return tsr_kv_identify(base->name, base->type == GGML_TYPE_Q8_0, base->ne, base->nb, 4, 32768, s, nullptr);
     };
     e.fa_mask_probe = [](const ggml_tensor *) { return true; };
+    e.hc_area = [](uint32_t lines, uint32_t * h) {            // the hyper-connection area (SW-127): 4,096 lines of channel 2
+        if (lines > 4096u) {
+            return false;
+        }
+        *h = tsr_dram_handle(2, 0x4000000);
+        return true;
+    };
     return e;
 }
 
@@ -1682,7 +1689,10 @@ static void test_supports_sweep() {
             }
             ggml_tensor * s = ggml_scale_bias(c.ctx, a, 0.5f, 0.25f);
             const uint32_t ws[] = { 0, st, 0, st, (uint32_t) n, (uint32_t) rows, opl::writer::f32_bits(0.5f), opl::writer::f32_bits(0.25f) };
-            sweep_check(tsr_build_supports(env, s, &why), rows_ok && plans(opl::K_SCALE, ws, 8), "SCALE", n, rows, 0);
+            // rows that break the 64-byte row rule: one flat row of n·rows values, as the UNARY below (contiguous tensors)
+            const uint32_t fls = (uint32_t) ((n * rows + 15) / 16);
+            const uint32_t wsf[] = { 0, fls, 0, fls, (uint32_t) (n * rows), 1u, opl::writer::f32_bits(0.5f), opl::writer::f32_bits(0.25f) };
+            sweep_check(tsr_build_supports(env, s, &why), rows_ok ? plans(opl::K_SCALE, ws, 8) : plans(opl::K_SCALE, wsf, 8), "SCALE", n, rows, 0);
             for (int u = 0; u < 4; ++u) {
                 const ggml_unary_op uo[] = { GGML_UNARY_OP_TANH, GGML_UNARY_OP_GELU, GGML_UNARY_OP_SILU, GGML_UNARY_OP_EXP };
                 ggml_tensor * t = ggml_unary(c.ctx, a, uo[u]);
@@ -4210,11 +4220,13 @@ struct q4_mix_opts {
     bool read_inj = false;           // the last node of the graph reads the inject words (the crop of the last layer is such a reader)
     bool extra_last = false;         // the node that reads a member is the last of the graph (a split that does not hold it)
     bool hz_alias = false;           // the hazard node's result lies on its target's bytes (the allocator reuses the memory of dead tensors); else elsewhere
+    int64_t crop = 0;                // the last layer's crop: the combine takes this many rows of the inject words, the block output and the residual (GET_ROWS by ids)
 };
 struct q4_mix {
     ggml_tensor * x, * gamma, * wd, * wu, * rms, * mul, * down, * sc, * lo, * inj, * silu, * up, * pre, * sig, * w, * post, * blk, * extra = nullptr;
+    ggml_tensor * ids = nullptr, * gr = nullptr, * blk_c = nullptr, * x_c = nullptr;      // the crop
     ggml_cgraph * g;
-    int ipre, irms, imul, idown, isc, isilu, iup, isig, iw, ipost;
+    int ipre, irms, imul, idown, isc, isilu, iup, isig, iw, ipost, igr = -1;
 };
 static void make_q4_mix(gctx * c, const q4_mix_opts & o, q4_mix * out) {
     q4_mix & m = *out;
@@ -4242,9 +4254,22 @@ static void make_q4_mix(gctx * c, const q4_mix_opts & o, q4_mix * out) {
     m.sig = m.w = m.post = nullptr;
     ggml_tensor * tail = m.blk;
     if (!o.no_inject) {
-        m.sig = q4_at(ggml_sigmoid(c->ctx, m.inj));
+        ggml_tensor * inj_src = m.inj, * blk = m.blk, * res = m.x;
+        if (o.crop > 0) {                                    // GET_ROWS of the inject view, of the block output and of the residual by the output ids
+            m.ids = ggml_new_tensor_1d(c->ctx, GGML_TYPE_I32, o.crop);
+            ggml_set_name(m.ids, "out_ids");
+            m.ids->flags |= GGML_TENSOR_FLAG_INPUT;
+            q4_at(m.ids);
+            m.gr = q4_at(ggml_get_rows(c->ctx, m.inj, m.ids));
+            m.blk_c = q4_at(ggml_get_rows(c->ctx, m.blk, m.ids));
+            m.x_c = q4_at(ggml_reshape_3d(c->ctx, q4_at(ggml_get_rows(c->ctx, ggml_reshape_2d(c->ctx, m.x, hc * n, nt), m.ids)), n, hc, o.crop));
+            inj_src = m.gr;
+            blk = m.blk_c;
+            res = m.x_c;
+        }
+        m.sig = q4_at(ggml_sigmoid(c->ctx, inj_src));
         m.w = q4_at(ggml_scale(c->ctx, m.sig, 2.0f));
-        m.post = q4_at(ggml_dsv4_hc_post(c->ctx, m.blk, m.x, m.w, nullptr));
+        m.post = q4_at(ggml_dsv4_hc_post(c->ctx, blk, res, m.w, nullptr));
         tail = m.post;
     }
     m.g = ggml_new_graph(c->ctx);
@@ -4291,6 +4316,7 @@ static void make_q4_mix(gctx * c, const q4_mix_opts & o, q4_mix * out) {
     m.isig = m.sig != nullptr ? node_index(m.g, m.sig) : -1;
     m.iw = m.w != nullptr ? node_index(m.g, m.w) : -1;
     m.ipost = m.post != nullptr ? node_index(m.g, m.post) : -1;
+    m.igr = m.gr != nullptr ? node_index(m.g, m.gr) : -1;
 }
 
 static void test_qwen4_hc_groups() {
@@ -4416,20 +4442,99 @@ static void test_qwen4_hc_groups() {
         CHECK(f.hc_mix_of[m.ipre] < 0);
         CHECK(tsr_build_supports(env, m.pre, &why));            // the node alone is still on the device
     }
-    // prefill tokens: the mixer is not one record (the product's rows are 1,040 bytes apart), the nodes alone are
+    // more than one token (SW-127): the product's rows are 1,040 bytes apart, so the mixer writes the inject words as one line per token into the
+    // hyper-connection area and the combine reads them there. The members of both chains are accepted by their producers when both kinds are in the image.
+    const uint32_t area_h = tsr_dram_handle(2, 0x4000000);
+    for (q4_mix_opts shape : { q4_mix_opts{ 256, 4, 64, 1, GGML_TYPE_F32 }, q4_mix_opts{ 2048, 4, 256, 1, GGML_TYPE_Q8_0 } })
     for (int64_t T : { 2, 5, 8 }) {
+        for (int64_t crop : { 0, 1, 2 }) {
+            if (crop > T) continue;
+            gctx c;
+            q4_mix_opts o = shape;
+            o.T = T;
+            o.crop = crop;
+            const int64_t sn = shape.n, snlo = shape.n_lo;
+            q4_mix m;
+            make_q4_mix(&c, o, &m);
+            tsr_hc_mix_group mx;
+            CHECK(tsr_hc_mix_match(m.g, m.ipre, &mx));
+            const uint32_t fmt_up = snlo % 256 == 0 ? TSR_FMT_Q4_K : TSR_FMT_Q8_0;
+            CHECK(tsr_lower_hc_mix(env, false, m.g, mx, { TSR_FMT_Q8_0, 0x1000u }, { fmt_up, 0x2000u }, &r, &why));
+            CHECK(r.kind == opl::K_HC_MIX && r.args[hm::T] == (uint32_t) T && r.args[hm::X_STRIDE] == (uint32_t) (4 * sn / 16) &&
+                  r.args[hm::DST_STRIDE] == (uint32_t) (sn / 16) && r.args[hm::INJ] == area_h && r.args[hm::INJ_STRIDE] == 1u &&
+                  r.args[hm::N_DOWN] == (uint32_t) snlo + 4u && r.args[hm::FLAGS] == 0u);
+            // the record through the framework-free encoder
+            tsr_kd_hc_mix d{};
+            d.dst = { r.args[hm::DST], r.args[hm::DST_STRIDE] };
+            d.x = { r.args[hm::X], r.args[hm::X_STRIDE] };
+            d.inj = { area_h, 1u };
+            d.w_norm = r.args[hm::W_NORM];
+            d.eps = 1e-6f;
+            d.w_down = 0x1000u;
+            d.w_up = 0x2000u;
+            d.fmt_down = TSR_FMT_Q8_0;
+            d.fmt_up = fmt_up;
+            d.n_embd = (uint32_t) sn;
+            d.hc = 4;
+            d.n_lo = (uint32_t) snlo;
+            d.T = (uint32_t) T;
+            d.s_down = 0.25f;
+            d.s_pre = 0.25f;
+            tsr_rec e2;
+            CHECK(tsr_k_hc_mix(kenv_of(env), d, &e2, &why));
+            CHECK(same_record("HC_MIX T > 1", r, e2));
+            // the groups form, with the crop as a member of neither (its own record) and the combine reading the lines after the view's
+            const tsr_fusion f = tsr_build_fusion(env, m.g);
+            CHECK(f.hc_mix_of[m.ipre] == 0 && f.hc_post_of[m.ipost] == 0 && f.into[m.isc] == m.ipre && f.into[m.isilu] == m.ipre &&
+                  f.into[m.isig] == m.ipost && f.into[m.iw] == m.ipost);
+            tsr_hc_post_group po;
+            CHECK(tsr_hc_post_match(m.g, m.ipost, &po) && tsr_lower_hc_post(env, false, m.g, po, &r, &why));
+            CHECK(r.kind == opl::K_HC_POST && r.args[hp::T] == (uint32_t) (crop > 0 ? crop : T) && r.args[hp::INJ_STRIDE] == 1u &&
+                  r.args[hp::INJ] == area_h + (crop > 0 ? (uint32_t) T : 0u) && r.args[hp::FLAGS] == 0u && r.args[hp::X] == q4_h(crop > 0 ? m.blk_c : m.blk));
+            // supports_op: the nodes that have no record of their own, and the crop's GET_ROWS (a record that picks the rows into the lines after the view's)
+            CHECK(tsr_build_supports(env, m.silu, &why));
+            CHECK(tsr_build_supports(env, m.sig, &why));
+            CHECK(tsr_build_supports(env, m.w, &why));
+            CHECK(tsr_build_supports(env, m.post, &why));
+            CHECK(!tsr_lower_m7(env, false, m.silu, nullptr, &r, &why) && why.find("did not fuse") != std::string::npos);
+            CHECK(!tsr_lower_m7(env, false, m.post, nullptr, &r, &why) && why.find("did not fuse") != std::string::npos);
+            if (crop > 0) {
+                CHECK(tsr_build_supports(env, m.gr, &why));
+                CHECK(tsr_lower_m7(env, false, m.gr, nullptr, &r, &why) && r.kind == opl::K_GET_ROWS && r.args[opl::getrows::DST] == area_h + (uint32_t) T &&
+                      r.args[opl::getrows::DST_STRIDE] == 1u && r.args[opl::getrows::SRC] == area_h && r.args[opl::getrows::SRC_STRIDE] == 1u &&
+                      r.args[opl::getrows::N_IDS] == (uint32_t) crop && r.args[opl::getrows::ROW_LINES] == 1u && r.aux == (uint32_t) T);
+            }
+            // without a kind of the pair nothing of the chain is accepted: the members run on the CPU, which reads the product the SCALE wrote
+            for (uint32_t k : { opl::K_HC_MIX, opl::K_HC_POST }) {
+                tsr_build_env off = env;
+                off.kinds &= ~(1ull << k);
+                CHECK(!tsr_build_supports(off, m.silu, &why));
+                CHECK(!tsr_build_supports(off, m.sig, &why));
+                CHECK(!tsr_build_supports(off, m.post, &why));
+                if (crop > 0) CHECK(!tsr_build_supports(off, m.gr, &why));
+                const tsr_fusion fo = tsr_build_fusion(off, m.g);
+                CHECK(fo.hc_mix_of[m.ipre] < 0 && fo.hc_post_of[m.ipost] < 0);
+                CHECK(!tsr_lower_hc_mix(off, true, m.g, mx, { TSR_FMT_Q8_0, 0u }, { fmt_up, 0u }, &r, &why));
+            }
+            // a graph without the area (the backend could not take it): the groups do not form, and the build refuses
+            tsr_build_env noarea = env;
+            noarea.hc_area = nullptr;
+            CHECK(!tsr_lower_hc_mix(noarea, false, m.g, mx, { TSR_FMT_Q8_0, 0u }, { fmt_up, 0u }, &r, &why));
+        }
+    }
+    // the same ops at one token are lowered as before: the inject words at the product's line n_lo / 16, no area
+    {
         gctx c;
-        q4_mix_opts o = { 256, 4, 64, T, GGML_TYPE_F32 };
+        q4_mix_opts o = { 256, 4, 64, 1, GGML_TYPE_F32 };
+        o.crop = 1;
         q4_mix m;
         make_q4_mix(&c, o, &m);
+        CHECK(tsr_build_supports(env, m.gr, &why) && tsr_lower_m7(env, false, m.gr, nullptr, &r, &why) && r.kind == opl::K_GET_ROWS &&
+              r.args[opl::getrows::SRC] != area_h);
         tsr_hc_mix_group mx;
-        CHECK(!tsr_hc_mix_match(m.g, m.ipre, &mx));
-        CHECK(tsr_build_supports(env, m.pre, &why) && tsr_lower_m7(env, false, m.pre, nullptr, &r, &why) && r.args[hm::T] == (uint32_t) T &&
-              r.args[hm::X_STRIDE] == (uint32_t) (4 * 256 / 16));
-        // the weights of the combine are [hc, T] rows of 16 bytes: no whole lines per token, so the combine of a prefill ubatch stays on the CPU
-        CHECK(!tsr_build_supports(env, m.post, &why) && why.find("64") != std::string::npos);
-        tsr_hc_post_group po;
-        CHECK(!tsr_hc_post_match(m.g, m.ipost, &po) || !tsr_lower_hc_post(env, true, m.g, po, &r, &why));
+        CHECK(tsr_hc_mix_match(m.g, m.ipre, &mx));
+        CHECK(tsr_lower_hc_mix(env, false, m.g, mx, { TSR_FMT_Q8_0, 0x1000u }, { TSR_FMT_Q8_0, 0x2000u }, &r, &why) &&
+              r.args[hm::INJ] == q4_h(m.sc) + 4u && r.args[hm::T] == 1u);
     }
     // a node between the members and the head whose result lies on what the record reads or writes is no group (the control: the same node elsewhere)
     for (int hz = 1; hz <= 7; ++hz) {
@@ -4548,6 +4653,52 @@ static void make_q4_ple(gctx * c, int64_t n, int64_t hc, int64_t T, int what, q4
         ggml_build_forward_expand(p.g, node);
     }
     ggml_build_forward_expand(p.g, p.gated);
+}
+
+// Element-wise nodes of the Gated DeltaNet layers of qwen4exp at T > 1 (SW-127): the sigmoid of the beta view of the merged beta / alpha product
+// ([1, H, T, 1] with rows of H values one product row (2 H values) apart) and of the z view of the merged projection ([d, H, T, 1], rows of H d
+// values one projection row apart) and the scale of such views: rows of the leading dimensions joined, each side with its own stride.
+static void test_ew_joined_rows() {
+    fake_kv kv;
+    const tsr_build_env env = fake_env(&kv);
+    std::string why;
+    tsr_rec r;
+    for (int64_t T : { 2, 7, 16 }) {
+        for (int64_t Hv : { 4, 8, 16, 32 }) {
+            gctx c;
+            ggml_tensor * ba = q4_leaf(&c, 2 * Hv, T, "ba");
+            ggml_tensor * beta = ggml_view_4d(c.ctx, ba, 1, Hv, T, 1, ggml_element_size(ba), ba->nb[1], ba->nb[1] * T, 0);
+            ggml_tensor * sg = q4_at(ggml_sigmoid(c.ctx, beta));
+            const bool rows_ok = (2 * Hv * 4) % 64 == 0 && (Hv * 4) % 64 == 0;       // the product's rows and the result's rows are whole lines
+            CHECK(tsr_build_supports(env, sg, &why) == rows_ok);
+            if (rows_ok) {
+                CHECK(tsr_lower_m7(env, false, sg, nullptr, &r, &why) && r.kind == opl::K_UNARY && r.args[opl::unary::N] == (uint32_t) Hv &&
+                      r.args[opl::unary::ROWS] == (uint32_t) T && r.args[opl::unary::SRC_STRIDE] == (uint32_t) (2 * Hv * 4 / 64) &&
+                      r.args[opl::unary::DST_STRIDE] == (uint32_t) (Hv * 4 / 64) && r.args[opl::unary::SRC] == q4_h(ba));
+            }
+            ggml_tensor * sc = q4_at(ggml_scale(c.ctx, beta, 0.5f));
+            CHECK(tsr_build_supports(env, sc, &why) == rows_ok);
+            if (rows_ok) {
+                CHECK(tsr_lower_m7(env, false, sc, nullptr, &r, &why) && r.kind == opl::K_SCALE && r.args[opl::scl::N] == (uint32_t) Hv &&
+                      r.args[opl::scl::ROWS] == (uint32_t) T && r.args[opl::scl::SRC_STRIDE] == (uint32_t) (2 * Hv * 4 / 64));
+            }
+        }
+        const int64_t d = 128, H = 8, n_qkv = 512;
+        gctx c;
+        ggml_tensor * qkvz = q4_leaf(&c, n_qkv + d * H, T, "qkvz");
+        ggml_tensor * z = ggml_view_2d(c.ctx, qkvz, d * H, T, qkvz->nb[1], (size_t) n_qkv * 4);
+        ggml_tensor * z2 = ggml_view_4d(c.ctx, z, d, H, T, 1, ggml_row_size(z->type, d), z->nb[1], z->nb[1] * T, 0);
+        ggml_tensor * sg = q4_at(ggml_sigmoid(c.ctx, z2));
+        CHECK(tsr_build_supports(env, sg, &why));
+        CHECK(tsr_lower_m7(env, false, sg, nullptr, &r, &why) && r.kind == opl::K_UNARY && r.args[opl::unary::N] == (uint32_t) (d * H) &&
+              r.args[opl::unary::ROWS] == (uint32_t) T && r.args[opl::unary::SRC_STRIDE] == (uint32_t) (qkvz->nb[1] / 64) &&
+              r.args[opl::unary::DST_STRIDE] == (uint32_t) (d * H * 4 / 64) && r.args[opl::unary::SRC] == q4_h(qkvz) + (uint32_t) (n_qkv * 4 / 64));
+        // a source whose product rows are not whole lines apart stays on the CPU
+        ggml_tensor * odd = q4_leaf(&c, n_qkv + d * H + 4, T, "qkvz_odd");
+        ggml_tensor * zo = ggml_view_2d(c.ctx, odd, d * H, T, odd->nb[1], (size_t) n_qkv * 4);
+        ggml_tensor * zo2 = ggml_view_4d(c.ctx, zo, d, H, T, 1, ggml_row_size(zo->type, d), zo->nb[1], zo->nb[1] * T, 0);
+        CHECK(!tsr_build_supports(env, q4_at(ggml_sigmoid(c.ctx, zo2)), &why));
+    }
 }
 
 static void test_qwen4_ple_group() {
@@ -5034,6 +5185,7 @@ int main() {
     test_gdn_snapshots();
     test_encoders_agree();
     test_qwen4_hc_groups();
+    test_ew_joined_rows();
     test_qwen4_ple_group();
     test_qwen4_qsa_group();
     test_kinds_parse();

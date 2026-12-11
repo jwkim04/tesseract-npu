@@ -22,6 +22,8 @@ graph   one tiny-model graph test (ggml_tesseract_graph_qwen_tiny, _gemma_tiny, 
         The device run takes no TSR_KINDS from the caller: the tests check the full kind set.
         --launches-per-decode N (default 1): a model whose decode graph has N device splits (CPU islands between them) makes
         N launches per single-token decode, and its decode graphs must have exactly N device splits.
+        --max-prefill-splits N: every split listing of a prefill graph has at most N Tesseract splits (a sparse-attention layer's indexer
+        stays on the CPU above T_MAX tokens: one CPU island, so one more split, per such layer).
         --no-floor: a model whose graph reads token ids beyond the embedding (qwen4exp's PLE n-gram hash) has no valid floor (the
         embedding path computes another input); steps 3's floors and embd identity check are left out and the bound is the absolute
         --min-kl.
@@ -207,7 +209,8 @@ def parse_log(text: str, launch_re: re.Pattern) -> dict:
 
 
 def check_graph_log(p: dict, ub: int, min_decodes: int, prefill: str = "ubatch",
-                    min_prefill_tokens: int = 0, gdn_cells: str = "", launches_per_decode: int = 1) -> tuple[list[str], dict]:
+                    min_prefill_tokens: int = 0, gdn_cells: str = "", launches_per_decode: int = 1,
+                    max_prefill_splits: int = 0) -> tuple[list[str], dict]:
     fails: list[str] = []
     decodes: list[Decode] = p["decodes"]
     tok = [d for d in decodes if d.n == 1]
@@ -258,6 +261,14 @@ def check_graph_log(p: dict, ub: int, min_decodes: int, prefill: str = "ubatch",
         d, l, why = pre_multi[0]
         print(f"m7_tests: note: {len(pre_multi)} prefill graphs have more than one device split (their launches are "
               f"checked above); first: decode {d.idx} ({d.n} tokens): {'; '.join(why)}\n{l.describe()}")
+    if max_prefill_splits:
+        over = [(d, l) for d, l in listings if d.n > 1 and len(l.device_splits()) > max_prefill_splits]
+        summary["prefill_splits"] = sorted({len(l.device_splits()) for d, l in listings if d.n > 1})
+        if over:
+            d, l = over[0]
+            fails.append(f"{len(over)} prefill graphs have more than {max_prefill_splits} Tesseract split(s) (the indexer's islands of the "
+                         f"sparse-attention layers are the only nodes the CPU keeps); first: decode {d.idx} ({d.n} tokens): "
+                         f"{len(l.device_splits())} device splits\n{l.describe()}")
     if bad_listings:
         d, l, why = bad_listings[0]
         fails.append(f"{len(bad_listings)}/{len(tok_listings)} single-token decode graphs do not have exactly {launches_per_decode} Tesseract "
@@ -319,7 +330,7 @@ def cmd_graph(a: argparse.Namespace) -> int:
             print(line)
 
     fails, s = check_graph_log(parse_log(text, re.compile(a.launch_re)), a.ub, a.min_decodes, a.prefill,
-                               a.min_prefill_tokens, a.gdn_cells, a.launches_per_decode)
+                               a.min_prefill_tokens, a.gdn_cells, a.launches_per_decode, a.max_prefill_splits)
     print(f"m7_tests: decodes: {s['token_decodes']} single-token (launches per decode: {s['token_launches']}), "
           f"{s['prefill_decodes']} prefill [(tokens, ubatches, launches)]: {s['prefill']}")
     print(f"m7_tests: scheduler listings inside decodes: {s['listings_in_decodes']} "
@@ -669,8 +680,11 @@ def cmd_pivot(a: argparse.Namespace) -> int:
     if on["launches"] <= 0 or on["launches"] != off["launches"]:
         fails.append(f"launches differ: {on['launches']} with the pass, {off['launches']} without")
     skip = ("MUL_MAT_BEGIN", "MUL_MAT_END", "MUL_MAT")
-    n_on = sum(v for k, v in on["kinds"].items() if k not in skip)
-    n_off = sum(v for k, v in off["kinds"].items() if k not in skip)
+    # a PLE convolution whose result lies over its window (ggml-alloc's layout, which the order of the graph and the splits decide) goes through the
+    # device scratch and one more CPY (SW-120): a lowering choice that changes no bit, so those CPY records are not compared
+    hops = {k: len(re.findall(r"\(PLE conv\) \+ SILU \(result\)", v["text"])) for k, v in runs.items()}
+    n_on = sum(v for k, v in on["kinds"].items() if k not in skip) - hops["on"]
+    n_off = sum(v for k, v in off["kinds"].items() if k not in skip) - hops["off"]
     mm_on = on["kinds"].get("MUL_MAT", 0) + on["kinds"].get("MUL_MAT_BEGIN", 0)
     mm_off = off["kinds"].get("MUL_MAT", 0) + off["kinds"].get("MUL_MAT_BEGIN", 0)
     if n_on != n_off or mm_on != mm_off or on["kinds"].get("MUL_MAT_BEGIN", 0) != on["kinds"].get("MUL_MAT_END", -1):
@@ -803,6 +817,19 @@ def cmd_selftest(a: argparse.Namespace) -> int:
         print(f"m7_tests: {n_dev} device splits and {n_launch} launches per decode, want {want}: {verdict} (expected {'pass' if ok else 'fail'})")
         if (not fails) != ok:
             bad.append((n_dev, n_launch, want))
+    def pre_log(n_dev: int) -> str:
+        lines = ["klcheck: decode begin seq 0 tokens [0, 16) n_tokens 16"]
+        for k in range(2 * n_dev + 1):
+            lines.append(f"## SPLIT #{k}: {'Tesseract0' if k % 2 else 'CPU'} # 0 inputs")
+        lines += ["[tesseract] launch #0: x", "klcheck: decode end"]
+        return "\n".join(lines)
+
+    for n_dev, want, ok in ((1, 2, True), (2, 2, True), (3, 2, False), (2, 1, False)):
+        fails, _ = check_graph_log(parse_log(pre_log(n_dev), launch_re), 16, 0, prefill="any", max_prefill_splits=want)
+        fails = [f for f in fails if "prefill graphs have more than" in f]
+        print(f"m7_tests: a prefill graph with {n_dev} device splits, at most {want}: {'fail' if fails else 'pass'} (expected {'pass' if ok else 'fail'})")
+        if (not fails) != ok:
+            bad.append(("prefill", n_dev, want))
     print(f"m7_tests: {'FAIL' if bad else 'PASS'}: launches per decode")
     return 1 if bad else 0
 
@@ -890,6 +917,8 @@ def main() -> int:
     g.add_argument("--no-floor", action="store_true",
                    help="no 1-ulp floors and no embd identity check (a model whose graph reads token ids beyond the embedding, qwen4exp's "
                         "PLE): the KL bound is the absolute --min-kl (required)")
+    g.add_argument("--max-prefill-splits", type=int, default=0, metavar="N",
+                   help="every scheduler listing of a prefill decode graph has at most N Tesseract splits (0: not checked)")
     g.add_argument("--launches-per-decode", type=int, default=1, metavar="N",
                    help="launches of a single-token decode, and device splits of its graph (default 1)")
     sub.add_parser("selftest", help="launch rules on synthetic logs")

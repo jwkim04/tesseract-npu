@@ -151,6 +151,11 @@ struct tsr_build_env {
     // Build mode: the handles of the device area of the indexer records (QSA_SCORE, QSA_SELECT) of a graph with T tokens and n_kv cells,
     // the layout tsr_qsa_layout_of puts there. False when the area is not there or too small.
     std::function<bool(uint32_t T, uint32_t n_kv, uint32_t n_pool, uint32_t n_new, bool full, tsr_qsa_areas *)> qsa_area;
+    // Build mode: the handle of the device area of the hyper-connection inject lines (SW-127) and the lines it holds. False when the area is
+    // not there or has fewer than `lines` lines. The area is taken before the graph is lowered (the backend's hc_prepare); every layer of a
+    // graph shares it: a mixer's HC_MIX record writes one line per token at its start, the combine's HC_POST record reads them, and the
+    // crop of the last layer picks rows of them into the next lines.
+    std::function<bool(uint32_t lines, uint32_t * handle)> hc_area;
     // The PLE convolution group (SW-120) writes its result into its last node's tensor directly, or through the device scratch and
     // a CPY when that tensor overlaps the window the record reads (ggml-alloc has freed the window by then). TSR_PLE_CONV_HOP=1
     // takes the second form always (a test of it).
