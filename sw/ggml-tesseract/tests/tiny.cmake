@@ -220,6 +220,13 @@ if (TARGET llama)
         if (_model MATCHES "^qwen4")
             # the floor of a PLE model is no measure (the text above); one launch and one device split per decode token; prefill any
             set(_cells_arg --no-floor --launches-per-decode 1 --prefill any)
+            # a prefill graph has one Tesseract split, and one more for each sparse-attention layer whose indexer the CPU runs above T_MAX tokens
+            # (SW-127); the 2-pool model has two such layers
+            if (_model MATCHES "2pool")
+                list(APPEND _cells_arg --max-prefill-splits 3)
+            else()
+                list(APPEND _cells_arg --max-prefill-splits 2)
+            endif()
         endif()
         add_test(NAME ${_name}
                  COMMAND ${_tiny_py} ${_tiny_m7} graph --klcheck $<TARGET_FILE:klcheck>
@@ -359,13 +366,21 @@ if (TARGET llama)
                          --model ${TSR_TINY_MODEL_DIR}/${_model} --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
                          --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/${_name}
                          --n-prompts 4 -n 17 --prompt-tail 8 -ub 4 -t 4 --min-decodes 64
-                         --min-kl ${_min_kl} --min-top1 ${_min_top1} --no-floor --launches-per-decode 1 --prefill any)
+                         --min-kl ${_min_kl} --min-top1 ${_min_top1} --no-floor --launches-per-decode 1 --prefill any
+                         --max-prefill-splits 1)
         set_tests_properties(${_name} PROPERTIES TIMEOUT 1800 ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=4")
     endforeach()
     # SW-122 to SW-126: the device logits with every new kind on, against those with one turned off (the CPU then runs the decomposed form of that
     # kind's chain). klcheck generates with all the kinds, then replays the same tokens with TSR_KINDS=all,-X, and compares the logits.
     #   HC_MIX, HC_POST, both: bit for bit (the decomposed chains are the kinds' own order of operations; the sum of four -0 is the one corner
-    #                          where they differ, and the tiny models do not reach it)
+    #                          where they differ, and the tiny models do not reach it). At more than one token the CPU's SILU, SIGMOID and its
+    #                          contraction of x p + r are the decomposed chain's, so the logits of a long prompt can move by a rounding (a prompt of
+    #                          335 tokens against the CPU's chain: one of 96 rows, mean KL 2e-6); the prompts of these tests do not reach it.
+    #                          Against the lowering before SW-127 (prefill ubatches ran the mixer and the combine as the decomposed chain, in several splits),
+    #                          the Qwen4 prefill, verify and multi-sequence logits move by this rounding and by the combine's two roundings of HC_POST
+    #                          (TSR_KINDS=all,-HC_POST gives the old bits again): qwen4-tiny 75 of 75 rows bit-identical, wide 64 of 75, q4km 65 of 75,
+    #                          2pool 45 of 75 (a near tie in an early row moves the pool selection of the layers behind it: max KL 6e-2, one top-1 flip);
+    #                          the README models do not move, and the mean KL against the CPU is no larger (2pool 8.5e-2 against 8.7e-2)
     #   QSA_SCORE (with QSA_SELECT): the indexer cache then lives in host memory and the CPU selects the pools. The narrow model (4 pools kept) gives
     #                          the same logits bit for bit: the device's selection is the CPU's at every token of these prompts. The wide model (64 pools; four
     #                          prompts, the fourth of 335 tokens so that its selection is active) differs in 3 to 5 of 64 rows (a pool at a near tie: the
@@ -392,6 +407,38 @@ if (TARGET llama)
                      --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_kind_hc_both_tiny
                      --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_KINDS=all,-HC_MIX,-HC_POST
                      --expect-log-default "^\\[tesseract\\] HC_(MIX|POST) ")
+    # the same at T_MAX 4 and 8 with ubatches of 16 tokens: a prefill ubatch is several tiles of the mixer's and the combine's records
+    foreach (_tm 4 8)
+        add_test(NAME ggml_tesseract_qwen4_kind_hc_both_tmax${_tm}_tiny
+                 COMMAND ${_tiny_py} ${_tiny_m7} knob --klcheck $<TARGET_FILE:klcheck>
+                         --model ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
+                         --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_kind_hc_both_tmax${_tm}_tiny
+                         --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_KINDS=all,-HC_MIX,-HC_POST
+                         --expect-log-default "^\\[tesseract\\] HC_(MIX|POST) ")
+        set_tests_properties(ggml_tesseract_qwen4_kind_hc_both_tmax${_tm}_tiny PROPERTIES TIMEOUT 900
+                             ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=${_tm}")
+    endforeach()
+    # the hyper-connection area grows (SW-127): TSR_TEST_HC_STEP_KIB=1 makes its floor and its step 1 KiB (16 tokens at two lines of 64 bytes), and the four
+    # prompts of hc-grow-prompts.txt (a short one, one of two dozen tokens, a long one, the short one again) in ubatches of 32 tokens take three areas, 1,
+    # 3 and 6 KiB. The logits equal the default's bit for bit (the area is somewhere else), and the log says that the area was replaced at least twice
+    # with rising sizes and placement epochs (the epoch moves when a window is replaced, since the cached plans name the old one) and that the last holds
+    # two lines for each token of the 32 (4 KiB): an area of one line per token, or one whose replacement does not move the epoch, fails.
+    file(WRITE ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/hc-grow-prompts.txt
+         "# prompts of ggml_tesseract_qwen4_hc_grow_*: a short one, a medium one, a long one, the short one again\n"
+         "the cat sat.\n"
+         "the cat sat on the mat and the dog ran.\n"
+         "the cat sat on the mat and the dog ran in the park, while the bird sang a little song, and the river starts high in the hills where the snow melts.\n"
+         "the cat sat.\n")
+    foreach (_tm 1 4)
+        add_test(NAME ggml_tesseract_qwen4_hc_grow_tmax${_tm}_tiny
+                 COMMAND ${_tiny_py} ${_tiny_m7} knob --klcheck $<TARGET_FILE:klcheck>
+                         --model ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf --prompts ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/hc-grow-prompts.txt
+                         --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_hc_grow_tmax${_tm}_tiny
+                         --n-prompts 4 -n 3 --prompt-tail 3 -ub 32 -t 4 --env TSR_TEST_HC_STEP_KIB=1
+                         --expect-hc-growth 2 --hc-min-bytes 4096)
+        set_tests_properties(ggml_tesseract_qwen4_hc_grow_tmax${_tm}_tiny PROPERTIES TIMEOUT 900
+                             ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=${_tm}")
+    endforeach()
     add_test(NAME ggml_tesseract_qwen4_kind_ple_gate_tiny
              COMMAND ${_tiny_py} ${_tiny_m7} knob --klcheck $<TARGET_FILE:klcheck>
                      --model ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt

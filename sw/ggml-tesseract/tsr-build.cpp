@@ -49,6 +49,9 @@ static int32_t tsr_param_i32(const ggml_tensor * t, int i) {
 }
 
 static bool tsr_ple_member_probe(const tsr_build_env & env, const ggml_tensor * node, bool probe, bool * handled, std::string * why);
+static bool tsr_hc_member_probe(const tsr_build_env & env, const ggml_tensor * node, bool * handled, std::string * why);
+static int tsr_hc_inject_source(const ggml_tensor * t, int64_t * T);
+static bool tsr_hc_product_view(const ggml_tensor * v, bool inject, const ggml_tensor ** sc);
 static bool tsr_lower_dsv4_node(const tsr_build_env & env, bool probe, const ggml_tensor * node, tsr_rec * out, std::string * why);
 static bool tsr_fail(std::string * why, const char * fmt, ...) __attribute__((format(printf, 2, 3)));
 static bool tsr_fail(std::string * why, const char * fmt, ...) {
@@ -342,6 +345,9 @@ static bool tsr_lower_ew(const tsr_build_env & env, bool probe, const ggml_tenso
     return true;
 }
 
+static bool tsr_ew_operands(const tsr_build_env & env, bool probe, const ggml_tensor * node, const ggml_tensor * s, tsr_rows * D, tsr_rows * S,
+                            std::string * why);
+
 static bool tsr_lower_scale(const tsr_build_env & env, bool probe, const ggml_tensor * node, tsr_rec * r, std::string * why) {
     const ggml_tensor * s = node->src[0];
     if (s == nullptr || !ggml_are_same_shape(s, node)) {
@@ -351,7 +357,7 @@ static bool tsr_lower_scale(const tsr_build_env & env, bool probe, const ggml_te
         return tsr_fail(why, "SCALE writes '%s', which is in another backend's memory", tsr_base(node)->name);
     }
     tsr_rows D, S;
-    if (!tsr_out_rows(env, probe, node, "result", &D, why) || !tsr_f32_rows(env, probe, s, "source", &S, why)) {
+    if (!tsr_ew_operands(env, probe, node, s, &D, &S, why)) {
         return false;
     }
     r->kind = opl::K_SCALE;
@@ -574,6 +580,29 @@ static bool tsr_lower_get_rows(const tsr_build_env & env, bool probe, const ggml
     }
     if (tsr_is_leaf(s) && tsr_foreign_buffer(env, s)) {
         return tsr_fail(why, "GET_ROWS reads '%s', which is in another backend's memory", tsr_base(s)->name);
+    }
+    // The crop of the last layer picks the output rows of the inject view (SW-127): at more than one token the rows are hc words apart in the
+    // product, so the record picks them from the inject lines of the hyper-connection area into the lines after them.
+    const ggml_tensor * isc = nullptr;
+    if (tsr_hc_product_view(s, true, &isc) && isc->ne[1] > 1 && node->type == GGML_TYPE_F32 && node->ne[2] == 1 && node->ne[3] == 1) {
+        const uint64_t T = (uint64_t) isc->ne[1], n = (uint64_t) ids->ne[0];
+        uint32_t ih = 0, ah = 0;
+        if (!tsr_kind_in_image(env.kinds, opl::K_HC_MIX) || !tsr_kind_in_image(env.kinds, opl::K_HC_POST)) {
+            return tsr_fail(why, "GET_ROWS of the inject rows: kinds HC_MIX and HC_POST are not both in the booted image (%s)", env.image.c_str());
+        }
+        if (n > T || !tsr_index_input(env, probe, ids, GGML_TYPE_I32, n, "ids", &ih, why)) {
+            return n > T ? tsr_fail(why, "GET_ROWS of the inject rows: %llu rows of %llu tokens", (unsigned long long) n, (unsigned long long) T) : false;
+        }
+        if (!probe && (!env.hc_area || !env.hc_area((uint32_t) (2 * T), &ah))) {
+            return tsr_fail(why, "GET_ROWS of the inject rows: no device area of the hyper-connection lines for %llu tokens", (unsigned long long) T);
+        }
+        r->kind = opl::K_GET_ROWS;
+        r->n_args = opl::getrows::NARGS;
+        const opl::get_rows_args w{ probe ? 0u : ah + (uint32_t) T, 1u, ah, 1u, 0u, (uint32_t) n, 1u };
+        opl::put_args(w, r->args);
+        r->pre.push_back({ opl::getrows::IDS, ih, (uint32_t) (opl::PRE_ID_BYTES * n) });
+        r->aux = (uint32_t) T;
+        return true;
     }
     tsr_rows D, S;
     if (!tsr_out_rows(env, probe, node, "result", &D, why) || !tsr_f32_rows(env, probe, s, "source", &S, why)) {
@@ -1182,6 +1211,33 @@ static bool tsr_ew_operands(const tsr_build_env & env, bool probe, const ggml_te
     }
     if (tsr_flat_rows(env, probe, node, "result", true, D, nullptr) && tsr_flat_rows(env, probe, s, "source", false, S, nullptr)) {
         return true;
+    }
+    // Rows of several leading dimensions joined, each side with its own row stride: Gated DeltaNet's [1, H, T] beta view of the merged
+    // beta / alpha product (rows of H values, tokens one product row apart) and its [d, H, T] z view of the merged projection (rows of
+    // H d values). The rows are as long as the dimensions that follow each other on both sides allow, shortest first.
+    if (node->type == GGML_TYPE_F32 && s->type == GGML_TYPE_F32) {
+        for (int j = 2; j <= GGML_MAX_DIMS; ++j) {
+            tsr_dense dd, ds;
+            if (!tsr_dense_rows(node->ne, node->nb, j, &dd) || !tsr_dense_rows(s->ne, s->nb, j, &ds) || dd.row_elems != ds.row_elems ||
+                dd.rows != ds.rows || dd.row_elems == 0 || dd.rows == 0 || dd.rows > UINT32_MAX) {
+                continue;
+            }
+            bool ok = true;
+            for (const tsr_dense * x : { &dd, &ds }) {
+                ok = ok && (x->rows <= 1 || (x->stride % TSR_LINE_BYTES == 0 && x->stride >= x->row_elems * 4 && x->stride / TSR_LINE_BYTES <= UINT32_MAX));
+            }
+            if (!ok || (node->view_src != nullptr && (dd.row_elems * 4) % TSR_LINE_BYTES != 0)) {
+                continue;
+            }
+            const uint32_t rl = tsr_l16(dd.row_elems);
+            D->rows = S->rows = dd.rows;
+            D->elems = S->elems = dd.row_elems;
+            D->stride = dd.rows > 1 ? (uint32_t) (dd.stride / TSR_LINE_BYTES) : rl;
+            S->stride = ds.rows > 1 ? (uint32_t) (ds.stride / TSR_LINE_BYTES) : rl;
+            if (tsr_addr(env, probe, node, "result", &D->h, nullptr) && tsr_addr(env, probe, s, "source", &S->h, nullptr)) {
+                return true;
+            }
+        }
     }
     return tsr_fail(why, "%s", w1.c_str());
 }
@@ -2849,6 +2905,18 @@ bool tsr_lower_m7(const tsr_build_env & env, bool probe, const ggml_tensor * nod
                                  "build_ple: docs/design/06-software-verification.md SW-123)", ggml_op_desc(node));
         }
     }
+    {                                             // the nodes of the hyper-connection chains at T > 1 that no record of their own runs (SW-127)
+        bool handled = false;
+        std::string ignore;
+        const bool r = tsr_hc_member_probe(env, node, &handled, probe ? why : &ignore);
+        if (handled && probe) {
+            return r;
+        }
+        if (handled) {
+            return tsr_fail(why, "op %s belongs to a hyper-connection chain at more than one token that did not fuse into one record (the graph "
+                                 "differs from llama.cpp's build_hc_mix / build_hc_combine: docs/design/06-software-verification.md SW-127)", ggml_op_desc(node));
+        }
+    }
     {                                             // the nodes of a k-pool layer's indexer that no record of their own runs (SW-125, SW-126)
         bool handled = false;
         std::string ignore;
@@ -3377,6 +3445,90 @@ static bool tsr_ple_member_probe(const tsr_build_env & env, const ggml_tensor * 
     return tsr_kind_in_image(env.kinds, opl::K_PLE_GATE) || tsr_fail(why, "kind PLE_GATE is not in the booted image (%s)", env.image.c_str());
 }
 
+// The product of a hyper-connection mixer's first matrix product (qwen4exp build_hc_mix, il >= 0): SCALE 1/hc of MUL_MAT(down_inject [hc n -> n_lo +
+// hc], the grouped norm of the streams). *hc is the number of streams (the inject rows after the n_lo rows).
+static bool tsr_hc_product(const ggml_tensor * sc, int64_t * hc) {
+    if (sc == nullptr || sc->op != GGML_OP_SCALE || sc->type != GGML_TYPE_F32 || tsr_param_f32(sc, 1) != 0.0f || sc->src[0] == nullptr ||
+        sc->src[0]->op != GGML_OP_MUL_MAT || sc->src[0]->src[1] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * mul = tsr_unreshape(sc->src[0]->src[1]);
+    if (mul == nullptr || mul->op != GGML_OP_MUL || mul->src[0] == nullptr || mul->src[0]->op != GGML_OP_RMS_NORM || mul->src[1] == nullptr ||
+        mul->src[1]->ne[1] < 2 || mul->src[1]->ne[1] > 16 || sc->ne[0] <= mul->src[1]->ne[1] || sc->ne[2] != 1 || sc->ne[3] != 1) {
+        return false;
+    }
+    *hc = mul->src[1]->ne[1];
+    return true;
+}
+// A view of rows [first, first + n) of the product's columns, all its tokens: the lo view (first 0) or the inject view (first n_lo).
+static bool tsr_hc_product_view(const ggml_tensor * v, bool inject, const ggml_tensor ** sc) {
+    int64_t hc = 0;
+    if (v == nullptr || v->op != GGML_OP_VIEW || v->view_src == nullptr || v->type != GGML_TYPE_F32 || !tsr_hc_product(v->view_src, &hc)) {
+        return false;
+    }
+    const ggml_tensor * s = v->view_src;
+    const int64_t n = inject ? hc : s->ne[0] - hc;
+    if (v->ne[0] != n || v->ne[1] != s->ne[1] || v->ne[2] != 1 || v->ne[3] != 1 || v->nb[0] != 4 || v->nb[1] != s->nb[1] ||
+        (int64_t) v->view_offs != (inject ? (s->ne[0] - hc) * 4 : 0)) {
+        return false;
+    }
+    *sc = s;
+    return true;
+}
+// The tensor the combine's SIGMOID reads (SW-127): the inject view of a product of more than one token (form 1), or the rows the crop of the last layer
+// picks from it (form 2: GET_ROWS of the view by the output ids). 0 when it is neither, and for one token (its rows are whole lines at T = 1).
+// *T is the token count of the product.
+static int tsr_hc_inject_source(const ggml_tensor * t, int64_t * T) {
+    const ggml_tensor * sc = nullptr;
+    int form = 0;
+    if (t != nullptr && tsr_hc_product_view(t, true, &sc)) {
+        form = 1;
+    } else if (t != nullptr && t->op == GGML_OP_GET_ROWS && t->type == GGML_TYPE_F32 && t->src[1] != nullptr && t->src[1]->type == GGML_TYPE_I32 &&
+               tsr_hc_product_view(t->src[0], true, &sc) && t->ne[0] == t->src[0]->ne[0] && t->ne[2] == 1 && t->ne[3] == 1) {
+        form = 2;
+    }
+    if (form == 0 || sc->ne[1] < 2 || sc->ne[1] > (int64_t) UINT32_MAX / 2) {
+        return 0;
+    }
+    if (T != nullptr) {
+        *T = sc->ne[1];
+    }
+    return form;
+}
+// The combine's weights: SCALE 2 of SIGMOID of an inject source (tsr_hc_inject_source).
+static bool tsr_hc_post_weights(const ggml_tensor * w, int * form) {
+    if (w == nullptr || w->op != GGML_OP_SCALE || tsr_param_f32(w, 0) != 2.0f || tsr_param_f32(w, 1) != 0.0f || !tsr_is_unary(w->src[0], GGML_UNARY_OP_SIGMOID) ||
+        w->src[0]->src[0] == nullptr) {
+        return false;
+    }
+    *form = tsr_hc_inject_source(w->src[0]->src[0], nullptr);
+    return *form != 0;
+}
+// supports_op for the nodes of the hyper-connection chains at more than one token that have no record of their own (SW-127): the SILU of the lo
+// view, the SIGMOID of the inject source and the DSV4_HC_POST of the weights made from it. Their sources have rows 1,040 bytes apart (the product's
+// rows), or hc words apart: the HC_MIX record holds the lo rows in its scratch and writes the inject words as one line per token into the
+// hyper-connection area, the HC_POST record reads them there. Each is accepted by its producers when HC_MIX and HC_POST are in the image (the
+// group takes them at graph_compute; one that the group did not take cannot be lowered).
+static bool tsr_hc_member_probe(const tsr_build_env & env, const ggml_tensor * node, bool * handled, std::string * why) {
+    *handled = false;
+    const ggml_tensor * a = node->src[0], * sc = nullptr;
+    bool ours = false;
+    if (node->op == GGML_OP_UNARY && node->type == GGML_TYPE_F32 && a != nullptr) {
+        const enum ggml_unary_op u = ggml_get_unary_op(node);
+        ours = (u == GGML_UNARY_OP_SILU && tsr_hc_product_view(a, false, &sc) && sc->ne[1] > 1) ||
+               (u == GGML_UNARY_OP_SIGMOID && tsr_hc_inject_source(a, nullptr) != 0);
+    } else if (node->op == GGML_OP_DSV4_HC_POST && node->src[3] == nullptr) {
+        int form = 0;
+        ours = tsr_hc_post_weights(node->src[2], &form);
+    }
+    if (!ours) {
+        return false;
+    }
+    *handled = true;
+    return (tsr_kind_in_image(env.kinds, opl::K_HC_MIX) && tsr_kind_in_image(env.kinds, opl::K_HC_POST)) ||
+           tsr_fail(why, "kinds HC_MIX and HC_POST are not both in the booted image (%s)", env.image.c_str());
+}
+
 bool tsr_hc_mix_match(const ggml_cgraph * cg, int pre, tsr_hc_mix_group * out) {
     const ggml_tensor * P;
     if (!tsr_graph_node(cg, pre, GGML_OP_DSV4_HC_PRE, &P) || tsr_param_i32(P, 1) != 1 || P->src[0] == nullptr || P->src[1] == nullptr) return false;
@@ -3392,11 +3544,14 @@ bool tsr_hc_mix_match(const ggml_cgraph * cg, int pre, tsr_hc_mix_group * out) {
     if (mul == nullptr || mul->op != GGML_OP_MUL || tsr_unreshape(P->src[0]) != mul || mul->src[0] == nullptr || mul->src[0]->op != GGML_OP_RMS_NORM ||
         mul->src[1] == nullptr) return false;
     const ggml_tensor * rms = mul->src[0];
-    const int64_t n = P->ne[0], hc = P->src[0]->ne[1], n_lo = silu->ne[0];
-    // shapes: one token (the inject words are stored where the SCALE's view reads them), x [n, hc, 1], down [hc n -> n_lo + hc], up [n_lo -> hc n]
-    if (P->ne[1] != 1 || hc < 2 || rms->ne[0] != n || rms->ne[1] != hc || rms->ne[2] != 1 || mul->ne[0] != n || mul->ne[1] != hc ||
-        down->ne[0] != n_lo + hc || down->ne[1] != 1 || down->src[0]->ne[0] != hc * n || up->ne[0] != hc * n || up->ne[1] != 1 ||
-        up->src[0]->ne[0] != n_lo || sc->ne[0] != n_lo + hc || mul->src[1]->ne[0] != n || mul->src[1]->ne[1] != hc) {
+    const int64_t n = P->ne[0], hc = P->src[0]->ne[1], n_lo = silu->ne[0], T = P->ne[1];
+    // shapes: T tokens (one token: the inject words are stored where the SCALE's view reads them; more: as one line per token in the hyper-connection
+    // area, SW-127), x [n, hc, T], down [hc n -> n_lo + hc], up [n_lo -> hc n]
+    if (T < 1 || T > (int64_t) UINT32_MAX / 2 || P->ne[2] != 1 || P->ne[3] != 1 || hc < 2 || rms->ne[0] != n || rms->ne[1] != hc || rms->ne[2] != T ||
+        rms->ne[3] != 1 || mul->ne[0] != n || mul->ne[1] != hc || down->ne[0] != n_lo + hc || down->ne[1] != T || down->ne[2] != 1 || down->ne[3] != 1 ||
+        down->src[0]->ne[0] != hc * n || up->ne[0] != hc * n || up->ne[1] != T || up->ne[2] != 1 || up->ne[3] != 1 || up->src[0]->ne[0] != n_lo ||
+        sc->ne[0] != n_lo + hc || sc->ne[1] != T || sc->ne[2] != 1 || sc->ne[3] != 1 || mul->src[1]->ne[0] != n || mul->src[1]->ne[1] != hc ||
+        silu->ne[1] != T || lo->ne[1] != T || lo->nb[1] != sc->nb[1]) {
         return false;
     }
     tsr_hc_mix_group g;
@@ -3415,9 +3570,12 @@ bool tsr_hc_mix_match(const ggml_cgraph * cg, int pre, tsr_hc_mix_group * out) {
     }
     // the members have no other readers; the SCALE's tensor is read through the lo view by the SILU and through the inject view by anyone
     if (!tsr_only_users(cg, rms, { g.mul }) || !tsr_only_users(cg, mul, { g.mm_down, pre }) || !tsr_only_users(cg, down, { g.scale }) ||
-        !tsr_only_users(cg, silu, { g.mm_up }) || !tsr_only_users(cg, up, { pre }) || (sc->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 || !tsr_uses_local(cg, sc)) {
+        !tsr_only_users(cg, silu, { g.mm_up }) || !tsr_only_users(cg, up, { pre }) || (sc->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        (T == 1 && !tsr_uses_local(cg, sc))) {
         return false;
     }
+    // More than one token: the inject views may be read in another split (the combine of the layer, behind the indexer's island): their readers
+    // run on the device through the inject lines, which supports_op guarantees (tsr_hc_member_probe, tsr_lower_get_rows).
     const auto reads_ok = [&](int j, const ggml_tensor * s) {
         const bool lo_read = s->op == GGML_OP_VIEW && s->view_offs == 0;
         const bool inj_read = s->op == GGML_OP_VIEW && (int64_t) s->view_offs == n_lo * 4;
@@ -3449,6 +3607,24 @@ bool tsr_hc_mix_match(const ggml_cgraph * cg, int pre, tsr_hc_mix_group * out) {
     return true;
 }
 
+// SW-127: the bytes of the hyper-connection area a graph needs (0: none): two lines per token of its largest mixer or combine of more than one token (the
+// inject lines of the product, then the rows the last layer's crop picks).
+uint64_t tsr_graph_hc_bytes(const ggml_cgraph * cg) {
+    int64_t T = 0;
+    for (int i = 0; i < cg->n_nodes; ++i) {
+        const ggml_tensor * n = cg->nodes[i];
+        if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        if (n->op == GGML_OP_DSV4_HC_PRE && n->ne[1] > 1) {
+            T = std::max<int64_t>(T, n->ne[1]);
+        } else if (n->op == GGML_OP_DSV4_HC_POST && n->ne[2] > 1) {
+            T = std::max<int64_t>(T, n->ne[2]);
+        }
+    }
+    return T > 0 && T < (1ll << 24) ? (uint64_t) T * 2u * TSR_LINE_BYTES : 0u;
+}
+
 bool tsr_hc_post_match(const ggml_cgraph * cg, int post, tsr_hc_post_group * out) {
     const ggml_tensor * Q;
     if (!tsr_graph_node(cg, post, GGML_OP_DSV4_HC_POST, &Q) || Q->src[3] != nullptr || Q->src[2] == nullptr) return false;
@@ -3462,6 +3638,16 @@ bool tsr_hc_post_match(const ggml_cgraph * cg, int post, tsr_hc_post_group * out
     if (!tsr_graph_node(cg, g.scale, GGML_OP_SCALE, &tmp) || !tsr_graph_node(cg, g.sigmoid, GGML_OP_UNARY, &tmp) || !tsr_only_users(cg, w, { post }) ||
         !tsr_only_users(cg, w->src[0], { g.scale })) {
         return false;
+    }
+    // the crop of the inject rows (GET_ROWS) is read by the SIGMOID alone: its own result is never written (the record picks the rows into the
+    // hyper-connection area)
+    const ggml_tensor * inj = w->src[0]->src[0];
+    if (inj != nullptr && inj->op == GGML_OP_GET_ROWS && tsr_hc_inject_source(inj, nullptr) == 2) {
+        for (int j = 0; j < cg->n_nodes; ++j) {
+            for (const ggml_tensor * s : cg->nodes[j]->src) {
+                if (s == inj && j != g.sigmoid) return false;
+            }
+        }
     }
     if (!tsr_group_clear(cg, std::min(g.sigmoid, g.scale), post, { g.sigmoid, g.scale }, { Q->src[0], Q->src[1], w->src[0]->src[0] }, { Q })) return false;
     *out = g;
@@ -3552,8 +3738,20 @@ bool tsr_lower_hc_mix(const tsr_build_env & env, bool probe, const ggml_cgraph *
     }
     uint32_t hx = 0, xs = 0, hg = 0, hs = 0;
     tsr_rows D;
+    const uint32_t T = (uint32_t) P->ne[1];
+    // One token: the inject words go where the product tensor's inject view reads them (its line n_lo / 16). More tokens: the product rows are 1,040
+    // bytes apart, so no view of them is made of whole lines; the inject words of token t go to line t of the hyper-connection area, where the HC_POST
+    // record of the combine (and the crop of the last layer) reads them (SW-127).
+    if (T > 1) {
+        if (!tsr_kind_in_image(env.kinds, opl::K_HC_POST)) {
+            return tsr_fail(why, "HC_MIX of %u tokens: kind HC_POST (the reader of its inject lines) is not in the booted image (%s)", T, env.image.c_str());
+        }
+        if (!probe && (!env.hc_area || !env.hc_area(2u * T, &hs))) {
+            return tsr_fail(why, "HC_MIX of %u tokens: no device area of the hyper-connection lines", T);
+        }
+    }
     if (!tsr_streams(env, probe, rms->src[0], "x", &hx, &xs, why) || !tsr_addr(env, probe, gamma, "norm weight", &hg, why) ||
-        !tsr_addr(env, probe, sc, "product", &hs, why) || !tsr_out_rows(env, probe, P, "result", &D, why)) {
+        (T == 1 && !tsr_addr(env, probe, sc, "product", &hs, why)) || !tsr_out_rows(env, probe, P, "result", &D, why)) {
         return false;
     }
     if ((cg->nodes[g.pre]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
@@ -3563,8 +3761,8 @@ bool tsr_lower_hc_mix(const tsr_build_env & env, bool probe, const ggml_cgraph *
     out->n_args = opl::hcmix::NARGS;
     const uint32_t none = opl::HANDLE_NONE;
     const opl::hc_mix_args w{ D.h, D.stride, hx, xs, hg, tsr_bits(tsr_param_f32(rms, 0)), wd.w_off, wd.fmt, (uint32_t) down->ne[0], wu.w_off, wu.fmt, n_lo,
-                              hs + n_lo / 16u, 1u, tsr_bits(tsr_param_f32(sc, 0)), tsr_bits(tsr_param_f32(P, 0)), n, hc, 1u, 0u, none, 0u, none, none,
-                              tsr_bits(1.0f / (float) n) };
+                              T == 1 ? hs + n_lo / 16u : hs, 1u, tsr_bits(tsr_param_f32(sc, 0)), tsr_bits(tsr_param_f32(P, 0)), n, hc, T, 0u, none, 0u, none,
+                              none, tsr_bits(1.0f / (float) n) };
     opl::put_args(w, out->args);
     if (!tsr_kind_in_image(env.kinds, out->kind)) {
         return tsr_fail(why, "kind %s is not in the booted image (%s)", tsr_kind_name(out->kind), env.image.c_str());
@@ -3584,8 +3782,25 @@ bool tsr_lower_hc_post(const tsr_build_env & env, bool probe, const ggml_cgraph 
     }
     uint32_t hr = 0, rs = 0, hd = 0, ds = 0;
     tsr_rows X, J;
+    // The inject of a product of more than one token (SW-127) is in the lines of the hyper-connection area: one line per token, the view's rows
+    // (form 1), or the rows the crop picked into the lines after them (form 2)
+    int64_t Tm = 0;
+    const int form = w_given ? 0 : tsr_hc_inject_source(inj, &Tm);
+    if (form != 0) {
+        if (!tsr_kind_in_image(env.kinds, opl::K_HC_MIX)) {
+            return tsr_fail(why, "DSV4_HC_POST '%s': kind HC_MIX (the writer of its inject lines) is not in the booted image (%s)", Q->name, env.image.c_str());
+        }
+        uint32_t ah = 0;
+        if (!probe && (!env.hc_area || !env.hc_area((uint32_t) (2 * Tm), &ah))) {
+            return tsr_fail(why, "DSV4_HC_POST '%s': no device area of the hyper-connection lines for %lld tokens", Q->name, (long long) Tm);
+        }
+        J.h = ah + (form == 2 ? (uint32_t) Tm : 0u);
+        J.rows = (uint64_t) inj->ne[1];
+        J.elems = (uint64_t) inj->ne[0];
+        J.stride = 1;
+    }
     if (!tsr_streams(env, probe, res, "residual", &hr, &rs, why) || !tsr_streams(env, probe, Q, "result", &hd, &ds, why) ||
-        !tsr_f32_rows(env, probe, x, "x", &X, why) || !tsr_f32_rows(env, probe, inj, w_given ? "w" : "inject", &J, why)) {
+        !tsr_f32_rows(env, probe, x, "x", &X, why) || (form == 0 && !tsr_f32_rows(env, probe, inj, w_given ? "w" : "inject", &J, why))) {
         return false;
     }
     if (X.elems % 16 != 0 || (inj->ne[0] > 16)) {

@@ -434,6 +434,10 @@ struct tsr_device {
     // lowered (tsr_qsa_prepare), replaced by a larger one when needed (the plans are then rebuilt); a replaced window stays reserved.
     uint32_t qsa_ch = 0;
     uint64_t qsa_off = 0, qsa_size = 0;
+    // The area of the hyper-connection inject lines (SW-127): two lines per token of the largest graph with a mixer of more than one token, taken
+    // before such a graph is lowered (tsr_hc_prepare) and replaced by a larger one when needed (the plans are then rebuilt).
+    uint32_t hc_ch = 0;
+    uint64_t hc_off = 0, hc_size = 0;
     // SW-115: the snapshot slots of the replay GATED_DELTA_NET layers. One window of the device (grown by a new, larger one that
     // replaces it: every slot is then lost and the plans are rebuilt) holds n_pend states per state cache tensor, assigned in
     // order of first use. `snap_use` of the launch is decided before the graph is keyed. TSR_GDN_SNAP=0 turns the slots off.
@@ -3404,6 +3408,35 @@ static bool tsr_qsa_prepare(tsr_device * d, uint64_t bytes) {
     return true;
 }
 
+// The floor and the granularity of the area: 64 KiB, which holds the lines of 512 tokens. TSR_TEST_HC_STEP_KIB=<n> (test knob, read at each call; n KiB,
+// 1 to 64) makes them smaller, so that a ubatch of a few tokens outgrows the area and the replacement and the epoch bump are run (SW-127).
+static uint64_t tsr_hc_step_bytes() {
+    const char * e = getenv("TSR_TEST_HC_STEP_KIB");
+    const uint64_t kib = e != nullptr && e[0] != '\0' ? strtoull(e, nullptr, 10) : 0;
+    return kib != 0 && kib <= 64 ? kib * 1024ull : 1ull << 16;
+}
+
+// The area of at least `bytes` bytes. A larger one replaces it and bumps the placement epoch (the cached plans name the old one). Called before a
+// graph is keyed and lowered. Callers hold dev->mtx.
+static bool tsr_hc_prepare(tsr_device * d, uint64_t bytes) {
+    if (bytes <= d->hc_size) {
+        return true;
+    }
+    const uint64_t step = tsr_hc_step_bytes();
+    const uint64_t want = tsr_pad(std::max<uint64_t>({ bytes, 2 * d->hc_size, step }), step);
+    uint64_t off = 0;
+    uint32_t ch = 0;
+    if (!tsr_take_top_window(d, want, &ch, &off)) {
+        return false;
+    }
+    d->hc_ch = ch;
+    d->hc_off = off;
+    d->hc_size = want;
+    d->plan_epoch++;
+    TSR_DBG(1, "hyper-connection area: %" PRIu64 " bytes at ch%u+0x%09" PRIx64 ", placement epoch %" PRIu64 "\n", want, ch, off, d->plan_epoch);
+    return true;
+}
+
 // The bytes of a tensor of this device's compute buffers or of a host buffer, as the next launch sees them.
 static bool tsr_read_tensor(tsr_device * d, const ggml_tensor * t, void * out, size_t n) {
     ggml_backend_buffer_t gb = t->buffer;
@@ -3557,6 +3590,13 @@ static tsr_build_env tsr_env_of(tsr_device * d) {
     e.moe_w_probe = [d](const ggml_tensor * w) { return tsr_moe_weight_ok(d, w); };
     e.scratch = [d](uint64_t bytes, tsr_tloc * l) { return tsr_scratch_window(d, bytes, l); };
     e.read_i32 = [d](const ggml_tensor * t, std::vector<int32_t> * v) { return tsr_read_i32(d, t, v); };
+    e.hc_area = [d](uint32_t lines, uint32_t * h) {
+        if ((uint64_t) lines * TSR_LINE_BYTES > d->hc_size || d->hc_size == 0) {
+            return false;
+        }
+        *h = tsr_dram_handle(d->hc_ch, d->hc_off);
+        return true;
+    };
     e.qsa_area = [d](uint32_t T, uint32_t n_kv, uint32_t n_pool, uint32_t n_new, bool full, tsr_qsa_areas * a) {
         const tsr_qsa_layout L = tsr_qsa_layout_of(T, n_kv, n_pool, n_new, full);
         if (L.total > d->qsa_size) {
@@ -4886,6 +4926,9 @@ static enum ggml_status tsr_backend_graph_compute(ggml_backend_t backend, ggml_c
     if (const uint64_t qsa_bytes = tsr_graph_qsa_bytes(d, cgraph); qsa_bytes != 0 && !tsr_qsa_prepare(d, qsa_bytes)) {
         GGML_ABORT("tesseract: no device memory for the area of the indexer records of a k-pool layer (%.2f MiB): use a smaller -c or -ub",
                    tsr_mib(qsa_bytes));
+    }
+    if (const uint64_t hc_bytes = tsr_graph_hc_bytes(cgraph); hc_bytes != 0 && !tsr_hc_prepare(d, hc_bytes)) {
+        GGML_ABORT("tesseract: no device memory for the area of the hyper-connection inject lines (%.2f MiB): use a smaller -ub", tsr_mib(hc_bytes));
     }
     uint64_t key = tsr_graph_key(cgraph, d->plan_epoch);
     if (!reps.empty()) {

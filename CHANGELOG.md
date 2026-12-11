@@ -34,12 +34,21 @@ The op list has 29 kinds (kind table signature 0xd508), five more than in 1.8.0.
   byte-identical to the CPU's, the pooled half is not at the non-representative cells of a pool, AT-23). With
   `FLAG_POOL_ONLY` or `FLAG_SKIP_SCORE` QSA_SCORE does not read its descriptor and the preload entry is the header. SW §7.2, §7.5,
   SW-124 to SW-126. The profile report, the trace tool and the version check know the two kinds.
-- The ggml backend runs Qwen4's three chains as one record each: the mixer at the `DSV4_HC_PRE` node of a one-token graph, the
-  combine at the `DSV4_HC_POST` node (decode only: the weights of a prefill ubatch are not whole lines), and the gate chain at its
-  last MUL. `DSV4_HC_PRE` alone is a PRE_ONLY record at any token count, and `DSV4_HC_POST` with given weights a POST record. The
-  nodes of the gate chain that no record of their own runs (SUM_ROWS, ABS, SGN, CLAMP, SQRT and the rest) are accepted by their
-  producers, only when the product is that of the two grouped norms of `build_ple`, and run only as part of the group. The combine
-  of more than one token stays on the CPU, so with `-np` of 2 or more llama.cpp turns the fused combine off for the whole context.
+- The ggml backend runs Qwen4's three chains as one record each: the mixer at the `DSV4_HC_PRE` node, the combine at the
+  `DSV4_HC_POST` node, and the gate chain at its last MUL, at any token count. `DSV4_HC_PRE` alone is a PRE_ONLY record, and
+  `DSV4_HC_POST` with given weights a POST record. The nodes of the gate chain that no record of their own runs (SUM_ROWS, ABS, SGN,
+  CLAMP, SQRT and the rest) are accepted by their producers, only when the product is that of the two grouped norms of `build_ple`, and
+  run only as part of the group. For more than one token (a prefill ubatch, the verification of a draft, several sequences) the product
+  rows of the mixer are not whole lines apart, so the mixer writes the inject words as one line per token into a device area of the
+  backend's, the combine reads them there, and the crop of the last layer is a `GET_ROWS` record that picks its rows from the lines. The
+  SILU of the lo view, the SIGMOID of the inject source and the `DSV4_HC_POST` of their weights are accepted by their producers when
+  HC_MIX and HC_POST are both in the image. The logits of a Qwen4 prefill ubatch, of a verification and of several sequences move
+  from those of the earlier lowering (the combine's two roundings of HC_POST, the device's SILU and SIGMOID, as at decode): on the tiny
+  models 10 to 30 of 75 rows of three of the four, a mean KL against the CPU that is no larger; the models of the README do not move. SW-127.
+- `SCALE` and `UNARY` take rows of joined leading dimensions: the `[1, H_v, T]` beta view of a Gated DeltaNet layer's merged beta and alpha
+  product and its `[d, H_v, T]` z view of the merged projection run on the device at more than one token (they ran on the CPU, one split each).
+  A prefill ubatch of the tiny Qwen4 models is one Tesseract split and one more for each sparse-attention layer whose indexer the CPU runs
+  (it was 25 splits and 28 launches for a ubatch of 16 tokens). `m7_tests.py graph --max-prefill-splits` checks it. SW-127.
 - The ggml backend runs the indexer of a sparse-attention layer on the device (SW §7.13). A ubatch of at most T_MAX tokens is two
   records: QSA_SCORE at the `LIGHTNING_INDEXER` node, QSA_SELECT at the `TOP_K_MASK` node, and the `FLASH_ATTN` of the layer reads
   the mask summary of the layer's descriptor. A longer ubatch is QSA_SCORE records for the stores and the pooling (the stores in records of at most 2,000
@@ -98,8 +107,7 @@ The op list has 29 kinds (kind table signature 0xd508), five more than in 1.8.0.
 
 ### Known limits
 
-- Qwen4: the hyper-connection mixer and combine run as one record only for one token; a prefill ubatch runs them as records of the existing kinds
-  and on the CPU where they break the 64-byte rule. A ubatch that the descriptor cannot express (a row of the pool mask that is not one run, a
+- Qwen4: a ubatch that the descriptor cannot express (a row of the pool mask that is not one run, a
   tail cell after a missing one, an image position in an IMROPE model) stops the backend; run with `TSR_KINDS=all,-QSA_SCORE` then. The score and the selection of a ubatch of more than T_MAX tokens run on the CPU.
 
 ## [1.8.0] - 2026-12-11
