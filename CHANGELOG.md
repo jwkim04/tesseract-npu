@@ -42,8 +42,9 @@ The op list has 29 kinds (kind table signature 0xd508), five more than in 1.8.0.
   of more than one token stays on the CPU, so with `-np` of 2 or more llama.cpp turns the fused combine off for the whole context.
 - The ggml backend runs the indexer of a sparse-attention layer on the device (SW §7.13). A ubatch of at most T_MAX tokens is two
   records: QSA_SCORE at the `LIGHTNING_INDEXER` node, QSA_SELECT at the `TOP_K_MASK` node, and the `FLASH_ATTN` of the layer reads
-  the mask summary of the layer's descriptor. A longer ubatch is one QSA_SCORE record for the stores and the pooling, and the CPU runs
-  the score and the selection on pooled keys that the host gathers from the cache after the launch. The backend makes the descriptor and
+  the mask summary of the layer's descriptor. A longer ubatch is QSA_SCORE records for the stores and the pooling (the stores in records of at most 2,000
+  tokens, the pooling in the last), and the CPU runs the score and the selection on pooled keys that the host gathers from the cache after the
+  launch. The backend makes the descriptor and
   the mask summary of each ubatch from llama.cpp's inputs before the launch, into one device area that the layers share (with copies of the
   inputs the records read and of the raw keys, whose memory ggml-alloc may reuse before the records run), and stops with
   the cause when it cannot take a ubatch. With `TSR_KINDS=all,-QSA_SCORE` the cache stays in host memory and the CPU runs the indexer.
@@ -53,7 +54,9 @@ The op list has 29 kinds (kind table signature 0xd508), five more than in 1.8.0.
 - Patch `third_party/patches/0003-qwen4-host-indexer.patch`. The indexer cache of a k-pool model stays in host memory unless
   the layer's device can scatter the pooled keys into the second half of a cache row (the backend says yes when QSA_SCORE and
   QSA_SELECT are enabled and the worst shapes of the context plan), and llama.cpp keeps the fused top-k mask on the CPU when
-  the device has no kernel for it, so a context of more sequences than T_MAX keeps its fused flag. SW-121.
+  the device has no kernel for it, so a context of more sequences than T_MAX keeps its fused flag. The cache also stays in host memory while
+  llama.cpp's attention rotation is on (the default with a quantized cache): its Hadamard products run on the CPU, between the pooled store and
+  the top-k mask in graph order, so no backend can take the indexer as one group. `LLAMA_ATTN_ROT_DISABLE=1` turns the rotation off. SW-121.
 - The backend lowers `REPEAT` of `[n, 1, T]` to `[n, hc, T]` (n a multiple of 16, hc from 2 to 16) as hc `CPY` records,
   one per stream. The hyper-connection layers of Qwen4 use it for the combine of the residual streams and for the
   first residual. The `REPEAT` of a per-expert scale in a MoE layer is the other shape and is unchanged. SW-118.
@@ -68,8 +71,9 @@ The op list has 29 kinds (kind table signature 0xd508), five more than in 1.8.0.
   the record reads, which ggml-alloc has already freed, the record writes into the device scratch and a `CPY` moves
   the rows. `TSR_PLE_CONV_HOP=1` takes that form always. SW-120.
 - The tiny Qwen4 models run on the simulator in full mode (ctests `ggml_tesseract_graph_qwen4_tiny`, `_wide` and
-  `_q4km`): a decode token is one launch. Tesseract Pivot costs the score of the indexer as an attention unit and its
-  selection as a BLOCK unit (PV-19, PV-20).
+  `_q4km`, and `_2pool`, eight layers with two k-pool layers in one graph): a decode token is one launch. Tesseract Pivot costs the score of
+  the indexer as an attention unit and its selection as a BLOCK unit (PV-19). The projections of the layer come in front of the indexer in
+  llama.cpp's graph and stay there, so no matrix product streams under the selection (PV-20).
 
 ### Changed
 
@@ -81,11 +85,12 @@ The op list has 29 kinds (kind table signature 0xd508), five more than in 1.8.0.
   state `CPY` of a conv group is accepted only when its `CONCAT` is the window of a group the device runs (a recurrent
   cache, d_conv and C in range) and not before. SW-120.
 - `FILL` also takes an F16 tensor of zeros (the keep value of the top-k mask), as words of zeros.
+- The firmware image has five more kinds. The logits of the other tiny models are bit-identical, and their simulated cycle counts move by
+  -0.09 % to +0.01 % (the image's code and tables, not the records).
 
 ### Known limits
 
-- Qwen4: with the indexer on the device, a ubatch must have at most 2,040 tokens (the cell indices of the stores are a preload entry).
-  The hyper-connection mixer and combine run as one record only for one token; a prefill ubatch runs them as records of the existing kinds
+- Qwen4: the hyper-connection mixer and combine run as one record only for one token; a prefill ubatch runs them as records of the existing kinds
   and on the CPU where they break the 64-byte rule. A ubatch that the descriptor cannot express (a row of the pool mask that is not one run, a
   tail cell after a missing one, an image position in an IMROPE model) stops the backend; run with `TSR_KINDS=all,-QSA_SCORE` then. The score and the selection of a ubatch of more than T_MAX tokens run on the CPU.
 

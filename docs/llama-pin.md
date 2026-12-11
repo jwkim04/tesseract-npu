@@ -60,7 +60,9 @@ device says yes, else to host memory, and the CPU runs the indexer. The second h
 fused top-k mask node is one node on the CPU, where the unfused chain is about 22 nodes that the scheduler would scatter over both
 devices, so a fused top-k mask on the CPU device is not a mismatch with the layer's device. The backend says yes to the probe
 when QSA_SCORE and QSA_SELECT are in the image and enabled (`TSR_KINDS`) and the worst shapes of the context plan, and then runs the indexer
-as records. [SW](design/06-software-verification.md) SW-121 gives the decision.
+as records. The patch also keeps the cache in host memory while llama.cpp's attention rotation is on (the default with a quantized cache;
+`LLAMA_ATTN_ROT_DISABLE=1` turns it off): the Hadamard products of the rotation run on the CPU and lie, in graph order, between the pooled
+store and the top-k mask, so the indexer's nodes would fall into two splits of the scheduler and no backend could take them as one group. [SW](design/06-software-verification.md) SW-121 gives the decision.
 
 `0004-qwen4-kpool-input-names.patch` touches `src/models/qwen4exp.cpp`. `build_inp_kpool` creates the inputs of the k-pool indexer
 (`pool_cells`, `pool_idxs`, `pool_mask`, `tail_idxs`, `new_pool_idxs`, `new_pool_rep` and `new_pool_pos`) without names. The patch names them

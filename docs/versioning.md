@@ -141,7 +141,7 @@ changes whenever they change.
 
 ```
   ID 0x54535231  Tesseract Core capability 1.0 (VERSION 0x00000100), CAPS 0x00007169 (VU TOPK ATT DQROW GDN ATT_LOCAL MVM_LOCAL_SCALE MVM_LOCAL_SOFTCAP)
-  image build/dev/fw/tsr-fw.elf: id 99f886259586fb21, Tesseract Basis 1.8.0, Basis ABI 1, needs capability 1.0; host Tesseract Basis 1.8.0
+  image build/dev/fw/tsr-fw.elf: id 7eb556f182845de3, Tesseract Basis 1.8.0, Basis ABI 1, needs capability 1.0; host Tesseract Basis 1.8.0
   kinds (29, signature 0xd508): NOP r1 JOIN r1 MUL_MAT r1 ADD r1 MUL r1 SCALE r1 RMS_NORM r1 ... GATED_DELTA_NET r2
 ```
 
@@ -151,7 +151,7 @@ the device with both versions:
 
 ```
 $ TSR_DEVICE=sim build/dev/bin/llama-cli --list-devices
-  Tesseract0: Tesseract Core 1.0 (VU TOPK ATT DQROW GDN ATT_LOCAL MVM_LOCAL_SCALE MVM_LOCAL_SOFTCAP; sim, C=4, LANES=128, T_MAX=1, K_MAX=32768, SPM=4096 KiB, 16 GiB/ch), Tesseract Basis 1.8.0 (ABI 1, 24 kinds, image 99f886259586fb21) (63488 MiB, 63488 MiB free)
+  Tesseract0: Tesseract Core 1.0 (VU TOPK ATT DQROW GDN ATT_LOCAL MVM_LOCAL_SCALE MVM_LOCAL_SOFTCAP; sim, C=4, LANES=128, T_MAX=1, K_MAX=32768, SPM=4096 KiB, 16 GiB/ch), Tesseract Basis 1.8.0 (ABI 1, 29 kinds, image 7eb556f182845de3) (63488 MiB, 63488 MiB free)
 ```
 
 The text up to the semicolon is the capability and its `CAPS` features. After it come the configuration, the Basis
