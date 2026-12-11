@@ -40,7 +40,8 @@ revision are unchanged.
   writing its state into an area of the backend, and the next step takes the state after the pending tokens from
   there instead of replaying them. The backend decides before each launch whether the slots are valid, and the
   decision is part of the plan key. The result bits are the same as without the slots. `TSR_GDN_SNAP=0` turns the
-  slots off. SW-115.
+  slots off. When the device has no room for the area (or a larger window would be no larger than the one in use), the
+  backend turns the slots off for the device, prints one warning that names the size and runs the replay without them. SW-115.
 - `TSR_STATS` prints the replay records that ran, the tokens they replayed and the layer steps that took a slot.
   New tests: `test-tsr-fill-cell`, `ggml_tesseract_gdn_replay_cpu` (the CPU meaning of the replay node),
   `ggml_tesseract_moe_scale_placement`, `ggml_tesseract_server_tiny_kvu`, the suites `gdn_replay*` of

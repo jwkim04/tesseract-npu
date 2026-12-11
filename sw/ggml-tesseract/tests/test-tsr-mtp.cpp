@@ -20,7 +20,13 @@
 //     of two sequences runs its conv and recurrence on the CPU, so its rows and those after it are checked by cosine, and bit for
 //     bit against the ubatch with the sequences in the other order and against a second context that loaded the states after it
 //     (joint_case).
-//   test-tsr-mtp <model.gguf> [K] [steps]
+//   - the snapshot area running out (TSR_TEST_SNAP_CAP_KIB, a test knob of the backend that caps the area): the backend turns the
+//     slots off (the counters hook reports it once; the backend prints one warning) and runs the replay without them, no abort, the
+//     rows those of plain decoding, Pivot's cost form unchanged. With the
+//     knob set in the environment the whole run is capped from the first launch; with the argument `late` the cap is set after
+//     a context has taken its slots, and a second context's layers do not fit (cap_late_case); with `grow` the cap lets the window
+//     double, the slots stay on and serve both contexts.
+//   test-tsr-mtp <model.gguf> [K] [steps] [late|grow]
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -170,9 +176,9 @@ static gdn_counters_fn g_gc = nullptr;
 
 // [0] layer steps that took their pending tokens from a slot, [1] layer steps that had pending tokens and replayed them
 static void snap_counts(uint64_t * use, uint64_t * miss) {
-    uint64_t g[6] = {};
+    uint64_t g[8] = {};
     *use = *miss = 0;
-    if (g_gc != nullptr && g_gc(g_tdev, g, 6)) {
+    if (g_gc != nullptr && g_gc(g_tdev, g, 8)) {
         *use = g[4];
         *miss = g[5];
     }
@@ -563,13 +569,88 @@ static void joint_case(llama_model * dev_model, int nv, int K, int p, bool count
     llama_free(cp);
 }
 
+// [6] the times the backend turned the snapshot slots off, [7] 1 when Pivot costs the replay layer as a state copy (fixed at the open)
+static uint64_t counter_of(int idx) {
+    uint64_t g[8] = {};
+    if (g_gc != nullptr && g_gc(g_tdev, g, 8)) return g[idx];
+    return ~0ull;
+}
+
+// The snapshot area runs out in the middle of a run: a context takes its slots (the steps after a verification use them), then the cap
+// is set and a second context's layers do not fit. The backend turns the slots off for the device with one warning; both contexts go
+// on with the rows of plain decoding, bit for bit (the first one's slots are gone, its next steps replay), and no step takes a slot.
+static void cap_late_case(llama_model * dev_model, int nv, int K, bool grow) {
+    const int len1 = 9, len2 = 11;
+    const plain_ref R1 = make_ref(dev_model, nv, make_prompt(len1, nv, 4), 8 * (K + 1) + 4);
+    const plain_ref R2 = make_ref(dev_model, nv, make_prompt(len2, nv, 5), 8 * (K + 1) + 4);
+    llama_context * c1 = make_ctx(dev_model, true, (uint32_t) K);
+    CHECK(c1 != nullptr, "cap context 1");
+    if (c1 == nullptr) return;
+    CHECK(decode_rows(c1, std::vector<llama_token>(R1.seq.begin(), R1.seq.begin() + len1 - 1), 0) == 0, "prefill 1");
+    spec_seq A;
+    A.ref = &R1;
+    A.pos = len1 - 1;
+    snap_delta before;
+    const uint64_t pivot_form = counter_of(7);
+    CHECK(counter_of(6) == 0, "the slots are on before the cap");
+    spec_step(c1, A, K, nv, -1, "cap");
+    spec_step(c1, A, K, nv, std::min(1, K), "cap");
+    spec_step(c1, A, K, nv, -1, "cap");
+    uint64_t u = 0, m = 0;
+    before.get(&u, &m);
+    CHECK(u > 0, "before the cap the slots serve (took %llu)", (unsigned long long) u);
+    // grow: the cap lets a window twice the one in use replace it (64 MiB), so the second context's layers fit and the slots stay on (the first
+    // context's slots are lost once). Else the cap is the window in use: the area that would replace it is no larger, so the slots turn
+    // off (they must not be cleared at every switch between the contexts).
+    setenv("TSR_TEST_SNAP_CAP_KIB", grow ? "65536" : "1024", 1);
+    llama_context * c2 = make_ctx(dev_model, true, (uint32_t) K);
+    CHECK(c2 != nullptr, "cap context 2");
+    if (c2 == nullptr) {
+        llama_free(c1);
+        return;
+    }
+    CHECK(decode_rows(c2, std::vector<llama_token>(R2.seq.begin(), R2.seq.begin() + len2 - 1), 0) == 0, "prefill 2");
+    spec_seq B;
+    B.ref = &R2;
+    B.pos = len2 - 1;
+    snap_delta after;
+    spec_step(c2, B, K, nv, -1, "cap");
+    spec_step(c2, B, K, nv, std::min(1, K), "cap");
+    spec_step(c1, A, K, nv, -1, "cap");
+    spec_step(c2, B, K, nv, -1, "cap");
+    spec_step(c1, A, K, nv, std::min(1, K), "cap");
+    spec_step(c1, A, K, nv, -1, "cap");
+    after.get(&u, &m);
+    if (grow) {
+        CHECK(u > 0, "after the larger window the slots serve (took %llu)", (unsigned long long) u);
+        CHECK(counter_of(6) == 0, "the slots were turned off (%llu)", (unsigned long long) counter_of(6));
+    } else {
+        CHECK(u == 0, "after the cap no step takes a slot (took %llu)", (unsigned long long) u);
+        CHECK(counter_of(6) == 1, "the slots were turned off once (%llu)", (unsigned long long) counter_of(6));
+    }
+    CHECK(counter_of(7) == pivot_form, "Pivot's cost form changed with the turn-off (%llu, at the open %llu)", (unsigned long long) counter_of(7),
+          (unsigned long long) pivot_form);
+    unsetenv("TSR_TEST_SNAP_CAP_KIB");
+    printf("  snapshot area %s in the middle of a run, K %d: %d of %d rows bit-identical to plain decoding\n", grow ? "grown" : "capped", K,
+           A.n_equal + B.n_equal, A.n_rows + B.n_rows);
+    llama_free(c1);
+    llama_free(c2);
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: test-tsr-mtp <model.gguf> [K] [steps]\n");
+        fprintf(stderr, "usage: test-tsr-mtp <model.gguf> [K] [steps] [late|grow]\n");
         return 2;
     }
     const int K = argc > 2 ? atoi(argv[2]) : 3;
     const int steps = argc > 3 ? atoi(argv[3]) : 12;
+    const bool cap_grow = argc > 4 && strcmp(argv[4], "grow") == 0;
+    const bool cap_late = argc > 4 && (strcmp(argv[4], "late") == 0 || cap_grow);
+    const bool cap_all = getenv("TSR_TEST_SNAP_CAP_KIB") != nullptr;           // capped from the first launch
+    if (cap_late && cap_all) {
+        fprintf(stderr, "late: TSR_TEST_SNAP_CAP_KIB must not be set\n");
+        return 2;
+    }
     setenv("TSR_STATS", "1", 0);                 // the counters of the GATED_DELTA_NET records that the test asserts on
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
@@ -727,7 +808,7 @@ int main(int argc, char ** argv) {
     g_tdev = tdev;
     g_gc = tdev ? (gdn_counters_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(tdev), "ggml_backend_tesseract_gdn_counters") : nullptr;
     const char * snap_env = getenv("TSR_GDN_SNAP");
-    const bool snaps = snap_env == nullptr || strcmp(snap_env, "0") != 0;
+    const bool snaps = (snap_env == nullptr || strcmp(snap_env, "0") != 0) && !cap_all;
     const char * cell_env0 = getenv("TSR_GDN_CELL");
     const bool snap_check = snaps && (cell_env0 == nullptr || strcmp(cell_env0, "0") != 0) && g_gc != nullptr;
     if (llama_model_is_recurrent(dev_model) || llama_model_is_hybrid(dev_model)) {
@@ -759,6 +840,15 @@ int main(int argc, char ** argv) {
         } else {
             CHECK(false, "no GATED_DELTA_NET counters");
         }
+        if (cap_late) {
+            cap_late_case(dev_model, nv, K, cap_grow);
+        }
+    }
+    if (cap_late || cap_all) {
+        const bool recurrent_model = llama_model_is_recurrent(dev_model) || llama_model_is_hybrid(dev_model);
+        const uint64_t offs = counter_of(6);
+        CHECK(offs == (recurrent_model && !cap_grow ? 1u : 0u), "the snapshot slots were turned off %llu times", (unsigned long long) offs);
+        printf("  snapshot slots off for lack of room: %llu time(s)\n", (unsigned long long) offs);
     }
     llama_model_free(dev_model);
     llama_model_free(cpu_model);
