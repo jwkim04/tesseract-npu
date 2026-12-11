@@ -5,11 +5,12 @@
 // bit-exact against sw/ctrl/ref/gdn_ref.cpp, SW §4.7 observables equal across schedules, the written
 // DRAM exactly the declared output regions).
 //
-//   test_fw_gdn_rv IMAGE suite [--scheds N] [--gdn 0|1]
+//   test_fw_gdn_rv IMAGE suite [--scheds N] [--gdn 0|1] [--only NAME]
 //       softplus  rows, strides, a tile boundary on a small SPM, the VU specials (inf, NaN, +-0,
 //                 subnormals, +-88, 1e30), a chain from another op's output (dep);
 //       sconv     the 2B / 27B shapes (C 6144 / 10240, d_conv 4, T 1 and 5), several sequences, strided
 //                 token rows, in-place state, a small SPM that tiles the channels, with and without SILU;
+//       sconv_dilated  d_conv 10 with taps at rows 0, 3, 6, 9 (the PLE convolution): bit for bit a dilated 4-tap reference;
 //       gdn       S_v 128 with H_k = H_v = 16 and H_v = 48 / H_k = 16, T 1 and 3, two sequences, strided q / k / v
 //                 token rows, S_v 16 / 32 / 64, in-place state, a small SPM; records with Inf / NaN / zero / subnormal
 //                 words among the state, q, k, v, g and beta;
@@ -453,6 +454,58 @@ suite suite_sconv() {
     sconv(s, 160, 3, 2, 2, true, 0, 0, false, "d_conv 3, C 160");
     sconv(s, 96, 2, 4, 1, false, 0, 0, true, "d_conv 2, in place");
     sconv(s, 6144, 4, 33, 1, true, 0, 0, false, "T = 33");
+    // d_conv 9 and 10 (SW-120: the PLE convolution of qwen4exp, C 8192)
+    sconv(s, 8192, 10, 1, 1, true, 0, 0, false, "d_conv 10, C 8192, decode (PLE)");
+    sconv(s, 8192, 10, 5, 1, true, 3, 2, false, "d_conv 10, T = 5, strided token rows");
+    sconv(s, 1024, 9, 3, 2, true, 0, 0, false, "d_conv 9, T = 3, two sequences");
+    sconv(s, 512, 10, 2, 3, false, 1, 1, true, "d_conv 10, three sequences, in-place state");
+    return s;
+}
+// d_conv 10 with the taps of the PLE convolution: 4 taps at dilation 3, so the weight rows are zero except 0, 3, 6 and 9. The output is
+// compared bit for bit with an independent dilated reference, out[t] = sum_k w[3k] x[t + 3k] in the kernel's order (a product, then the
+// running sum from tap 0), not with the 10-tap loop of sconv_ref: the six zero rows add +0 or -0 to a sum and move no bit but the sign of
+// an all-zero sum.
+suite suite_sconv_dilated() {
+    suite s{};
+    s.name = "sconv_dilated";
+    s.cfg = base_cfg(4u << 20);
+    s.seed = 0xD113;
+    const uint32_t C = 512, dc = 10, T = 3, ns = 2, Lc = C / 16u, xs = Lc + 1u, ds = Lc;
+    const uint32_t hw = s.take(s.ch(), uint64_t(dc) * Lc);
+    for (uint32_t w = 0; w < dc; ++w) {
+        const bool live = w % 3u == 0u;
+        s.fills.push_back(fill_t{hw + w * Lc, 1, Lc, C, live ? 0 : 1, live ? 0.5f : 0.0f, 0.0f});
+    }
+    const uint32_t hsi = tensor(s, ns * (dc - 1u), Lc, C, 0, 1.0f), hso = outtensor(s, ns * (dc - 1u), Lc);
+    const uint32_t hx = tensor(s, ns * T, xs, C, 0, 1.0f), hd = outtensor(s, ns * T, ds);
+    add_op(s, opl::K_SSM_CONV, {hd, ds, hx, xs, hsi, hso, hw, C, dc, T, ns, 0u},
+           {region{hd, ns * T, ds, Lc}, region{hso, ns * (dc - 1u), Lc, Lc}}, {}, "d_conv 10, taps at 0, 3, 6, 9");
+    s.post = [=](const mirror & m) {
+        const auto row = [&](uint32_t h, uint32_t stride, uint32_t r) {
+            return reinterpret_cast<const float *>(m.ch[h >> 28].data() + (uint64_t(h & 0x0FFFFFFFu) + uint64_t(r) * stride) * LINE);
+        };
+        uint32_t bad = 0;
+        for (uint32_t q = 0; q < ns; ++q) {
+            for (uint32_t t = 0; t < T; ++t) {
+                // window column c of the sequence: the state rows first, then the token rows
+                const auto col = [&](uint32_t c) { return c < dc - 1u ? row(hsi, Lc, q * (dc - 1u) + c) : row(hx, xs, q * T + (c - (dc - 1u))); };
+                const float * got = row(hd, ds, q * T + t);
+                for (uint32_t ch = 0; ch < C; ++ch) {
+                    volatile float p = col(t)[ch] * row(hw, Lc, 0)[ch];
+                    float acc = p;
+                    for (uint32_t k = 1; k < 4u; ++k) {
+                        volatile float pk = col(t + 3u * k)[ch] * row(hw, Lc, 3u * k)[ch];
+                        acc = acc + pk;
+                    }
+                    uint32_t a, b;
+                    memcpy(&a, &acc, 4);
+                    memcpy(&b, &got[ch], 4);
+                    if (a != b && !((a & 0x7FFFFFFFu) == 0u && (b & 0x7FFFFFFFu) == 0u)) ++bad;
+                }
+            }
+        }
+        CHECK(bad == 0, "sconv_dilated: %u of %u outputs differ from the dilated 4-tap reference", bad, ns * T * C);
+    };
     return s;
 }
 suite suite_sconv_small() {
@@ -463,6 +516,8 @@ suite suite_sconv_small() {
     sconv(s, 6144, 4, 1, 1, true, 0, 0, false, "decode, channel tiles");
     sconv(s, 6144, 4, 9, 2, true, 1, 2, false, "T = 9, two sequences, channel tiles, strided");
     sconv(s, 2000 - 2000 % 16, 4, 20, 1, false, 0, 0, true, "C 1984, T = 20, in place");
+    sconv(s, 8192, 10, 3, 1, true, 0, 0, false, "d_conv 10, channel tiles");
+    sconv(s, 4096, 9, 11, 2, true, 1, 2, false, "d_conv 9, T = 11, two sequences, channel tiles, strided");
     return s;
 }
 suite suite_gdn() {
@@ -796,20 +851,23 @@ int main(int argc, char ** argv) {
     }
     const std::string mode = argv[2];
     uint32_t n_sched = 8;
+    const char * only = nullptr;   // --only NAME: the one suite of that name
     for (int i = 3; i + 1 < argc; ++i) {
         if (!strcmp(argv[i], "--scheds")) n_sched = uint32_t(atoi(argv[i + 1]));
         if (!strcmp(argv[i], "--gdn")) g_gdn_caps = atoi(argv[i + 1]) != 0;
+        if (!strcmp(argv[i], "--only")) only = argv[i + 1];
     }
     if (mode == "suite") {
-        suite (*suites[])() = {suite_softplus, suite_softplus_small, suite_sconv, suite_sconv_small,
+        suite (*suites[])() = {suite_softplus, suite_softplus_small, suite_sconv, suite_sconv_small, suite_sconv_dilated,
                                suite_gdn, suite_gdn_small, suite_gdn_tok, suite_gdn_tok_small, suite_gdn_chain, suite_gdn_replay, suite_gdn_replay_in_place,
                                suite_gdn_replay_fused, suite_gdn_replay_fused_in_place, suite_chain};
         for (auto mk : suites) {
-            if (!g_gdn_caps && (mk == suite_softplus || mk == suite_softplus_small || mk == suite_sconv || mk == suite_sconv_small))
+            if (!g_gdn_caps && (mk == suite_softplus || mk == suite_softplus_small || mk == suite_sconv || mk == suite_sconv_small || mk == suite_sconv_dilated))
                 continue;   // the same on both devices: --gdn 1 runs them
             if (!g_gdn_caps && mk == suite_gdn_tok_small)
                 continue;   // its two S_v 128 records do not plan on the composition
             suite s = mk();
+            if (only != nullptr && strcmp(only, s.name) != 0) continue;
             run_scheds(s, n_sched);
         }
         return test_finish(g_gdn_caps ? "fw_gdn_rv" : "fw_gdn_rv composed");

@@ -273,6 +273,24 @@ if (TARGET ggml AND TARGET ggml-tesseract)
     add_test(NAME ggml_tesseract_attn_split1 COMMAND test-tsr-attn)
     set_tests_properties(ggml_tesseract_attn_split1 PROPERTIES ENVIRONMENT "TSR_OPL_SPLIT=1;TSR_SIM_RACE=fatal")
 
+    # SW-117 to SW-120 (tests/test-tsr-qwen4.cpp): the pieces of qwen4exp's graph that the device takes, against the CPU backend:
+    # REPEAT [n, 1, T] -> [n, hc, T] and the raw grouped-norm gamma; the PLE convolution (IM2COL + MUL_MAT + CONT + SILU and the state
+    # store, one SSM_CONV record of d_conv 10) over several steps with F32 and BF16 weights, and with the result written through the
+    # device scratch (TSR_PLE_CONV_HOP=1). T_MAX 4 is the card image's.
+    add_executable(test-tsr-qwen4 tests/test-tsr-qwen4.cpp)
+    target_link_libraries(test-tsr-qwen4 PRIVATE ggml ggml-base ggml-cpu)
+    target_compile_features(test-tsr-qwen4 PRIVATE cxx_std_17)
+    target_compile_options(test-tsr-qwen4 PRIVATE ${TSR_FP_FLAGS} -Wall -Wextra)
+    set_target_properties(test-tsr-qwen4 PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME ggml_tesseract_qwen4_repeat COMMAND test-tsr-qwen4 repeat)
+    set_tests_properties(ggml_tesseract_qwen4_repeat PROPERTIES ENVIRONMENT "TSR_SIM_RACE=fatal")
+    add_test(NAME ggml_tesseract_qwen4_conv COMMAND test-tsr-qwen4 conv)
+    set_tests_properties(ggml_tesseract_qwen4_conv PROPERTIES TIMEOUT 600 ENVIRONMENT "TSR_SIM_RACE=fatal")
+    add_test(NAME ggml_tesseract_qwen4_ple COMMAND test-tsr-qwen4 ple)
+    set_tests_properties(ggml_tesseract_qwen4_ple PROPERTIES TIMEOUT 600 ENVIRONMENT "TSR_SIM_RACE=fatal")
+    add_test(NAME ggml_tesseract_qwen4_ple_tmax4 COMMAND test-tsr-qwen4 ple)
+    set_tests_properties(ggml_tesseract_qwen4_ple_tmax4 PROPERTIES TIMEOUT 600 ENVIRONMENT "TSR_SIM_TMAX=4;TSR_SIM_RACE=fatal")
+
     # test-backend-ops: Tesseract0 vs the CPU backend (spec "Verification strategy", op level), every MUL_MAT
     # case, tolerances untouched. One case is left out here and covered by
     # ggml_tesseract_scalar_nmse instead: MUL_MAT(type_a=f32,type_b=f32,m=1,n=1,k=2048) has a

@@ -54,7 +54,22 @@
 # The Qwen3.5 S_v 128 model (--min-kl 5e-4): the CPU backend's logits for its two long prompts give a mean KL of 4.0e-4 against the
 # device, and the floor of seeds 1 to 3 is 1.05e-4, so 3 x floor does not cover it. 5e-4 is 1.2 times that mean KL.
 #
-# The Qwen4 models run on the CPU only so far (m7_tests.py cpu-ubatch, ggml_tesseract_cpu_qwen4_tiny, _wide and _q4km): klcheck generates
+# The Qwen4 models on the device (ggml_tesseract_graph_qwen4_tiny, _wide, _q4km; the host groundwork of the hyper-connection, PLE and
+# QSA layers, SW-117 to SW-121): the CPU takes what the device has no kind for, so a decode token has 7 launches and 7 device splits
+# (the Gated DeltaNet and MoE layers and the head in the first, then the PLE gate, then the 5 CPU islands of the one QSA layer, each
+# between two launches); a prefill ubatch has several. The 1-ulp floors of klcheck feed embeddings, and an embedding row gives the PLE
+# n-gram hash another input than the token does, so the floor measures that change and no device error (docs/klcheck.md): the
+# tests take no floor (m7_tests.py graph --no-floor) and bound the mean KL absolutely (--min-kl, 2.5 times the measurement). The
+# bounds (96 positions, deterministic; the CPU's replay of the device's tokens):
+#   model          mean KL   top-1    --min-kl --min-top1
+#   qwen4 q8_0     1.2e-2    89.6 %   3e-2     0.85
+#   qwen4 wide     4.3e-3    96.9 %   1e-2     0.90
+#   qwen4 q4km     3.3e-2    91.7 %   8e-2     0.85
+# The same models with the MUL_MATs alone on the device (--phase m6) have the same mean KL (1.2e-2 for the first): the matrix products of
+# a random 4-layer model with a router, Q8_0 activations and the F32 router converted to Q8_0 are the error, not the groups of the host
+# work. The hyper-connection mixers run decomposed (llama.cpp turns its fused DSV4_HC_PRE / POST off when the device has no kernel for
+# them: resolve_fused_ops), so the numbers move when those kinds exist.
+# The Qwen4 models also run on the CPU (m7_tests.py cpu-ubatch, ggml_tesseract_cpu_qwen4_tiny, _wide and _q4km): klcheck generates
 # 4 prompts x 9 tokens in ubatches of 16 (the long prompts of 254 and 335 tokens are 16 and 21 chunks), replays the recorded tokens as a
 # batch in ubatches of 16 and of 512 (a whole sequence in one ubatch); the runs must complete without a non-finite logit. That is the
 # claim of src/models/qwen4exp.cpp that a chunked prefill carries the PLE history and the pooled indexer keys across ubatches.
@@ -115,6 +130,8 @@ set(_tiny_tests ggml_tesseract_graph_qwen_tiny ggml_tesseract_graph_qwen_tiny_q4
                 ggml_tesseract_graph_qwen35_tiny ggml_tesseract_graph_qwen35_tiny_s128
                 ggml_tesseract_graph_qwen3moe_tiny ggml_tesseract_graph_qwen3moe_tiny_q4k
                 ggml_tesseract_cpu_qwen4_tiny ggml_tesseract_cpu_qwen4_tiny_wide ggml_tesseract_cpu_qwen4_tiny_q4km
+                ggml_tesseract_graph_qwen4_tiny ggml_tesseract_graph_qwen4_tiny_wide ggml_tesseract_graph_qwen4_tiny_q4km
+                ggml_tesseract_qwen4_ple_hop_tiny ggml_tesseract_qwen4_placement
                 ggml_tesseract_gen_qwen4_tiny tools_idxdump_qwen4_tiny tools_load_qwen4_tiny_mtp
                 ggml_tesseract_m7_tests_selftest ggml_tesseract_iq4nl_encoder)
 if (NOT _tiny_py)
@@ -181,7 +198,10 @@ if (TARGET llama)
         "ggml_tesseract_graph_qwen35_tiny|qwen35-tiny-q8_0.gguf|0|0.95"
         "ggml_tesseract_graph_qwen35_tiny_s128|qwen35-tiny-s128-q8_0.gguf|5e-4|0.95"
         "ggml_tesseract_graph_qwen3moe_tiny|qwen3moe-tiny-q8_0.gguf|1e-3|0.95"
-        "ggml_tesseract_graph_qwen3moe_tiny_q4k|qwen3moe-tiny-q4_k.gguf|1e-3|0.95")
+        "ggml_tesseract_graph_qwen3moe_tiny_q4k|qwen3moe-tiny-q4_k.gguf|1e-3|0.95"
+        "ggml_tesseract_graph_qwen4_tiny|qwen4-tiny-q8_0.gguf|3e-2|0.85"
+        "ggml_tesseract_graph_qwen4_tiny_wide|qwen4-tiny-wide-q8_0.gguf|1e-2|0.90"
+        "ggml_tesseract_graph_qwen4_tiny_q4km|qwen4-tiny-q4km.gguf|8e-2|0.85")
     foreach (_case ${_tiny_graph_cases})
         string(REPLACE "|" ";" _f "${_case}")
         list(GET _f 0 _name)
@@ -192,6 +212,10 @@ if (TARGET llama)
         if (_model MATCHES "^qwen35")
             set(_cells_arg --gdn-cells all)   # SW-82: every GATED_DELTA_NET record runs on its state cache cell
         endif()
+        if (_model MATCHES "^qwen4")
+            # the floor of a PLE model is no measure (the text above); 7 launches and 7 device splits per decode token; prefill any
+            set(_cells_arg --no-floor --launches-per-decode 7 --prefill any)
+        endif()
         add_test(NAME ${_name}
                  COMMAND ${_tiny_py} ${_tiny_m7} graph --klcheck $<TARGET_FILE:klcheck>
                          --model ${TSR_TINY_MODEL_DIR}/${_model} --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
@@ -199,6 +223,9 @@ if (TARGET llama)
                          --n-prompts 4 -n 17 --prompt-tail 8 -ub 16 -t 4 --min-decodes 64
                          --min-kl ${_min_kl} --min-top1 ${_min_top1} ${_cells_arg})
         set(_timeout 300)
+        if (_model MATCHES "^qwen4")
+            set(_timeout 900)      # 30 to 90 s alone (prompts of 254 and 335 tokens in ubatches of 16), several times that on a loaded host
+        endif()
         if (_model MATCHES "^qwen35")
             set(_timeout 900)      # S_v 128: 40 s alone, several times that on a loaded host
             # SW-82: the same run with TSR_GDN_CELL=0 has the gather and the copy back (the three passes of the pinned graph)
@@ -301,6 +328,33 @@ if (TARGET llama)
                          --n-prompts 4 -n 9 --prompt-tail 8 -ub 16 --ub-big 512 -t 4 ${_q4_extra})
         set_tests_properties(${_name} PROPERTIES TIMEOUT 900 ENVIRONMENT "TSR_DEVICE=none")
     endforeach()
+    # SW-120: the PLE convolution writes its result through the device scratch when its tensor lies over the window the record reads
+    # (ggml-alloc frees the window after the IM2COL). TSR_PLE_CONV_HOP=1 takes that form for every graph: the logits of the whole model
+    # must not change by a bit, and the log must show it (the default run has no such line).
+    add_test(NAME ggml_tesseract_qwen4_ple_hop_tiny
+             COMMAND ${_tiny_py} ${_tiny_m7} knob --klcheck $<TARGET_FILE:klcheck>
+                     --model ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
+                     --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_ple_hop_tiny
+                     --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_PLE_CONV_HOP=1 --expect-log "\\(through the scratch\\)")
+    set_tests_properties(ggml_tesseract_qwen4_ple_hop_tiny PROPERTIES TIMEOUT 900 ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal")
+    # SW-117, SW-120: the placement of the Qwen4 weights in the ggml-org recipe's types (qwen4-tiny-q4km): the grouped-norm gammas
+    # ([n_embd, 4] float: 4 layers x 2 mixers, the head's, the PLE's three: 8 + 1 + 3 = 12) stay raw rows in device memory, never a Q8_0
+    # matrix (a 2-D float weight of fewer than 16 rows is a gain table); the PLE convolution's BF16 taps are kept as the SSM_CONV kernel's
+    # tap rows; the BF16 matrices (hc_ffn_up, hc_ffn_down_inject x 4 layers, output_hc_down and _up, ssm_beta_alpha x 3, indexer q and
+    # k projections: 15) convert to Q8_0 at load, and so do the four F32 routers (ffn_gate_inp). The completion must exit with 0.
+    if (TARGET llama-completion AND TSR_FW_ELF)
+        add_test(NAME ggml_tesseract_qwen4_placement
+                 COMMAND sh -c "TSR_DEBUG=1 $1 -m $2 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 -c 128 --temp 0 -n 3 -no-cnv -p hello < /dev/null > $3 2>&1 && \
+                                [ \"$(grep -cE '^\\[tesseract\\] raw  *(blk\\.[0-9]*\\.)?(hc_attn_norm|hc_ffn_norm|ple_norm_key|ple_norm_query|ple_norm_conv|output_hc_norm)\\.weight  *f32  *\\[256,4,1,1\\]' $3)\" = 12 ] && \
+                                [ \"$(grep -cE '^\\[tesseract\\] weight .*_norm[a-z_]*\\.weight' $3)\" = 0 ] && \
+                                [ \"$(grep -cE '^\\[tesseract\\] raw  *blk\\.1\\.ple_conv1d\\.weight  *bf16 .*convolution taps' $3)\" = 1 ] && \
+                                [ \"$(grep -cE '^\\[tesseract\\] weight .* bf16 .*\\(converted\\)' $3)\" = 15 ] && \
+                                [ \"$(grep -cE '^\\[tesseract\\] weight  *blk\\.[0-9]*\\.ffn_gate_inp\\.weight  *f32 .*\\(converted\\)' $3)\" = 4 ]"
+                         sh $<TARGET_FILE:llama-completion> ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q4km.gguf
+                         ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/qwen4_placement.log)
+        set_tests_properties(ggml_tesseract_qwen4_placement PROPERTIES TIMEOUT 300
+                             ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=4;LLAMA_ATTN_ROT_DISABLE=1")
+    endif()
     # tsr-idxdump and its report on the narrow and the wide model (the header of sw/tools/test_idxdump.py)
     add_test(NAME tools_idxdump_qwen4_tiny
              COMMAND ${_tiny_py} ${TESSERACT_ROOT}/sw/tools/test_idxdump.py --tool $<TARGET_FILE:tsr-idxdump>

@@ -2285,6 +2285,311 @@ static void test_gdn_lowering() {
     }
 }
 
+
+// Host groundwork of qwen4exp (SW-118, SW-119, SW-120): REPEAT [n, 1, T] -> [n, hc, T], FLASH_ATTN_EXT with n_kv_max, and the PLE
+// convolution (4 taps at dilation 3 over a history of 9 columns) as one SSM_CONV record of d_conv 10.
+static void test_qwen4_host() {
+    fake_kv kv;
+    const tsr_build_env env = fake_env(&kv);
+    std::string why;
+    const auto supported = [&](const tsr_build_env & e, const ggml_tensor * t) {
+        why.clear();
+        return tsr_build_supports(e, t, &why);
+    };
+    namespace cp = opl::cpy;
+    {
+        // REPEAT: the combines of the hyper-connection layers. Record s writes stream s of every token
+        const int64_t n = 2048, hc = 4;
+        for (int64_t T : { 1, 7 }) {
+            gctx c;
+            ggml_tensor * b = c.f32(n, T, 0x100000, "block_out");
+            ggml_tensor * b3 = ggml_reshape_3d(c.ctx, b, n, 1, T);
+            ggml_tensor * rp = ggml_repeat_4d(c.ctx, b3, n, hc, T, 1);
+            rp->data = fake_at(0x4000000);
+            CHECK(supported(env, rp));
+            tsr_rec r;
+            CHECK(tsr_lower_m7(env, false, rp, nullptr, &r, &why));
+            CHECK(r.kind == opl::K_CPY && r.more.size() == (size_t) (hc - 1));
+            const uint32_t L = (uint32_t) (n / 16);
+            for (int64_t s = 0; s < hc; ++s) {
+                const tsr_rec & q = s == 0 ? r : r.more[(size_t) s - 1];
+                CHECK(q.kind == opl::K_CPY && q.args[cp::DST] == tsr_dram_handle(1, 0x4000000) + (uint32_t) s * L &&
+                      q.args[cp::DST_STRIDE] == (uint32_t) hc * L && q.args[cp::SRC] == tsr_dram_handle(1, 0x100000) &&
+                      q.args[cp::SRC_STRIDE] == L && q.args[cp::ROW_LINES] == L && q.args[cp::ROWS] == (uint32_t) T);
+            }
+        }
+        {   // a source whose token rows are two rows apart (a strided view): the record's source stride is the view's
+            gctx c;
+            const int64_t T = 5;
+            ggml_tensor * b = c.f32(n, 2 * T, 0x100000, "block_out");
+            ggml_tensor * sv = ggml_view_3d(c.ctx, b, n, 1, T, b->nb[1], 2 * b->nb[1], 0);
+            ggml_tensor * rp = ggml_repeat_4d(c.ctx, sv, n, hc, T, 1);
+            rp->data = fake_at(0x4000000);
+            CHECK(supported(env, rp));
+            tsr_rec r;
+            CHECK(tsr_lower_m7(env, false, rp, nullptr, &r, &why) && r.more.size() == (size_t) (hc - 1));
+            const uint32_t L = (uint32_t) (n / 16);
+            for (int64_t s = 0; s < hc; ++s) {
+                const tsr_rec & q = s == 0 ? r : r.more[(size_t) s - 1];
+                CHECK(q.args[cp::SRC] == tsr_dram_handle(1, 0x100000) && q.args[cp::SRC_STRIDE] == 2u * L &&
+                      q.args[cp::DST_STRIDE] == (uint32_t) hc * L && q.args[cp::ROWS] == (uint32_t) T);
+            }
+        }
+        // the refusals: a row that is not whole lines, one stream, another type, a view as the result, the wrong shape
+        gctx c;
+        ggml_tensor * b = c.f32(2040, 3, 0x100000, "block_out");
+        ggml_tensor * odd = ggml_repeat_4d(c.ctx, ggml_reshape_3d(c.ctx, b, 2040, 1, 3), 2040, hc, 3, 1);
+        odd->data = fake_at(0x4000000);
+        CHECK(!supported(env, odd) && why.find("REPEAT") != std::string::npos);
+        ggml_tensor * b2 = c.f32(n, 3, 0x100000, "block_out");
+        ggml_tensor * one = ggml_repeat_4d(c.ctx, ggml_reshape_3d(c.ctx, b2, n, 1, 3), n, 1, 3, 1);
+        one->data = fake_at(0x4000000);
+        CHECK(!supported(env, one));
+        ggml_tensor * wide = ggml_repeat_4d(c.ctx, ggml_reshape_3d(c.ctx, b2, n, 1, 3), n, 17, 3, 1);
+        wide->data = fake_at(0x4000000);
+        CHECK(!supported(env, wide));
+        ggml_tensor * bf = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F16, n, 1, 3);
+        ggml_tensor * rf = ggml_repeat_4d(c.ctx, bf, n, hc, 3, 1);
+        CHECK(!supported(env, rf));
+        ggml_tensor * big = ggml_repeat_4d(c.ctx, ggml_reshape_3d(c.ctx, b2, n, 1, 3), n, hc, 3, 1);
+        big->data = fake_at(0x4000000);
+        ggml_tensor * vw = ggml_view_3d(c.ctx, big, n, hc, 3, big->nb[1], big->nb[2], 0);
+        vw->op = GGML_OP_REPEAT;                                       // a view as the result of a REPEAT
+        vw->src[0] = big->src[0];
+        CHECK(!supported(env, vw));
+        // the per-expert scale of a MoE layer (ne[0] == 1) is the other shape: not a hyper-connection combine
+        ggml_tensor * sc = c.f32(1, 4, 0x200000, "scale");
+        ggml_tensor * sc3 = ggml_reshape_3d(c.ctx, sc, 1, 4, 1);
+        ggml_tensor * sr = ggml_repeat_4d(c.ctx, sc3, 1, 4, 5, 1);
+        sr->data = fake_at(0x4000000);
+        CHECK(!supported(env, sr));
+    }
+    {
+        // FLASH_ATTN_EXT with n_kv_max (qwen4exp's QSA attention): accepted, the record is the one without it
+        const int64_t D = 128, nkv = 2, G = 2, cells = 256, T = 1, E = D * nkv;
+        kv.add("cache_k_l0", TSR_KV_K, (uint32_t) E, (uint32_t) cells, 0x40000000);
+        kv.add("cache_v_l0", TSR_KV_V, (uint32_t) E, (uint32_t) cells, 0x40100000);
+        for (int32_t nmax : { 0, 64 }) {
+            gctx c;
+            ggml_tensor * ck = ggml_new_tensor_3d(c.ctx, GGML_TYPE_Q8_0, E, cells, 1);
+            ggml_set_name(ck, "cache_k_l0");
+            ck->data = fake_at(0x1000000);
+            ggml_tensor * cv = ggml_new_tensor_3d(c.ctx, GGML_TYPE_Q8_0, E, cells, 1);
+            ggml_set_name(cv, "cache_v_l0");
+            cv->data = fake_at(0x1100000);
+            ggml_tensor * q = c.f32(D, G * nkv, 0x600000, "q", T);
+            const size_t rs = ggml_row_size(GGML_TYPE_Q8_0, D), es = ggml_row_size(GGML_TYPE_Q8_0, E);
+            ggml_tensor * k = ggml_view_4d(c.ctx, ck, D, nkv, cells, 1, rs, es, es * cells, 0);
+            ggml_tensor * v = ggml_view_4d(c.ctx, cv, D, nkv, cells, 1, rs, es, es * cells, 0);
+            ggml_tensor * m = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F16, cells, T);
+            ggml_set_name(m, "kq_mask_qsa-3");
+            m->data = fake_at(0x700000);
+            ggml_tensor * fa = ggml_flash_attn_ext(c.ctx, ggml_permute(c.ctx, q, 0, 2, 1, 3), ggml_permute(c.ctx, k, 0, 2, 1, 3),
+                                                   ggml_permute(c.ctx, v, 0, 2, 1, 3), m, 0.125f, 0.0f, 0.0f);
+            fa->data = fake_at(0x800000);
+            if (nmax != 0) {
+                ggml_flash_attn_ext_set_n_kv_max(fa, nmax);
+                CHECK(((const int32_t *) fa->op_params)[4] == nmax);
+            }
+            tsr_rec r;
+            CHECK(supported(env, fa));
+            const bool low_ok = tsr_lower_m7(env, false, fa, nullptr, &r, &why);
+            if (!low_ok) fprintf(stderr, "FLASH_ATTN lowering: %s\n", why.c_str());
+            CHECK(low_ok && r.kind == opl::K_FLASH_ATTN);
+            CHECK(r.args[opl::fa::N_KV] == (uint32_t) cells && r.args[opl::fa::D] == (uint32_t) D);
+        }
+    }
+    // the PLE convolution of build_ple (qwen4exp.cpp), with its tail and the state store of build_conv_state_store
+    namespace sc = opl::sconv;
+    const int64_t C = 8192, hist = 9, K = 4, dil = 3;
+    struct ple_graph {
+        gctx c;
+        ggml_tensor * state, * x, * cat, * pad, * im, * x4, * w, * mm, * perm, * cont, * res, * silu, * last, * cpy, * cache;
+        ggml_cgraph * g;
+        int64_t T;
+    };
+    const auto build = [&](ple_graph & p, int64_t T, ggml_type wt, int32_t d0, int64_t hist_cols, uint64_t silu_at, bool with_silu) {
+        p.T = T;
+        p.state = p.c.f32(hist_cols, C, 0x100000, "cache_ple_r_l1");
+        p.x = p.c.f32(C, T, 0x2000000, "ple_x");
+        p.cat = ggml_concat(p.c.ctx, p.state, ggml_transpose(p.c.ctx, p.x), 0);
+        p.cat->data = fake_at(0x4000000);
+        p.pad = ggml_reshape_3d(p.c.ctx, p.cat, p.cat->ne[0], 1, C);
+        ggml_tensor * kshape = ggml_new_tensor_2d(p.c.ctx, GGML_TYPE_F32, K, 1);
+        p.im = ggml_im2col(p.c.ctx, kshape, p.pad, 1, 0, 0, 0, d0, 0, false, GGML_TYPE_F32);
+        p.im->data = fake_at(0x6000000);
+        p.x4 = ggml_reshape_4d(p.c.ctx, p.im, K, T, C, 1);
+        p.w = ggml_new_tensor_3d(p.c.ctx, wt, K, 1, C);
+        ggml_set_name(p.w, "blk.1.ple_conv1d.weight");
+        p.w->data = fake_at(0x8000000);
+        p.mm = ggml_mul_mat(p.c.ctx, p.w, p.x4);
+        p.mm->data = fake_at(0xA000000);
+        p.perm = ggml_permute(p.c.ctx, p.mm, 2, 1, 0, 3);
+        p.cont = ggml_cont(p.c.ctx, p.perm);
+        p.cont->data = fake_at(0xC000000);
+        ggml_tensor * conv_out = ggml_reshape_3d(p.c.ctx, p.cont, C, T, 1);
+        p.silu = with_silu ? ggml_silu(p.c.ctx, conv_out) : nullptr;
+        if (p.silu != nullptr) p.silu->data = fake_at(silu_at);
+        p.res = p.silu != nullptr ? ggml_reshape_3d(p.c.ctx, p.silu, C, T, 1) : conv_out;
+        p.last = ggml_view_3d(p.c.ctx, p.cat, hist_cols, C, 1, p.cat->nb[1], p.cat->nb[2], (size_t) (p.cat->ne[0] - hist_cols) * 4);
+        p.cache = p.c.f32(hist_cols * C, 1, 0x9000000, "cache_ple_r_l1");
+        p.cpy = ggml_cpy(p.c.ctx, p.last, p.cache);
+        p.g = ggml_new_graph(p.c.ctx);
+        ggml_build_forward_expand(p.g, p.cpy);              // build_conv_state_store comes first, as in llama.cpp
+        ggml_build_forward_expand(p.g, p.res);
+    };
+    for (ggml_type wt : { GGML_TYPE_BF16, GGML_TYPE_F32 }) {
+        for (int64_t T : { 1, 5 }) {
+            ple_graph p;
+            build(p, T, wt, (int32_t) dil, hist, 0xE000000, true);
+            const int imm = node_index(p.g, p.mm), ic = node_index(p.g, p.cat), iim = node_index(p.g, p.im), icont = node_index(p.g, p.cont),
+                      isl = node_index(p.g, p.silu), icpy = node_index(p.g, p.cpy);
+            CHECK(imm > 0 && ic > 0 && iim > 0 && icont > 0 && isl > 0 && icpy > 0);
+            // every node of the group is accepted (the placement probe of the weight too: a MUL_MAT with an F32 leaf [4, 512, C])
+            CHECK(supported(env, p.cat) && supported(env, p.im) && supported(env, p.mm) && supported(env, p.cont) && supported(env, p.cpy));
+            ggml_tensor * probe_x = ggml_new_tensor_4d(p.c.ctx, GGML_TYPE_F32, K, 512, C, 1);
+            ggml_tensor * probe = ggml_mul_mat(p.c.ctx, p.w, probe_x);
+            CHECK(supported(env, probe));
+            // the structure
+            const tsr_fusion f = tsr_build_fusion(env, p.g);
+            CHECK(f.conv_concat[imm] == ic && f.conv_cpy[imm] == icpy && f.conv_silu[imm] == isl && f.conv_ple_im2col[imm] == iim &&
+                  f.conv_ple_cont[imm] == icont && f.into[iim] == imm && f.into[icont] == imm && f.into[isl] == imm && f.into[icpy] == imm);
+            tsr_conv_shape cs;
+            CHECK(tsr_conv_group_shape(p.g, imm, &cs) && cs.ple && cs.im2col == iim && cs.ple_cont == icont && cs.silu == isl && cs.concat == ic);
+            // the record: the window is the CONCAT's, the taps the weight's rows, the result the SILU's tensor
+            tsr_rec r, hop;
+            bool hopped = true;
+            CHECK(tsr_lower_ple_conv(env, false, p.mm, p.cont, p.silu, p.cpy, &r, &hop, &hopped, &why));
+            const uint32_t Lc = (uint32_t) (C / 16), wh = tsr_dram_handle(1, 0x4000000);
+            CHECK(!hopped);
+            CHECK(r.kind == opl::K_SSM_CONV && r.args[sc::STATE_IN] == wh && r.args[sc::X] == wh + (uint32_t) hist * Lc &&
+                  r.args[sc::X_TOKEN_STRIDE] == Lc && r.args[sc::STATE_OUT] == tsr_dram_handle(1, 0x9000000) &&
+                  r.args[sc::W] == tsr_dram_handle(1, 0x8000000) && r.args[sc::DST] == tsr_dram_handle(1, 0xE000000) &&
+                  r.args[sc::FLAGS] == sc::FLAG_SILU && r.args[sc::N_CH] == (uint32_t) C && r.args[sc::D_CONV] == 10u &&
+                  r.args[sc::N_TOKENS] == (uint32_t) T && r.args[sc::N_SEQS] == 1u);
+            // the result over the window: through the scratch, a CPY at the last node moves it
+            tsr_build_env e2 = env;
+            e2.scratch = [](uint64_t bytes, tsr_tloc * l) {
+                if (bytes > (64ull << 20)) return false;
+                l->ch = 2;
+                l->off = 0x10000000;
+                return true;
+            };
+            for (int mode = 0; mode < 2; ++mode) {
+                ple_graph q;
+                build(q, T, wt, (int32_t) dil, hist, mode == 0 ? 0x4000000 + 64 : 0xE000000, true);
+                tsr_build_env e3 = e2;
+                e3.ple_hop = mode == 1;                                    // forced, with the result clear of the window
+                hopped = false;
+                CHECK(tsr_lower_ple_conv(e3, false, q.mm, q.cont, q.silu, q.cpy, &r, &hop, &hopped, &why) && hopped);
+                CHECK(r.args[sc::DST] == tsr_dram_handle(2, 0x10000000) && r.args[sc::DST_TOKEN_STRIDE] == (T > 1 ? Lc : Lc) &&
+                      hop.kind == opl::K_CPY && hop.args[cp::SRC] == tsr_dram_handle(2, 0x10000000) &&
+                      hop.args[cp::DST] == tsr_dram_handle(1, mode == 0 ? 0x4000000 + 64 : 0xE000000) &&
+                      hop.args[cp::ROW_LINES] == Lc && hop.args[cp::ROWS] == (uint32_t) T);
+            }
+            {   // no scratch room: the lowering says so
+                ple_graph q;
+                build(q, T, wt, (int32_t) dil, hist, 0x4000000 + 64, true);
+                tsr_build_env e3 = env;
+                e3.scratch = [](uint64_t, tsr_tloc *) { return false; };
+                CHECK(!tsr_lower_ple_conv(e3, false, q.mm, q.cont, q.silu, q.cpy, &r, &hop, &hopped, &why) &&
+                      why.find("scratch") != std::string::npos);
+            }
+            // without the SILU: the CONT's tensor is the result, the flag is off
+            ple_graph n;
+            build(n, T, wt, (int32_t) dil, hist, 0, false);
+            const int nmm = node_index(n.g, n.mm), nct = node_index(n.g, n.cont);
+            const tsr_fusion fn = tsr_build_fusion(env, n.g);
+            CHECK(fn.conv_ple_cont[nmm] == nct && fn.conv_silu[nmm] < 0);
+            CHECK(tsr_lower_ple_conv(env, false, n.mm, n.cont, nullptr, n.cpy, &r, &hop, &hopped, &why) && !hopped &&
+                  r.args[sc::FLAGS] == 0u && r.args[sc::DST] == tsr_dram_handle(1, 0xC000000));
+        }
+    }
+    {
+        // what is not the PLE convolution stays off the device, with the CONCAT and the state CPY of the same shape
+        // another model's dilation (the history is (4 - 1) x dilation columns): its window is not d_conv 10, so neither the CONCAT and the
+        // state CPY nor the rest of the group is the device's
+        for (int d0 : { 1, 2, 4 }) {
+            ple_graph p;
+            build(p, 1, GGML_TYPE_BF16, d0, (K - 1) * d0, 0xE000000, true);
+            CHECK(!supported(env, p.cat) && !supported(env, p.cpy) && !supported(env, p.im) && !supported(env, p.mm) &&
+                  !supported(env, p.cont));
+        }
+        // a GDN conv with d_conv 9 and 10 is a conv group of the device now; 11 is not
+        for (int64_t dc : { 9, 10, 11 }) {
+            gctx c;
+            const int64_t Cg = 6144;
+            ggml_tensor * state = c.f32(dc - 1, Cg, 0x100000, "cache_r_l0");
+            ggml_tensor * x = c.f32(Cg, 2, 0x200000, "qkv");
+            ggml_tensor * cat = ggml_concat(c.ctx, state, ggml_transpose(c.ctx, x), 0);
+            cat->data = fake_at(0x300000);
+            ggml_tensor * w = c.f32(dc, Cg, 0x400000, "taps");
+            ggml_tensor * conv = ggml_ssm_conv(c.ctx, cat, w);
+            conv->data = fake_at(0x500000);
+            ggml_tensor * last = ggml_view_3d(c.ctx, cat, dc - 1, Cg, 1, cat->nb[1], cat->nb[2], (size_t) (cat->ne[0] - (dc - 1)) * 4);
+            ggml_tensor * cache = c.f32((dc - 1) * Cg, 1, 0x700000, "cache_r_l0");
+            ggml_tensor * cpy = ggml_cpy(c.ctx, last, cache);
+            const bool want = dc <= 10;
+            CHECK(supported(env, cat) == want && supported(env, conv) == want && supported(env, cpy) == want);
+            // the loader's probe of the weight (llama-model-loader.cpp weight_buft_supported): ggml_ssm_conv on a plain F32
+            // [d_conv - 1 + 512, C, 3] input without data, with the F32 weight [d_conv, C]
+            ggml_tensor * probe_in = ggml_new_tensor_3d(c.ctx, GGML_TYPE_F32, dc - 1 + 512, Cg, 3);
+            ggml_tensor * probe_w = ggml_new_tensor_2d(c.ctx, GGML_TYPE_F32, dc, Cg);
+            ggml_tensor * probe = ggml_ssm_conv(c.ctx, probe_in, probe_w);
+            CHECK(probe_in->data == nullptr && supported(env, probe) == want);
+        }
+        {
+            // a conv group whose C is not a multiple of 16: the device refuses the CONCAT (the window), so it must refuse the state
+            // CPY too (the CPY would otherwise run on a window that no record wrote)
+            const int64_t Cg = 6136;
+            for (int64_t dc : { 4, 10 }) {
+                gctx c;
+                ggml_tensor * state = c.f32(dc - 1, Cg, 0x100000, "cache_r_l0");
+                ggml_tensor * x = c.f32(Cg, 2, 0x200000, "qkv");
+                ggml_tensor * cat = ggml_concat(c.ctx, state, ggml_transpose(c.ctx, x), 0);
+                cat->data = fake_at(0x300000);
+                ggml_tensor * last = ggml_view_3d(c.ctx, cat, dc - 1, Cg, 1, cat->nb[1], cat->nb[2], (size_t) (cat->ne[0] - (dc - 1)) * 4);
+                ggml_tensor * cache = c.f32((dc - 1) * Cg, 1, 0x700000, "cache_r_l0");
+                ggml_tensor * cpy = ggml_cpy(c.ctx, last, cache);
+                CHECK(!supported(env, cat));
+                CHECK(!supported(env, cpy) && why.find("conv state CPY") != std::string::npos);
+            }
+        }
+        {
+            // a node of another computation between the IM2COL and the group's last node: it could be given the bytes of the window,
+            // which are dead for ggml-alloc after the IM2COL, so the group is refused (tsr_conv_group_shape)
+            for (int foreign = 0; foreign < 2; ++foreign) {
+                ple_graph p;
+                build(p, 3, GGML_TYPE_BF16, (int32_t) dil, hist, 0xE000000, true);
+                ggml_tensor * other = p.c.f32(2048, 1, 0x3000000, "other");
+                ggml_tensor * fn = ggml_scale(p.c.ctx, other, 2.0f);
+                fn->data = fake_at(0x3100000);
+                p.g = ggml_new_graph(p.c.ctx);
+                ggml_build_forward_expand(p.g, p.cpy);
+                ggml_build_forward_expand(p.g, p.im);
+                if (foreign != 0) ggml_build_forward_expand(p.g, fn);
+                ggml_build_forward_expand(p.g, p.res);
+                const int imm = node_index(p.g, p.mm);
+                tsr_conv_shape cs;
+                const tsr_fusion f = tsr_build_fusion(env, p.g);
+                CHECK(imm > 0 && (node_index(p.g, fn) > node_index(p.g, p.im)) == (foreign != 0));
+                CHECK(tsr_conv_group_shape(p.g, imm, &cs) == (foreign == 0));
+                CHECK((f.conv_ple_cont[imm] >= 0) == (foreign == 0));
+            }
+        }
+        // the state CPY of a conv whose CONCAT is not a recurrent cache's window is left to the generic CPY, which refuses it
+        gctx c;
+        ggml_tensor * state = c.f32(3, 6144, 0x100000, "other_state");
+        ggml_tensor * x = c.f32(6144, 2, 0x200000, "qkv");
+        ggml_tensor * cat = ggml_concat(c.ctx, state, ggml_transpose(c.ctx, x), 0);
+        cat->data = fake_at(0x300000);
+        ggml_tensor * last = ggml_view_3d(c.ctx, cat, 3, 6144, 1, cat->nb[1], cat->nb[2], (size_t) (cat->ne[0] - 3) * 4);
+        ggml_tensor * cache = c.f32(3 * 6144, 1, 0x700000, "cache_x");
+        ggml_tensor * cpy = ggml_cpy(c.ctx, last, cache);
+        CHECK(!supported(env, cpy) && why.find("conv state CPY") != std::string::npos);
+    }
+}
+
 // The state cell of a GATED_DELTA_NET (SW-82): llama.cpp's build_rs gathers the layer's state rows by the ids of rs_s_copy
 // (GET_ROWS), build_recurrent_attn runs the recurrence and a CPY moves the new state into the sequences' cache cells. When the
 // ids are the identity the record reads and writes the cell itself and the gather and the CPY are absorbed. The group is built
@@ -3096,12 +3401,25 @@ static void test_conv_replay_group() {
               r.args[sc::N_CH] == (uint32_t) g.C && (r.args[sc::FLAGS] & sc::FLAG_SILU) != 0 && r.args[sc::W] == H(0x300000));
         CHECK(tsr_lower_conv_group(env, false, g.conv, nullptr, nullptr, &r, &why) && (r.args[sc::FLAGS] & sc::FLAG_SILU) == 0);
     }
+    // d_conv 9 and 10 (the PLE convolution's size, SW-120) are in the record's range: the replay window of 8 and 9 columns is a group
+    for (int n_conv : { 8, 9 }) {
+        gctx c;
+        conv_opts o;
+        o.n_conv = n_conv;
+        conv_graph g;
+        make_conv_graph(&c, o, &g);
+        const tsr_fusion f = tsr_build_fusion(env, g.graph);
+        const int icv = node_index(g.graph, g.conv);
+        CHECK(tsr_build_supports(env, g.cont, &why) && tsr_build_supports(env, g.conv, &why) && f.conv_cont[(size_t) icv] >= 0);
+        tsr_rec r;
+        CHECK(tsr_lower_conv_group(env, false, g.conv, g.silu, nullptr, &r, &why) && r.args[sc::D_CONV] == (uint32_t) n_conv + 1);
+    }
     // near misses
     const struct { conv_opts o; const char * what; bool cont_supported, group; } bad[] = {
         { [] { conv_opts o; o.concat_dim0 = false; o.other_cont_reader = true; return o; }(), "another reader of the CONT", true, false },
         { [] { conv_opts o; o.ids_computed = true; return o; }(), "ids that are not a leaf", false, false },
         { [] { conv_opts o; o.two_seqs = true; return o; }(), "two sequences", false, false },
-        { [] { conv_opts o; o.n_conv = 8; return o; }(), "a history of 8 columns", false, false },
+        { [] { conv_opts o; o.n_conv = 10; return o; }(), "a history of 10 columns (d_conv 11)", false, false },
         { [] { conv_opts o; o.C = 100; return o; }(), "channels that are not a multiple of 16", false, false },
     };
     for (const auto & t : bad) {
@@ -3832,6 +4150,7 @@ int main() {
     test_supports_rules();
     test_supports_refusals();
     test_gdn_lowering();
+    test_qwen4_host();
     test_gdn_state_cell();
     test_gdn_state_view();
     test_gdn_replay_lowering();

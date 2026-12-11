@@ -50,6 +50,17 @@ same as without the patch. The name `inp_pos_pruned` is not the position input t
 (`inp_pos` followed by nothing or `#0`), so the pass counting does not change. Gemma 4 rotates with NEOX, so the
 IMROPE position check does not apply. [SW](design/06-software-verification.md) SW-111 gives the decision.
 
+`0003-qwen4-host-indexer.patch` touches `src/llama-memory-hybrid-idx.cpp` and `src/llama-context.cpp`. The indexer cache of a
+k-pool model (Qwen4's sparse attention) is a `llama_kv_cache` of its own, `cache_idx_k_l<N>` with rows of the raw key and the
+pooled key. Its graph writes the pooled key into the second half of a row with a `SET_ROWS` into a view. A cache that llama.cpp
+puts in a device buffer is pre-allocated, so a node that writes it and that no backend takes stops the scheduler. The patch builds
+that `SET_ROWS` for each indexer layer in a buffer of no bytes of the layer's device type and asks the device
+(`ggml_backend_dev_supports_op`, as `weight_buft_supported` does for a weight). The cache goes to the device if every layer's
+device says yes, else to host memory, and the CPU runs the indexer. The second hunk is in `llama_context::resolve_fused_ops`. The
+fused top-k mask node is one node on the CPU, where the unfused chain is about 22 nodes that the scheduler would scatter over both
+devices, so a fused top-k mask on the CPU device is not a mismatch with the layer's device. [SW](design/06-software-verification.md)
+SW-121 gives the decision.
+
 As a CMake subproject llama.cpp defaults `LLAMA_BUILD_COMMON`, `_TESTS`, `_TOOLS` and `_SERVER` to OFF
 (`CMakeLists.txt:129-135`). The Tesseract top-level CMakeLists turns them on. `llama-cli` links the server
 implementation (`llama-server-impl`), and `llama-completion` is the plain CLI.

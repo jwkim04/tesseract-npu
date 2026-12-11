@@ -10,7 +10,7 @@
 # Regenerate one patch after editing the submodule with a diff limited to the files that patch owns:
 #   git -C third_party/llama.cpp add -N <new files> && git -C third_party/llama.cpp diff -- <its files> > third_party/patches/<name>.patch
 #   git -C third_party/llama.cpp reset -q -- <new files>
-# (0001 owns the hook files, 0002 owns src/models/gemma4.cpp).
+# (0001 owns the hook files, 0002 owns src/models/gemma4.cpp, 0003 owns src/llama-memory-hybrid-idx.cpp and src/llama-context.cpp).
 set -euo pipefail
 
 PIN=aa16847d7c49c1094d076dc8e1cdd2413b485a98
