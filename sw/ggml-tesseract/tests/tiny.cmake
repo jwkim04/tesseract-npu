@@ -54,21 +54,24 @@
 # The Qwen3.5 S_v 128 model (--min-kl 5e-4): the CPU backend's logits for its two long prompts give a mean KL of 4.0e-4 against the
 # device, and the floor of seeds 1 to 3 is 1.05e-4, so 3 x floor does not cover it. 5e-4 is 1.2 times that mean KL.
 #
-# The Qwen4 models on the device (ggml_tesseract_graph_qwen4_tiny, _wide, _q4km; the host groundwork of the hyper-connection, PLE and
-# QSA layers, SW-117 to SW-121): the CPU takes what the device has no kind for, so a decode token has 7 launches and 7 device splits
-# (the Gated DeltaNet and MoE layers and the head in the first, then the PLE gate, then the 5 CPU islands of the one QSA layer, each
-# between two launches); a prefill ubatch has several. The 1-ulp floors of klcheck feed embeddings, and an embedding row gives the PLE
-# n-gram hash another input than the token does, so the floor measures that change and no device error (docs/klcheck.md): the
-# tests take no floor (m7_tests.py graph --no-floor) and bound the mean KL absolutely (--min-kl, 2.5 times the measurement). The
-# bounds (96 positions, deterministic; the CPU's replay of the device's tokens):
+# The Qwen4 models on the device (ggml_tesseract_graph_qwen4_tiny, _wide, _q4km; SW-117 to SW-126): the hyper-connection mixers and combines,
+# the PLE gate and the indexer of the sparse-attention layer are records of their own kinds, so a decode token is one launch and one device
+# split. A prefill ubatch of more tokens than T_MAX has several splits: the score and the selection of the indexer run on the CPU (the stores
+# and the pooling stay on the device), and so do the hyper-connection chains that break the 64-byte rule at T > 1 (--prefill any). The 1-ulp
+# floors of klcheck feed embeddings, and an embedding row gives the PLE n-gram hash another input than the token does, so the floor measures
+# that change and no device error (docs/klcheck.md): the tests take no floor (m7_tests.py graph --no-floor) and bound the mean KL absolutely
+# (--min-kl, about 3 times the measurement). The bounds (96 positions, deterministic; the CPU's replay of the device's tokens):
 #   model          mean KL   top-1    --min-kl --min-top1
-#   qwen4 q8_0     1.2e-2    89.6 %   3e-2     0.85
-#   qwen4 wide     4.3e-3    96.9 %   1e-2     0.90
-#   qwen4 q4km     3.3e-2    91.7 %   8e-2     0.85
-# The same models with the MUL_MATs alone on the device (--phase m6) have the same mean KL (1.2e-2 for the first): the matrix products of
-# a random 4-layer model with a router, Q8_0 activations and the F32 router converted to Q8_0 are the error, not the groups of the host
-# work. The hyper-connection mixers run decomposed (llama.cpp turns its fused DSV4_HC_PRE / POST off when the device has no kernel for
-# them: resolve_fused_ops), so the numbers move when those kinds exist.
+#   qwen4 q8_0     9.3e-3   90.6 %   3e-2     0.85
+#   qwen4 wide     4.6e-3   96.9 %   1e-2     0.90
+#   qwen4 q4km     2.7e-2   92.7 %   8e-2     0.85
+# The same models with the MUL_MATs alone on the device (--phase m6) have a mean KL of the same size: the matrix products of a random 4-layer model
+# with a router, Q8_0 activations and the F32 router converted to Q8_0 are the error, not the records of the kinds.
+# The `_tmax4` variants run T_MAX 4 with ubatches of 4 tokens: a prefill ubatch is then the full form of the indexer (several rows, several pools
+# visible per row). The ggml_tesseract_qwen4_kind_* tests replay the generated tokens with one kind turned off (TSR_KINDS=all,-X): the logits equal
+# the full-kind run bit for bit for HC_MIX, HC_POST and the narrow model's indexer, and to a mean KL of 1e-5 for PLE_GATE and for the wide model's indexer.
+# ggml_tesseract_qwen4_indexer_* (tests/test-tsr-qwen4-indexer.cpp) run llama.cpp's own API: a state saved on the device and loaded on the CPU and
+# back, contexts of 4,096, 32,768 and 131,072 cells, two and five sequences, and the indexer cache on the host without QSA_SCORE.
 # The Qwen4 models also run on the CPU (m7_tests.py cpu-ubatch, ggml_tesseract_cpu_qwen4_tiny, _wide and _q4km): klcheck generates
 # 4 prompts x 9 tokens in ubatches of 16 (the long prompts of 254 and 335 tokens are 16 and 21 chunks), replays the recorded tokens as a
 # batch in ubatches of 16 and of 512 (a whole sequence in one ubatch); the runs must complete without a non-finite logit. That is the
@@ -214,7 +217,7 @@ if (TARGET llama)
         endif()
         if (_model MATCHES "^qwen4")
             # the floor of a PLE model is no measure (the text above); 7 launches and 7 device splits per decode token; prefill any
-            set(_cells_arg --no-floor --launches-per-decode 7 --prefill any)
+            set(_cells_arg --no-floor --launches-per-decode 1 --prefill any)
         endif()
         add_test(NAME ${_name}
                  COMMAND ${_tiny_py} ${_tiny_m7} graph --klcheck $<TARGET_FILE:klcheck>
@@ -337,6 +340,77 @@ if (TARGET llama)
                      --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_ple_hop_tiny
                      --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_PLE_CONV_HOP=1 --expect-log "\\(through the scratch\\)")
     set_tests_properties(ggml_tesseract_qwen4_ple_hop_tiny PROPERTIES TIMEOUT 900 ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal")
+    # The Qwen4 models at T_MAX 4 with ubatches of 4 tokens: a prefill ubatch is the full form of the indexer (QSA_SCORE and QSA_SELECT, rows
+    # of several tokens, several pools visible per row), the decode token the same with one row. The bounds are those of T_MAX 1.
+    foreach (_c "ggml_tesseract_graph_qwen4_tiny_tmax4|qwen4-tiny-q8_0.gguf|3e-2|0.85"
+                "ggml_tesseract_graph_qwen4_tiny_wide_tmax4|qwen4-tiny-wide-q8_0.gguf|1e-2|0.90"
+                "ggml_tesseract_graph_qwen4_tiny_q4km_tmax4|qwen4-tiny-q4km.gguf|8e-2|0.85")
+        string(REPLACE "|" ";" _f "${_c}")
+        list(GET _f 0 _name)
+        list(GET _f 1 _model)
+        list(GET _f 2 _min_kl)
+        list(GET _f 3 _min_top1)
+        add_test(NAME ${_name}
+                 COMMAND ${_tiny_py} ${_tiny_m7} graph --klcheck $<TARGET_FILE:klcheck>
+                         --model ${TSR_TINY_MODEL_DIR}/${_model} --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
+                         --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/${_name}
+                         --n-prompts 4 -n 17 --prompt-tail 8 -ub 4 -t 4 --min-decodes 64
+                         --min-kl ${_min_kl} --min-top1 ${_min_top1} --no-floor --launches-per-decode 1 --prefill any)
+        set_tests_properties(${_name} PROPERTIES TIMEOUT 1800 ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=4")
+    endforeach()
+    # SW-122 to SW-126: the device logits with every new kind on, against those with one turned off (the CPU then runs the decomposed form of that
+    # kind's chain). klcheck generates with all the kinds, then replays the same tokens with TSR_KINDS=all,-X, and compares the logits.
+    #   HC_MIX, HC_POST, both: bit for bit (the decomposed chains are the kinds' own order of operations; the sum of four -0 is the one corner
+    #                          where they differ, and the tiny models do not reach it)
+    #   QSA_SCORE (with QSA_SELECT): the indexer cache then lives in host memory and the CPU selects the pools. The narrow model (4 pools kept) gives
+    #                          the same logits bit for bit: the device's selection is the CPU's at every token of these prompts. The wide model (64 pools)
+    #                          differs in 1 of 32 rows (a pool at a near tie: the device's mean of four keys rounds once, the CPU's three times): a mean
+    #                          KL of 8e-6, every top-1
+    #   PLE_GATE: the CPU's square root and sigmoid are not the device's; the logits agree to a mean KL of 1.3e-5 and every top-1
+    add_test(NAME ggml_tesseract_qwen4_kind_hc_mix_tiny
+             COMMAND ${_tiny_py} ${_tiny_m7} knob --klcheck $<TARGET_FILE:klcheck>
+                     --model ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
+                     --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_kind_hc_mix_tiny
+                     --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_KINDS=all,-HC_MIX)
+    add_test(NAME ggml_tesseract_qwen4_kind_hc_post_tiny
+             COMMAND ${_tiny_py} ${_tiny_m7} knob --klcheck $<TARGET_FILE:klcheck>
+                     --model ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
+                     --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_kind_hc_post_tiny
+                     --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_KINDS=all,-HC_POST)
+    add_test(NAME ggml_tesseract_qwen4_kind_hc_both_tiny
+             COMMAND ${_tiny_py} ${_tiny_m7} knob --klcheck $<TARGET_FILE:klcheck>
+                     --model ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
+                     --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_kind_hc_both_tiny
+                     --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_KINDS=all,-HC_MIX,-HC_POST)
+    add_test(NAME ggml_tesseract_qwen4_kind_ple_gate_tiny
+             COMMAND ${_tiny_py} ${_tiny_m7} knob --klcheck $<TARGET_FILE:klcheck>
+                     --model ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
+                     --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_kind_ple_gate_tiny
+                     --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_KINDS=all,-PLE_GATE --close-kl 1e-4 --close-top1 0.97)
+    # the indexer off at T_MAX 1 (decode token: the full form with one row; prefill: the stores alone) and at T_MAX 4 with ubatches of 4 tokens (prefill:
+    # the full form with up to four rows); the first run must launch QSA_SCORE records and the second none
+    foreach (_c "qsa|qwen4-tiny-q8_0.gguf|16|TSR_SIM_TMAX=1|0" "qsa_wide|qwen4-tiny-wide-q8_0.gguf|16|TSR_SIM_TMAX=1|1e-4"
+                "qsa_tmax4|qwen4-tiny-q8_0.gguf|4|TSR_SIM_TMAX=4|0" "qsa_wide_tmax4|qwen4-tiny-wide-q8_0.gguf|4|TSR_SIM_TMAX=4|1e-4")
+        string(REPLACE "|" ";" _f "${_c}")
+        list(GET _f 0 _n)
+        list(GET _f 1 _model)
+        list(GET _f 2 _ub)
+        list(GET _f 3 _tm)
+        list(GET _f 4 _kl)
+        set(_close "")
+        if (NOT _kl STREQUAL "0")
+            set(_close --close-kl ${_kl} --close-top1 0.97)      # the wide model keeps 64 pools: its device scores are the CPU's to the last bits only
+        endif()
+        add_test(NAME ggml_tesseract_qwen4_kind_${_n}_tiny
+                 COMMAND ${_tiny_py} ${_tiny_m7} knob --klcheck $<TARGET_FILE:klcheck>
+                         --model ${TSR_TINY_MODEL_DIR}/${_model} --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
+                         --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_kind_${_n}_tiny
+                         --n-prompts 2 -n 9 --prompt-tail 8 -ub ${_ub} -t 4 --env TSR_KINDS=all,-QSA_SCORE,-QSA_SELECT
+                         --expect-log-default "^\\[tesseract\\] QSA_SCORE " ${_close})
+        set_tests_properties(ggml_tesseract_qwen4_kind_${_n}_tiny PROPERTIES TIMEOUT 1800 ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;${_tm}")
+    endforeach()
+    set_tests_properties(ggml_tesseract_qwen4_kind_hc_mix_tiny ggml_tesseract_qwen4_kind_hc_post_tiny ggml_tesseract_qwen4_kind_hc_both_tiny
+                         ggml_tesseract_qwen4_kind_ple_gate_tiny PROPERTIES TIMEOUT 900 ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal")
     # SW-117, SW-120: the placement of the Qwen4 weights in the ggml-org recipe's types (qwen4-tiny-q4km): the grouped-norm gammas
     # ([n_embd, 4] float: 4 layers x 2 mixers, the head's, the PLE's three: 8 + 1 + 3 = 12) stay raw rows in device memory, never a Q8_0
     # matrix (a 2-D float weight of fewer than 16 rows is a gain table); the PLE convolution's BF16 taps are kept as the SSM_CONV kernel's

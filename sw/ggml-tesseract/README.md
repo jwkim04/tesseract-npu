@@ -95,9 +95,9 @@ numpy's legacy `RandomState` and valid tokenizer metadata (SW-21). Four more fil
 (llama.cpp `qwen4exp`; the tensor names, shapes and metadata keys of the ggml-org files, which
 `tests/qwen4_header_check.py` compares with a real file): the model with an indexer budget of 16 and one of 256 cells, the
 Q4_K_M types, and the multi-token prediction sidecar. They run on the CPU (`ggml_tesseract_cpu_qwen4_tiny*`: a chunked
-prefill against a whole-sequence prefill) and in full mode on the simulator (`ggml_tesseract_graph_qwen4_tiny*`: the CPU takes
-the PLE gate and the sparse-attention indexer, 7 launches per decode token; `test-tsr-qwen4` checks `REPEAT` and the PLE
-convolution against the CPU backend); `tsr-idxdump` (`sw/tools/idxdump.cpp`, `idxdump_report.py`) dumps the indexer's
+prefill against a whole-sequence prefill) and in full mode on the simulator (`ggml_tesseract_graph_qwen4_tiny*`: one launch per decode token,
+the indexer of the sparse-attention layer on the device; `test-tsr-qwen4` checks `REPEAT` and the PLE
+convolution against the CPU backend, `test-tsr-qwen4-indexer` the indexer through llama.cpp's own API); `tsr-idxdump` (`sw/tools/idxdump.cpp`, `idxdump_report.py`) dumps the indexer's
 selection of a Qwen4 model token by token and reports how many 16-cell KV groups it touches
 (`tools_idxdump_qwen4_tiny`). The graph tests (`ggml_tesseract_graph_*`,
 `tests/m7_tests.py graph`) run klcheck on them in full mode and assert one Tesseract split in every decode graph, one

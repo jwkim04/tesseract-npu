@@ -396,6 +396,31 @@ if (TARGET llama AND TARGET tsr_tiny_models AND TARGET ggml-tesseract)
         ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;LLAMA_ATTN_ROT_DISABLE=1")
 endif()
 
+# Qwen4's indexer on the device through llama.cpp's own API (tests/test-tsr-qwen4-indexer.cpp, SW-124 to SW-126, AT-23): a state saved on the device
+# and loaded into another device context; contexts of 4,096, 32,768 and 131,072 cells (the probe and the reserve plan on the device, "fused top-k mask
+# enabled"); two and five sequences against the CPU; and the indexer cache on the host when TSR_KINDS has no QSA_SCORE (the run goes through).
+if (TARGET llama AND TARGET tsr_tiny_models AND TARGET ggml-tesseract)
+    add_executable(test-tsr-qwen4-indexer tests/test-tsr-qwen4-indexer.cpp)
+    target_link_libraries(test-tsr-qwen4-indexer PRIVATE llama ggml)
+    target_compile_features(test-tsr-qwen4-indexer PRIVATE cxx_std_17)
+    target_compile_options(test-tsr-qwen4-indexer PRIVATE -Wall -Wextra)
+    set_target_properties(test-tsr-qwen4-indexer PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    foreach (_c "state|state|TSR_SIM_TMAX=1" "state_tmax4|state|TSR_SIM_TMAX=4"
+                "ctx_4096|ctx 4096 1 80|TSR_SIM_TMAX=1" "ctx_32768|ctx 32768 1 80|TSR_SIM_TMAX=1" "ctx_131072|ctx 131072 1 40|TSR_SIM_TMAX=1"
+                "np2|ctx 4096 2 60|TSR_SIM_TMAX=4" "np5|ctx 4096 5 60|TSR_SIM_TMAX=8" "np5_tmax1|ctx 4096 5 60|TSR_SIM_TMAX=1"
+                "no_qsa|ctx 4096 1 80|TSR_SIM_TMAX=1@TSR_KINDS=all,-QSA_SCORE")
+        string(REPLACE "|" ";" _f "${_c}")
+        list(GET _f 0 _n)
+        list(GET _f 1 _args)
+        list(GET _f 2 _env)
+        string(REPLACE "@" ";" _env "${_env}")
+        separate_arguments(_args)
+        add_test(NAME ggml_tesseract_qwen4_indexer_${_n} COMMAND test-tsr-qwen4-indexer ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf ${_args})
+        set_tests_properties(ggml_tesseract_qwen4_indexer_${_n} PROPERTIES TIMEOUT 900
+            ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;LLAMA_ATTN_ROT_DISABLE=1;${_env}")
+    endforeach()
+endif()
+
 # Gated DeltaNet logits, device against CPU, short prompts and single-token steps, the tiny Qwen3.5-style models
 # (tests/test-tsr-gdn-logits.cpp, SW §7.10). The second model has the real models' S_v = 128.
 if (TARGET llama AND TARGET tsr_tiny_models AND TARGET ggml-tesseract)

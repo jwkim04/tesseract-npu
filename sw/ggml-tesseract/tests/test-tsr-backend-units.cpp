@@ -51,6 +51,7 @@
 #include "tsr-build.h"
 #include "tsr-kinds.h"
 #include "tsr-weights.h"
+#include "qsa-graph.h"
 #include "tsr/plan.hpp"
 #endif
 
@@ -62,6 +63,16 @@ static int g_fail = 0;
     do {                                                                         \
         if (!(cond)) {                                                           \
             fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+            g_fail++;                                                            \
+        }                                                                        \
+    } while (0)
+// with a message (printf format and arguments)
+#define CHECKM(cond, ...)                                                        \
+    do {                                                                         \
+        if (!(cond)) {                                                           \
+            fprintf(stderr, "%s:%d: CHECK failed: %s: ", __FILE__, __LINE__, #cond); \
+            fprintf(stderr, __VA_ARGS__);                                        \
+            fputc('\n', stderr);                                                 \
             g_fail++;                                                            \
         }                                                                        \
     } while (0)
@@ -1153,6 +1164,29 @@ struct fake_kv {
     }
 };
 
+// Qwen4's index cache (AT-23): E = 256 as ggml sees it, two planes of E = 128 per stream, RAW (V layout) then MEM (K layout)
+static void fake_kv_add_idx(fake_kv * kv, const char * name, uint32_t kv_size, uint64_t raw_off, uint64_t mem_off) {
+    tsr_kv_tensor & x = kv->t[name];
+    x.name = name;
+    x.shape.which = TSR_KV_K;
+    x.shape.E = 256;
+    x.shape.kv_size = kv_size;
+    x.shape.n_stream = 1;
+    x.shape.C = 4;
+    x.shape.LG = tsr_kv_lg_min(kv_size, 4);
+    x.shape.row_bytes = 272;
+    x.shape.idx = true;
+    for (int i = 0; i < 2; ++i) {
+        tsr_kv_plane p;
+        p.which = i == 0 ? TSR_KV_V : TSR_KV_K;
+        p.kv_size = kv_size;
+        p.geom = { 128, 4, x.shape.LG };
+        p.off = i == 0 ? raw_off : mem_off;
+        p.bytes = tsr_kv_plane_beats(&p.geom) * 64;
+        x.planes.push_back(p);
+    }
+}
+
 static tsr_build_env fake_env(fake_kv * kv, uint32_t t_max = 8) {
     tsr_build_env e;
     e.cfg = tsr::plan::U200_K4;
@@ -1177,6 +1211,7 @@ static tsr_build_env fake_env(fake_kv * kv, uint32_t t_max = 8) {
         const uint64_t rel = (uint64_t) ((const char *) t->data - (const char *) base->data);
         v->t = &it->second;
         v->plane = &it->second.planes[0];
+        v->mem = it->second.shape.idx ? &it->second.planes[1] : nullptr;
         v->stream = 0;
         v->cell0 = (uint32_t) (rel / it->second.shape.row_bytes);
         v->byte_in_row = (uint32_t) (rel % it->second.shape.row_bytes);
@@ -4672,6 +4707,229 @@ static void test_kinds_parse() {
     CHECK(!tsr_kinds_parse("?", &m, &why));          // kind_name of an undefined kind
     CHECK(!tsr_kinds_parse("all, -ROPE", &m, &why));  // no spaces
 }
+
+// ---- Qwen4's indexer as a group of the builder (SW-124 to SW-126) ----
+// every tensor of the graph gets a fake device address (views follow their base)
+static uint64_t g_place_next = 0x20000000ull;
+static void place_fake(const ggml_tensor * t) {
+    if (t == nullptr || t->data != nullptr) return;
+    ggml_tensor * m = const_cast<ggml_tensor *>(t);
+    if (t->view_src != nullptr) {
+        place_fake(t->view_src);
+        m->data = (char *) t->view_src->data + t->view_offs;
+        return;
+    }
+    m->data = fake_at(g_place_next);
+    g_place_next += (ggml_nbytes(t) + 4095) / 4096 * 4096 + 4096;
+}
+static void place_graph(const ggml_cgraph * g) {
+    for (int i = 0; i < g->n_nodes; ++i) {
+        for (const ggml_tensor * src : g->nodes[i]->src) place_fake(src);
+        place_fake(g->nodes[i]);
+    }
+}
+static const uint64_t QSA_AREA = 0x2f000000ull;       // the fake area of the indexer records, a window of channel 1
+
+static tsr_build_env qsa_env(fake_kv * kv, uint32_t t_max) {
+    tsr_build_env e = fake_env(kv, t_max);
+    e.qsa_area = [](uint32_t T, uint32_t n_kv, uint32_t n_pool, uint32_t n_new, bool full, tsr_qsa_areas * a) {
+        const tsr_qsa_layout L = tsr_qsa_layout_of(T, n_kv, n_pool, n_new, full);
+        const auto h = [](uint64_t o) { return tsr_dram_handle(1, QSA_AREA + o); };
+        *a = tsr_qsa_areas();
+        a->layout = L;
+        a->ch = 1;
+        a->pdesc = h(L.pdesc_off);
+        a->score = full ? h(L.score_off) : a->pdesc;
+        a->mask = full ? h(L.mask_off) : a->pdesc;
+        a->msum = full ? h(L.msum_off) : a->pdesc;
+        a->kidx = h(L.kidx_off);
+        a->newp = h(L.newp_off);
+        a->newpos = h(L.newpos_off);
+        a->pcells = full ? h(L.pcells_off) : a->kidx;
+        a->pidxs = full ? h(L.pidxs_off) : a->kidx;
+        a->kraw = h(L.kraw_off);
+        a->score_stride = L.score_stride;
+        a->mask_stride = L.mask_stride;
+        return true;
+    };
+    return e;
+}
+
+static void test_qwen4_qsa_group() {
+    namespace q = opl::qsas;
+    namespace ql = opl::qsel;
+    const uint64_t RAW = 0x30000000ull, MEM = 0x38000000ull;          // plane offsets (4 KiB aligned), channel bytes
+    fake_kv kv;
+    fake_kv_add_idx(&kv, "cache_idx_k_l3", 512, RAW, MEM);
+    const tsr_build_env env = qsa_env(&kv, 8);
+    // -- the full form: T = 3 <= T_MAX (8)
+    {
+        qsa_knobs k;                                            // T = 3, G = 4, n_new = 2, n_pool = 64, n_kv = 512, K = 4, IMROPE
+        qsa_built b = build_qsa_graph(k);
+        place_graph(b.g);
+        ggml_cgraph * g = b.g;
+        const tsr_fusion f = tsr_build_fusion(env, g);
+        CHECK(f.qsa_refused.empty() && f.qsas.size() == 1 && !f.qsas[0].pool_only);
+        if (f.qsas.size() == 1) {
+            const tsr_qsa_group & grp = f.qsas[0];
+            const int sel = b.i_sel;
+            CHECK(grp.head_sel == sel && g->nodes[grp.head_score]->op == GGML_OP_LIGHTNING_INDEXER);
+            CHECK(f.qsa_sel_of[sel] == 0 && f.qsa_score_of[grp.head_score] == 0 && f.qsa_gathers.empty());
+            // every other node of the region is a member of the head
+            size_t n_into = 0;
+            for (int m : grp.r.absorbed) {
+                if (m == sel || m == grp.head_score) continue;
+                CHECKM(f.into[m] == sel, "node %d (%s) is not folded into the selection", m, ggml_op_name(g->nodes[m]->op));
+                n_into++;
+            }
+            CHECKM(n_into + 2 == grp.r.absorbed.size() && n_into >= 20, "%zu members", n_into);
+            // the two records' words: the planes of the cache, the cells of the tokens, the areas
+            tsr_rec a, c;
+            std::string why;
+            CHECKM(tsr_lower_qsa(env, false, grp, &a, &c, &why), "%s", why.c_str());
+            const tsr_qsa_layout L = tsr_qsa_layout_of(3, 512, 64, 2, true);
+            CHECK(a.kind == opl::K_QSA_SCORE && c.kind == opl::K_QSA_SELECT);
+            CHECKM(a.args[q::RAW_PLANE] == (uint32_t) (RAW / 64) && a.args[q::MEM_PLANE] == (uint32_t) (MEM / 64), "planes %u %u", a.args[q::RAW_PLANE], a.args[q::MEM_PLANE]);
+            CHECK(a.args[q::T_HEADS] == (3u | 4u << 16) && a.args[q::N_NEW] == 2u && a.args[q::N_KV] == 512u && a.args[q::FLAGS] == 0u);
+            CHECK(a.args[q::SCORE] == tsr_dram_handle(1, QSA_AREA + L.score_off) && a.args[q::SCORE_STRIDE] == L.score_stride);
+            CHECK(c.args[ql::MASK] == tsr_dram_handle(1, QSA_AREA + L.mask_off) && c.args[ql::MASK_STRIDE] == L.mask_stride && c.args[ql::K] == 4u &&
+                  c.args[ql::N_POOL] == 64u && c.args[ql::T] == 3u);
+            // the records read the copies of the inputs and of the raw keys that the area holds, never the tensors themselves (ggml-alloc may reuse them)
+            CHECK(a.pre.size() == 2 && a.pre[0].src == tsr_dram_handle(1, QSA_AREA + L.kidx_off) && a.pre[1].src == tsr_dram_handle(1, QSA_AREA + L.pdesc_off) &&
+                  c.pre.size() == 1 && c.pre[0].src == a.pre[1].src);
+            CHECK(a.args[q::NEWP] == tsr_dram_handle(1, QSA_AREA + L.newp_off) && a.args[q::NEWPOS] == tsr_dram_handle(1, QSA_AREA + L.newpos_off));
+            CHECK(a.args[q::KRAW] == tsr_dram_handle(1, QSA_AREA + L.kraw_off) && a.args[q::KRAW_STRIDE] == 8u);
+            CHECK(c.args[ql::POOL_CELLS] == tsr_dram_handle(1, QSA_AREA + L.pcells_off) && c.args[ql::POOL_IDXS] == tsr_dram_handle(1, QSA_AREA + L.pidxs_off));
+            // the raw keys are copied into the area at the first absorbed node that reads them, by a CPY record
+            CHECK(grp.kraw_at >= 0 && f.qsa_kraw_of[grp.kraw_at] == 0 && g->nodes[grp.kraw_at]->op == GGML_OP_CONCAT);
+            tsr_rec kc;
+            CHECKM(tsr_lower_qsa_kraw(env, false, grp, &kc, &why), "%s", why.c_str());
+            CHECK(kc.kind == opl::K_CPY && kc.args[opl::cpy::DST] == a.args[q::KRAW] && kc.args[opl::cpy::ROWS] == 3u);
+            // the descriptor's inputs: the IMROPE positions of the new pools are checked (the device rotates with section 0)
+            const tsr_qsa_set set = tsr_qsa_set_of(grp.r, true);
+            CHECK(set.new_pool_pos == grp.r.new_pool_pos && set.new_pool_pos != nullptr && set.T == 3 && set.n_pool == 64 && set.n_new == 2 && set.K == 4);
+            // FLASH_ATTN's mask summary names the area: tsr_lower_fa reads it through env.fa_mask (the backend answers for a mask that
+            // views a TOP_K_MASK); here only that the selection's result is the layer's mask
+            CHECK(grp.r.sel->type == GGML_TYPE_F16 && grp.r.sel->ne[0] == 512 && grp.r.sel->ne[1] == 3);
+        }
+        // a NEOX rotation has no positions to check
+        qsa_knobs kn;
+        kn.rope_mode = GGML_ROPE_TYPE_NEOX;
+        qsa_built bn = build_qsa_graph(kn);
+        place_graph(bn.g);
+        const tsr_fusion fn = tsr_build_fusion(env, bn.g);
+        CHECK(fn.qsas.size() == 1 && tsr_qsa_set_of(fn.qsas[0].r, true).new_pool_pos == nullptr);
+        ggml_free(bn.ctx);
+        // no kinds: no group, and the stores are refused with the reason
+        tsr_build_env none = env;
+        none.kinds &= ~(1ull << opl::K_QSA_SCORE);
+        const tsr_fusion f0 = tsr_build_fusion(none, g);
+        CHECK(f0.qsas.empty() && f0.qsa_refused.empty());
+        ggml_free(b.ctx);
+    }
+    // -- the pool-only form: T = 16 > T_MAX (8). The graph the backend gets has the stores, the pooling and the gather of the pooled keys
+    {
+        qsa_knobs k;
+        k.T = 16;
+        qsa_built b = build_qsa_graph(k);
+        ggml_cgraph * g = ggml_new_graph(b.ctx);
+        // the nodes that the device keeps: everything up to and including the pooled store and the GET_ROWS of the pooled keys
+        for (int i = 0; i < b.g->n_nodes; ++i) {
+            const ggml_tensor * n = b.g->nodes[i];
+            if (n->op == GGML_OP_LIGHTNING_INDEXER || n->op == GGML_OP_TOP_K || n->op == GGML_OP_TOP_K_MASK || n->op == GGML_OP_FILL) continue;
+            ggml_build_forward_expand(g, b.g->nodes[i]);
+        }
+        place_graph(g);
+        const tsr_fusion f = tsr_build_fusion(env, g);
+        CHECKM(f.qsa_refused.empty() && f.qsas.size() == 1 && f.qsas[0].pool_only, "pool-only group (%zu groups, %zu refused)", f.qsas.size(), f.qsa_refused.size());
+        CHECK(f.qsa_gathers.size() == 1 && g->nodes[f.qsa_gathers[0]]->op == GGML_OP_GET_ROWS && g->nodes[f.qsa_gathers[0]]->src[0]->view_offs == 136);
+        if (f.qsas.size() == 1) {
+            tsr_rec a, c;
+            std::string why;
+            CHECKM(tsr_lower_qsa(env, false, f.qsas[0], &a, &c, &why), "%s", why.c_str());
+            CHECK(a.kind == opl::K_QSA_SCORE && (a.args[q::FLAGS] & q::FLAG_POOL_ONLY) != 0 && a.args[q::T_HEADS] == (16u | 1u << 16) && c.kind == 0);
+            CHECKM(a.pre.size() == 2 && a.pre[1].bytes == 4u * opl::PDESC_HDR_WORDS, "the descriptor entry is the header (%u bytes)", a.pre.size() == 2 ? a.pre[1].bytes : 0u);
+        }
+        ggml_free(b.ctx);
+    }
+    // -- supports_op: the probe of patch 0003 and the nodes of the layer
+    {
+        qsa_knobs k;
+        k.T = 3;
+        qsa_built b = build_qsa_graph(k);
+        place_graph(b.g);
+        std::string why;
+        const auto find = [&](ggml_op op, int offs) -> const ggml_tensor * {
+            for (int i = 0; i < b.g->n_nodes; ++i) {
+                if (b.g->nodes[i]->op == op && (offs < 0 || (int) b.g->nodes[i]->view_offs == offs)) return b.g->nodes[i];
+            }
+            return nullptr;
+        };
+        const ggml_tensor * pooled_store = find(GGML_OP_SET_ROWS, 136), * raw_store = find(GGML_OP_SET_ROWS, 0), * li = find(GGML_OP_LIGHTNING_INDEXER, -1);
+        const ggml_tensor * sel = find(GGML_OP_TOP_K_MASK, -1), * top_k = find(GGML_OP_TOP_K, -1);
+        CHECK(pooled_store && raw_store && li && sel && top_k);
+        for (const ggml_tensor * n : { pooled_store, raw_store, li, sel, top_k }) {
+            CHECKM(tsr_build_supports(env, n, &why), "%s %s: %s", ggml_op_name(n->op), n->name, why.c_str());
+        }
+        // the ROPE of the pooled key (positions kpool_new_pool_pos) and the gathers of the cache
+        int n_rope = 0, n_get = 0;
+        for (int i = 0; i < b.g->n_nodes; ++i) {
+            const ggml_tensor * n = b.g->nodes[i];
+            if (n->op == GGML_OP_ROPE && strstr(n->src[1]->name, "new_pool_pos") != nullptr) {
+                n_rope++;
+                CHECKM(tsr_build_supports(env, n, &why), "ROPE of the pooled key: %s", why.c_str());
+            }
+            if (n->op == GGML_OP_GET_ROWS) {
+                n_get++;
+                CHECKM(tsr_build_supports(env, n, &why), "GET_ROWS of the cache: %s", why.c_str());
+            }
+        }
+        CHECK(n_rope == 1 && n_get == 2);
+        // without QSA_SCORE (TSR_KINDS) or QSA_SELECT: the probe's answer and every node say no
+        tsr_build_env none = env;
+        none.kinds &= ~(1ull << opl::K_QSA_SCORE);
+        for (const ggml_tensor * n : { pooled_store, raw_store, li, sel, top_k }) {
+            CHECKM(!tsr_build_supports(none, n, &why), "%s without QSA_SCORE", ggml_op_name(n->op));
+        }
+        CHECK(why.find("QSA") != std::string::npos);
+        // the score, the top-k and the selection stay on the CPU above T_MAX tokens; the stores and the gathers do not
+        const tsr_build_env small = qsa_env(&kv, 2);
+        for (const ggml_tensor * n : { li, sel, top_k }) {
+            CHECKM(!tsr_build_supports(small, n, &why) && why.find("T_MAX") != std::string::npos, "%s above T_MAX: %s", ggml_op_name(n->op), why.c_str());
+        }
+        CHECK(tsr_build_supports(small, pooled_store, &why) && tsr_build_supports(small, raw_store, &why));
+        // a context whose worst shape the planners refuse (below)
+        ggml_free(b.ctx);
+        qsa_knobs big;
+        big.kv_size = 1 << 21;                      // more cells than the planes' geometry (2^20 at most) takes
+        big.n_kv = 512;
+        qsa_built bb = build_qsa_graph(big);
+        place_graph(bb.g);
+        fake_kv kv2;
+        fake_kv_add_idx(&kv2, "cache_idx_k_l3", 1 << 21, RAW, MEM);
+        for (int i = 0; i < bb.g->n_nodes; ++i) {
+            if (bb.g->nodes[i]->op == GGML_OP_SET_ROWS && bb.g->nodes[i]->view_offs == 136) {
+                CHECKM(!tsr_build_supports(qsa_env(&kv2, 8), bb.g->nodes[i], &why), "a cache of 2^21 cells");
+            }
+        }
+        ggml_free(bb.ctx);
+    }
+    // -- FILL of an F16 tensor of zeros is a FILL record of zero words (the keep value of the top-k mask)
+    {
+        gctx g;
+        ggml_tensor * keep = ggml_fill(g.ctx, ggml_new_tensor_1d(g.ctx, GGML_TYPE_F16, 512), 0.0f);
+        keep->data = fake_at(0x1000);
+        tsr_rec r;
+        std::string why;
+        fake_kv none_kv;
+        CHECKM(tsr_lower_m7(fake_env(&none_kv), false, keep, nullptr, &r, &why), "%s", why.c_str());
+        CHECKM(r.kind == opl::K_FILL && r.args[opl::fill::N] == 512u / 2u && r.args[opl::fill::VALUE] == 0u, "n %u", r.args[opl::fill::N]);
+        ggml_tensor * one = ggml_fill(g.ctx, ggml_new_tensor_1d(g.ctx, GGML_TYPE_F16, 512), 1.0f);
+        one->data = fake_at(0x3000);
+        CHECKM(!tsr_lower_m7(fake_env(&none_kv), false, one, nullptr, &r, &why), "an F16 FILL of another value stays on the CPU");
+    }
+}
+
 #endif   // TSR_UNITS_BUILD
 
 int main() {
@@ -4712,6 +4970,7 @@ int main() {
     test_encoders_agree();
     test_qwen4_hc_groups();
     test_qwen4_ple_group();
+    test_qwen4_qsa_group();
     test_kinds_parse();
 #else
     printf("test-tsr-backend-units: built without ggml: the M7 builder's ggml tests are skipped\n");

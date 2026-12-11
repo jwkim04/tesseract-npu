@@ -58,8 +58,14 @@ that `SET_ROWS` for each indexer layer in a buffer of no bytes of the layer's de
 (`ggml_backend_dev_supports_op`, as `weight_buft_supported` does for a weight). The cache goes to the device if every layer's
 device says yes, else to host memory, and the CPU runs the indexer. The second hunk is in `llama_context::resolve_fused_ops`. The
 fused top-k mask node is one node on the CPU, where the unfused chain is about 22 nodes that the scheduler would scatter over both
-devices, so a fused top-k mask on the CPU device is not a mismatch with the layer's device. [SW](design/06-software-verification.md)
-SW-121 gives the decision.
+devices, so a fused top-k mask on the CPU device is not a mismatch with the layer's device. The backend says yes to the probe
+when QSA_SCORE and QSA_SELECT are in the image and enabled (`TSR_KINDS`) and the worst shapes of the context plan, and then runs the indexer
+as records. [SW](design/06-software-verification.md) SW-121 gives the decision.
+
+`0004-qwen4-kpool-input-names.patch` touches `src/models/qwen4exp.cpp`. `build_inp_kpool` creates the inputs of the k-pool indexer
+(`pool_cells`, `pool_idxs`, `pool_mask`, `tail_idxs`, `new_pool_idxs`, `new_pool_rep` and `new_pool_pos`) without names. The patch names them
+`kpool_<input>`. The backend recognizes the positions of the pooled key's rotation by the name `kpool_new_pool_pos` (a scheduler's copy of the
+input carries it after `#`). No value that llama.cpp computes changes. [SW](design/06-software-verification.md) SW-126 gives the decision.
 
 As a CMake subproject llama.cpp defaults `LLAMA_BUILD_COMMON`, `_TESTS`, `_TOOLS` and `_SERVER` to OFF
 (`CMakeLists.txt:129-135`). The Tesseract top-level CMakeLists turns them on. `llama-cli` links the server

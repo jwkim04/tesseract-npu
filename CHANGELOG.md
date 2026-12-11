@@ -6,6 +6,89 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versioning i
 
 ## [Unreleased]
 
+The op list has 29 kinds (kind table signature 0xd508), five more than in 1.8.0. The Basis ABI and every other kind revision are unchanged.
+
+### Added
+
+- The op list kinds HC_MIX (0x23), HC_POST (0x24) and PLE_GATE (0x27), each at kind revision 1, for the hyper-connection
+  mixer, the hyper-connection combine and the per-layer-embedding gate of Qwen4 (llama.cpp `qwen4exp`). Each replaces a
+  chain of 8 to 13 records. HC_MIX has the FULL form (one token: the grouped norm, the two weight products, the SiLU, the
+  sigmoid gate and the sum over the streams, with the inject words written for the combine), the HEAD form (the final
+  mixer) and the PRE_ONLY form (the `DSV4_HC_PRE` node alone). HC_POST adds the block output to every stream, scaled by
+  2 sigmoid(inject), or by given weights. PLE_GATE turns the stream dot product into a gate by a signed square root and a
+  sigmoid and multiplies the value by it. They use existing tile ops only. `tsr_k_hc_mix`, `tsr_k_hc_post` and
+  `tsr_k_ple_gate` in `tsr-kinds` encode them without ggml; the planners are in `tsr/plan_hc.hpp` and the references
+  in `sw/ctrl/ref/hc_ref.cpp`. SW §7.2, §7.5, §7.12, SW-122 and SW-123.
+- The op list kinds QSA_SCORE (0x25) and QSA_SELECT (0x26), at kind revision 1, for the sparse-attention layers of Qwen4.
+  A layer keeps its index cache `cache_idx_k_l<n>` (E = 256: the raw key | the pooled key) as two device planes of
+  E = 128: RAW (V layout) and MEM (K layout, with the pooled key at all four member cells of its pool). QSA_SCORE stores
+  the raw keys of the new tokens, pools the new blocks of four cells (the mean of the four dequantized raw keys, RMS norm,
+  NEOX rotation, quantization), stores the pooled key at the four member cells, and scores each query row against MEM
+  (the sum over the heads of max(q.k, 0) times the head weight, with the maximum of every 16-cell group). QSA_SELECT keeps
+  every visible pool when there are at most K of them and else the K best by score, ties to the smaller pool, and writes
+  the f32 mask FLASH_ATTN reads (+0 at the kept pools and the tail cells, -inf elsewhere). A NaN score is never kept. A
+  row of pools that are consecutive cells (a single sequence) takes a linear path; any other layout takes the pool lists.
+  The two kinds have planners (`plan_qsa.hpp`), references (`qsa_ref.cpp`, also in `opl_exec`), encoders (`tsr_k_qsa_score`,
+  `tsr_k_qsa_select`), hazard ranges, and a descriptor producer for the host (`tsr_qsa_build`: the pool descriptor and the
+  FLASH_ATTN mask summary from llama.cpp's pool inputs). The index cache converts per half in `tsr-kvbuf` (the raw half is
+  byte-identical to the CPU's, the pooled half is not at the non-representative cells of a pool, AT-23). With
+  `FLAG_POOL_ONLY` or `FLAG_SKIP_SCORE` QSA_SCORE does not read its descriptor and the preload entry is the header. SW §7.2, §7.5,
+  SW-124 to SW-126. The profile report, the trace tool and the version check know the two kinds.
+- The ggml backend runs Qwen4's three chains as one record each: the mixer at the `DSV4_HC_PRE` node of a one-token graph, the
+  combine at the `DSV4_HC_POST` node (decode only: the weights of a prefill ubatch are not whole lines), and the gate chain at its
+  last MUL. `DSV4_HC_PRE` alone is a PRE_ONLY record at any token count, and `DSV4_HC_POST` with given weights a POST record. The
+  nodes of the gate chain that no record of their own runs (SUM_ROWS, ABS, SGN, CLAMP, SQRT and the rest) are accepted by their
+  producers, only when the product is that of the two grouped norms of `build_ple`, and run only as part of the group. The combine
+  of more than one token stays on the CPU, so with `-np` of 2 or more llama.cpp turns the fused combine off for the whole context.
+- The ggml backend runs the indexer of a sparse-attention layer on the device (SW §7.13). A ubatch of at most T_MAX tokens is two
+  records: QSA_SCORE at the `LIGHTNING_INDEXER` node, QSA_SELECT at the `TOP_K_MASK` node, and the `FLASH_ATTN` of the layer reads
+  the mask summary of the layer's descriptor. A longer ubatch is one QSA_SCORE record for the stores and the pooling, and the CPU runs
+  the score and the selection on pooled keys that the host gathers from the cache after the launch. The backend makes the descriptor and
+  the mask summary of each ubatch from llama.cpp's inputs before the launch, into one device area that the layers share (with copies of the
+  inputs the records read and of the raw keys, whose memory ggml-alloc may reuse before the records run), and stops with
+  the cause when it cannot take a ubatch. With `TSR_KINDS=all,-QSA_SCORE` the cache stays in host memory and the CPU runs the indexer.
+  A Qwen4 decode token is one launch on the tiny models (it was 7 with the indexer and the PLE gate on the CPU). SW-124 to SW-126.
+- Patch `third_party/patches/0004-qwen4-kpool-input-names.patch` names the inputs of the k-pool indexer. The backend finds the
+  positions of the pooled key's rotation by the name. No value that llama.cpp computes changes. SW-126.
+- Patch `third_party/patches/0003-qwen4-host-indexer.patch`. The indexer cache of a k-pool model stays in host memory unless
+  the layer's device can scatter the pooled keys into the second half of a cache row (the backend says yes when QSA_SCORE and
+  QSA_SELECT are enabled and the worst shapes of the context plan), and llama.cpp keeps the fused top-k mask on the CPU when
+  the device has no kernel for it, so a context of more sequences than T_MAX keeps its fused flag. SW-121.
+- The backend lowers `REPEAT` of `[n, 1, T]` to `[n, hc, T]` (n a multiple of 16, hc from 2 to 16) as hc `CPY` records,
+  one per stream. The hyper-connection layers of Qwen4 use it for the combine of the residual streams and for the
+  first residual. The `REPEAT` of a per-expert scale in a MoE layer is the other shape and is unchanged. SW-118.
+- The backend lowers `FLASH_ATTN_EXT` with `n_kv_max` set, which it ignores (the hint bounds the finite entries of a
+  mask row, and the record attends over the whole mask), and accepts a mask that is a `RESHAPE` of an F16 tensor
+  (Qwen4's sparse attention). The scheduler gives the device a copy of the view, which carries its name, so the mask
+  summary is made as for any other mask. SW-119 and AT-24.
+- The PLE convolution of Qwen4 (4 taps at a dilation of 3 over a history of 9 columns: `CONCAT`, `IM2COL`, `MUL_MAT`
+  with `ple_conv1d` of `[4, 1, C]`, `PERMUTE`, `CONT`, `SILU` and the store of the history) runs as one `SSM_CONV` record
+  of d_conv 10 whose taps are the weight's at columns 0, 3, 6 and 9 and zero elsewhere. The weight (F32 or BF16) is
+  stored as the kernel's tap rows and read back as it was written. When the result's tensor lies over the window that
+  the record reads, which ggml-alloc has already freed, the record writes into the device scratch and a `CPY` moves
+  the rows. `TSR_PLE_CONV_HOP=1` takes that form always. SW-120.
+- The tiny Qwen4 models run on the simulator in full mode (ctests `ggml_tesseract_graph_qwen4_tiny`, `_wide` and
+  `_q4km`): a decode token is one launch. Tesseract Pivot costs the score of the indexer as an attention unit and its
+  selection as a BLOCK unit (PV-19, PV-20).
+
+### Changed
+
+- A float weight of two dimensions with fewer than 16 rows stays raw in device memory instead of becoming a Q8_0
+  matrix. The grouped-norm gammas of Qwen4 (`[n_embd, 4]`) are such weights: the `MUL` by them runs on the device and
+  reads them as written. No weight of the other supported models has this shape. SW-117.
+- The `SSM_CONV` record takes d_conv up to 10 (it was 8), and the planner bounds the token count by the record's own
+  d_conv. The taps detection, the loader's probe, the conv window and the replay window accept d_conv 9 and 10 too. The
+  state `CPY` of a conv group is accepted only when its `CONCAT` is the window of a group the device runs (a recurrent
+  cache, d_conv and C in range) and not before. SW-120.
+- `FILL` also takes an F16 tensor of zeros (the keep value of the top-k mask), as words of zeros.
+
+### Known limits
+
+- Qwen4: with the indexer on the device, a ubatch must have at most 2,040 tokens (the cell indices of the stores are a preload entry).
+  The hyper-connection mixer and combine run as one record only for one token; a prefill ubatch runs them as records of the existing kinds
+  and on the CPU where they break the 64-byte rule. A ubatch that the descriptor cannot express (a row of the pool mask that is not one run, a
+  tail cell after a missing one, an image position in an IMROPE model) stops the backend; run with `TSR_KINDS=all,-QSA_SCORE` then. The score and the selection of a ubatch of more than T_MAX tokens run on the CPU.
+
 ## [1.8.0] - 2026-12-11
 
 Basis ABI 1. Targets Tesseract Core capability 1.0. The op list has 24 kinds (kind table signature 0xb995), one more

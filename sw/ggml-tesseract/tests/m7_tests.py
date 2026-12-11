@@ -477,6 +477,25 @@ def cmd_knob(a: argparse.Namespace) -> int:
             fails.append(f"the run with {' '.join(a.env)} has no log line matching /{a.expect_log}/")
         if n_def != 0:
             fails.append(f"the default run has {n_def} log lines matching /{a.expect_log}/")
+    if a.close_kl > 0.0:
+        # not bit for bit: the knob moves work to the CPU, whose libm and summation order differ (the kinds' own corners); the logits agree at the
+        # level of klcheck's criterion, the mean KL against the default run and its top-1 agreement
+        rc = run([kl, "compare", "--ref", str(out / "default.klc"), "--dev", str(out / "knob.klc"), "--min-kl", str(a.close_kl),
+                  "--min-top1", str(a.close_top1), "-q"])
+        if rc != 0:
+            fails.append(f"the logits with {' '.join(a.env)} differ from the default's by more than a mean KL of {a.close_kl} or a top-1 of {a.close_top1}")
+        for f in fails:
+            print(f"m7_tests: FAIL: {f}")
+        print(f"m7_tests: {'FAIL' if fails else 'PASS'}: logits {'close' if rc == 0 else 'DIFFER'} with {' '.join(a.env)} (files in {out})")
+        return 1 if fails else 0
+    if a.expect_log_default:
+        rx = re.compile(a.expect_log_default)
+        n_def = sum(1 for l in logs["default"] if rx.search(l))
+        n_knob = sum(1 for l in logs["knob"] if rx.search(l))
+        if n_def == 0:
+            fails.append(f"the default run has no log line matching /{a.expect_log_default}/")
+        if n_knob != 0:
+            fails.append(f"the run with {' '.join(a.env)} has {n_knob} log lines matching /{a.expect_log_default}/")
     rc = run([kl, "compare", "--ref", str(out / "default.klc"), "--dev", str(out / "knob.klc"), "--expect-identical", "-q"])
     if rc != 0:
         fails.append(f"the logits with {' '.join(a.env)} differ from the default's")
@@ -883,6 +902,10 @@ def main() -> int:
     kb.add_argument("--out-dir", required=True)
     kb.add_argument("--device", default="sim")
     kb.add_argument("--env", action="append", required=True, metavar="NAME=VALUE", help="the environment of the second run (repeatable)")
+    kb.add_argument("--expect-log-default", default="", help="a regex of a TSR_DEBUG line that only the default run may have (the knob turns that work off)")
+    kb.add_argument("--close-kl", type=float, default=0.0, metavar="KL",
+                    help="do not ask for bit identity: the mean KL of the second run against the first must be at most KL")
+    kb.add_argument("--close-top1", type=float, default=0.9, metavar="F", help="with --close-kl: the top-1 agreement at least F")
     kb.add_argument("--expect-log", default="", help="a regex of a TSR_DEBUG line that only the second run may have")
     kb.add_argument("--n-prompts", type=int, default=2)
     kb.add_argument("-n", "--n-gen", type=int, default=9)

@@ -1773,6 +1773,103 @@ static void test_ple_group() {
     CHECK(tsr_pivot_check_order(orig, u, order, &why));
 }
 
+// The indexer of a sparse-attention layer (SW-125, SW-126, PV-19, PV-20): llama.cpp's build_qsa_sel in its node order, then the layer's projections
+// wq, wk and wv, which in the pinned graph come after the indexer. The score is an attention unit and the selection a BLOCK unit, so the search puts
+// the projections between them: QSA_SCORE, the projections, QSA_SELECT. The region's other nodes cost nothing, the order is valid, and the matcher
+// takes the region of the permuted graph again.
+struct qsa_layer {
+    ggml_context * ctx = nullptr;
+    ggml_cgraph * gf = nullptr;
+    ggml_tensor *li = nullptr, *sel = nullptr, *top_k = nullptr, *mm_q = nullptr, *mm_k = nullptr, *mm_v = nullptr;
+    ~qsa_layer() { if (ctx != nullptr) ggml_free(ctx); }
+};
+static void build_qsa_layer(qsa_layer & b, int64_t T) {
+    ggml_init_params ip = { 64u << 20, nullptr, true };
+    b.ctx = ggml_init(ip);
+    ggml_context * c = b.ctx;
+    const int64_t D = 128, G = 4, n_new = 1, n_pool = 64, n_kv = 512, kv_size = 512, K = 4;
+    ggml_tensor * cur = ggml_new_tensor_2d(c, GGML_TYPE_F32, 2048, T);
+    ggml_tensor * wk_i = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, 2048, D), * wq_i = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, 2048, D * G);
+    ggml_tensor * cache = ggml_new_tensor_3d(c, GGML_TYPE_Q8_0, 256, kv_size, 1);
+    ggml_set_name(cache, "cache_idx_k_l3");
+    ggml_tensor * k_idxs = ggml_new_tensor_1d(c, GGML_TYPE_I64, T), * pool_cells = ggml_new_tensor_1d(c, GGML_TYPE_I32, n_pool);
+    ggml_tensor * pool_idxs = ggml_new_tensor_2d(c, GGML_TYPE_I32, 4, n_pool), * pool_mask = ggml_new_tensor_2d(c, GGML_TYPE_F16, n_pool, T);
+    ggml_tensor * tail_idxs = ggml_new_tensor_2d(c, GGML_TYPE_I32, 3, T), * new_idxs = ggml_new_tensor_2d(c, GGML_TYPE_I32, 4, n_new);
+    ggml_tensor * new_flat = ggml_reshape_1d(c, new_idxs, 4 * n_new), * new_rep = ggml_new_tensor_1d(c, GGML_TYPE_I64, n_new);
+    ggml_tensor * new_pos = ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * n_new), * inp_pos = ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * T);
+    ggml_tensor * knorm = ggml_new_tensor_1d(c, GGML_TYPE_F32, D), * qnorm = ggml_new_tensor_1d(c, GGML_TYPE_F32, D);
+    ggml_set_name(inp_pos, "inp_pos");
+    const int sections[4] = { 11, 11, 10, 0 };
+    ggml_tensor * k_raw = ggml_mul_mat(c, wk_i, cur);
+    ggml_tensor * packed = ggml_reshape_3d(c, ggml_concat(c, k_raw, ggml_fill(c, ggml_new_tensor_2d(c, GGML_TYPE_F32, D, T), 0.0f), 0), 2 * D, 1, T);
+    ggml_tensor * cpy = ggml_set_rows(c, ggml_view_2d(c, cache, 256, kv_size, cache->nb[1], 0), ggml_reshape_2d(c, packed, 256, T), k_idxs);
+    ggml_tensor * key_gate = ggml_view_2d(c, cache, D, kv_size, cache->nb[1], 0);
+    ggml_tensor * pooled_v = ggml_view_2d(c, cache, D, kv_size, cache->nb[1], ggml_row_size(cache->type, D));
+    ggml_tensor * rows = ggml_reshape_3d(c, ggml_get_rows(c, key_gate, new_flat), D, 4, n_new);
+    ggml_tensor * pooled_new = nullptr;
+    for (int64_t i = 0; i < 4; ++i) {
+        ggml_tensor * slice = ggml_view_2d(c, rows, D, n_new, rows->nb[2], i * rows->nb[1]);
+        pooled_new = pooled_new ? ggml_add(c, pooled_new, slice) : ggml_cont(c, slice);
+    }
+    pooled_new = ggml_mul(c, ggml_rms_norm(c, ggml_scale(c, pooled_new, 0.25f), 1e-6f), knorm);
+    pooled_new = ggml_reshape_3d(c, pooled_new, D, 1, n_new);
+    pooled_new = ggml_rope_multi(c, pooled_new, new_pos, nullptr, 64, const_cast<int *>(sections), GGML_ROPE_TYPE_IMROPE, 4096, 1.0e7f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    ggml_tensor * scat = ggml_set_rows(c, pooled_v, ggml_reshape_2d(c, pooled_new, D, n_new), new_rep);
+    ggml_tensor * pooled = ggml_reshape_3d(c, ggml_get_rows(c, pooled_v, pool_cells), D, 1, n_pool);
+    ggml_tensor * q = ggml_reshape_3d(c, ggml_mul_mat(c, wq_i, cur), D, G, T);
+    q = ggml_mul(c, ggml_rms_norm(c, q, 1e-6f), qnorm);
+    q = ggml_rope_multi(c, q, inp_pos, nullptr, 64, const_cast<int *>(sections), GGML_ROPE_TYPE_IMROPE, 4096, 1.0e7f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    ggml_tensor * weights = ggml_fill(c, ggml_new_tensor_2d(c, GGML_TYPE_F32, G, T), 1.0f / sqrtf(128.0f));
+    b.li = ggml_lightning_indexer(c, q, pooled, weights, pool_mask);
+    b.top_k = ggml_top_k(c, b.li, (int) K);
+    b.sel = ggml_top_k_mask(c, ggml_fill(c, ggml_new_tensor_1d(c, GGML_TYPE_F16, n_kv), 0.0f), b.top_k, b.li, pool_idxs, tail_idxs);
+    // the layer's projections: Q (and its gate), K and V, built after the indexer in the pinned graph
+    ggml_tensor * wq = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, 2048, 4096), * wk = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, 2048, 512);
+    ggml_tensor * wv = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, 2048, 512);
+    b.mm_q = ggml_mul_mat(c, wq, cur);
+    b.mm_k = ggml_mul_mat(c, wk, cur);
+    b.mm_v = ggml_mul_mat(c, wv, cur);
+    ggml_tensor * use = ggml_add(c, ggml_add(c, ggml_sum(c, b.mm_q), ggml_sum(c, b.mm_k)), ggml_sum(c, b.mm_v));
+    b.gf = ggml_new_graph(c);
+    ggml_build_forward_expand(b.gf, cpy);
+    ggml_build_forward_expand(b.gf, scat);
+    ggml_build_forward_expand(b.gf, b.sel);
+    ggml_build_forward_expand(b.gf, use);
+}
+
+static void test_qsa_layer(int64_t T) {
+    qsa_layer b;
+    build_qsa_layer(b, T);
+    const std::vector<ggml_tensor *> orig = nodes_of(b.gf);
+    CHECK(node_index(b.gf, b.sel) < node_index(b.gf, b.mm_q) && node_index(b.gf, b.li) < node_index(b.gf, b.sel));      // the pinned order
+    tsr_pivot_report rep;
+    tsr_pivot_optimize(b.gf, card_dev(), tsr_pivot_params(), &rep);
+    CHECK(rep.ran && rep.applied && !rep.refused);
+    if (g_verbose) { print_moves(rep); print_order(b.gf); }
+    const ggml_cgraph * cg = b.gf;
+    // the units: the score is an attention unit, the selection a BLOCK unit, the region's other nodes cost nothing
+    const tsr_pivot_unit & us = rep.graph.units[(size_t) unit_of(rep.graph, orig, b.li)];
+    const tsr_pivot_unit & ub = rep.graph.units[(size_t) unit_of(rep.graph, orig, b.sel)];
+    CHECK(us.cls == TSR_PIVOT_ATTN && us.mvm == tsr_pivot_costs::QSA_SCORE_MVM);
+    CHECK(ub.cls == TSR_PIVOT_BLOCK && ub.body == tsr_pivot_costs::QSA_SELECT_BODY);
+    const tsr_pivot_unit & ut = rep.graph.units[(size_t) unit_of(rep.graph, orig, b.top_k)];
+    CHECK(ut.cls == TSR_PIVOT_GLUE && ut.body == 0);                                                                       // the top-k runs in QSA_SELECT
+    // PV-20: QSA_SCORE, then the projections (their BEGINs), then QSA_SELECT. The search hoists the projections that gain: the Q product, the
+    // longest stream, always, and at least one more
+    int between = 0;
+    for (const ggml_tensor * mm : { b.mm_q, b.mm_k, b.mm_v }) {
+        between += node_index(cg, b.li) < node_index(cg, mm) && node_index(cg, mm) < node_index(cg, b.sel) ? 1 : 0;
+    }
+    CHECK(node_index(cg, b.li) < node_index(cg, b.mm_q) && node_index(cg, b.mm_q) < node_index(cg, b.sel));
+    CHECK(between >= 2);
+    CHECK(tsr_pivot_check_order(orig, rep.graph, rep.node_order));
+    // the permuted graph still has its region
+    int i_sel = node_index(cg, b.sel);
+    tsr_qsa_region r;
+    std::string why;
+    CHECK(tsr_qsa_match(b.gf, i_sel, &r, &why));
+}
+
 int main(int argc, char ** argv) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-v") == 0) g_verbose = true;
@@ -1785,6 +1882,8 @@ int main(int argc, char ** argv) {
     test_moves_gemma(64);
     test_moves_qwen(1);
     test_moves_qwen(64);
+    test_qsa_layer(1);
+    test_qsa_layer(4);
     for (bool snap : { false, true }) {
         test_replay_layer(1, false, snap);
         test_replay_layer(2, true, snap);

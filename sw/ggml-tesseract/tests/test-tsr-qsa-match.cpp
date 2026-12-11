@@ -27,95 +27,10 @@ static int g_fail = 0;
         }                                                                                          \
     } while (0)
 
-struct knobs {
-    int64_t T = 3, G = 4, n_new = 2, n_pool = 64, n_kv = 512, kv_size = 512, K = 4;
-    float zero = 0.0f, quarter = 0.25f, w = 1.0f / sqrtf(128.0f), keep = 0.0f;
-    const char * cache_name = "cache_idx_k_l3";
-    bool extra_consumer = false;
-    int rope_mode = GGML_ROPE_TYPE_IMROPE;
-    float ext_factor = 0.0f;           // YaRN: the pooled key's rotation
-    bool freq_factors = false;         // a frequency factor tensor on the pooled key's rotation
-    bool bad_stride = false;           // the member slices with the stride of a row instead of the stride of a pool
-    ggml_type mask_type = GGML_TYPE_F16;
-};
+#include "qsa-graph.h"
 
-struct built {
-    ggml_context * ctx = nullptr;
-    ggml_cgraph * g = nullptr;
-    int i_sel = -1;
-};
-
-static built build(const knobs & k) {
-    built b;
-    ggml_init_params ip = { 64u << 20, nullptr, true };
-    b.ctx = ggml_init(ip);
-    ggml_context * c = b.ctx;
-    const int64_t D = 128, T = k.T;
-    ggml_tensor * cur = ggml_new_tensor_2d(c, GGML_TYPE_F32, 2048, T);
-    ggml_tensor * wk = ggml_new_tensor_2d(c, GGML_TYPE_F32, 2048, D), * wq = ggml_new_tensor_2d(c, GGML_TYPE_F32, 2048, D * k.G);
-    ggml_tensor * cache = ggml_new_tensor_3d(c, GGML_TYPE_Q8_0, 256, k.kv_size, 1);
-    ggml_set_name(cache, k.cache_name);
-    ggml_tensor * k_idxs = ggml_new_tensor_1d(c, GGML_TYPE_I64, T);
-    ggml_tensor * pool_cells = ggml_new_tensor_1d(c, GGML_TYPE_I32, k.n_pool);
-    ggml_tensor * pool_idxs = ggml_new_tensor_2d(c, GGML_TYPE_I32, 4, k.n_pool);
-    ggml_tensor * pool_mask = ggml_new_tensor_2d(c, GGML_TYPE_F16, k.n_pool, T);
-    ggml_tensor * tail_idxs = ggml_new_tensor_2d(c, GGML_TYPE_I32, 3, T);
-    ggml_tensor * new_idxs = ggml_new_tensor_2d(c, GGML_TYPE_I32, 4, k.n_new);
-    ggml_tensor * new_flat = ggml_reshape_1d(c, new_idxs, 4 * k.n_new);
-    ggml_tensor * new_rep = ggml_new_tensor_1d(c, GGML_TYPE_I64, k.n_new);
-    const int pm = k.rope_mode == GGML_ROPE_TYPE_IMROPE ? 4 : 1;
-    ggml_tensor * new_pos = ggml_new_tensor_1d(c, GGML_TYPE_I32, pm * k.n_new);
-    ggml_tensor * inp_pos = ggml_new_tensor_1d(c, GGML_TYPE_I32, pm * T);
-    ggml_tensor * knorm = ggml_new_tensor_1d(c, GGML_TYPE_F32, D), * qnorm = ggml_new_tensor_1d(c, GGML_TYPE_F32, D);
-    ggml_set_name(inp_pos, "inp_pos");
-    const int sections[4] = { 11, 11, 10, 0 };
-
-    ggml_tensor * k_raw = ggml_mul_mat(c, wk, cur);
-    ggml_tensor * pzero = ggml_fill(c, ggml_new_tensor_2d(c, GGML_TYPE_F32, D, T), k.zero);
-    ggml_tensor * packed = ggml_reshape_3d(c, ggml_concat(c, k_raw, pzero, 0), 2 * D, 1, T);
-    ggml_tensor * k_view = ggml_view_2d(c, cache, 256, k.kv_size, cache->nb[1], 0);
-    ggml_tensor * cpy = ggml_set_rows(c, k_view, ggml_reshape_2d(c, packed, 256, T), k_idxs);
-    // kpool_access
-    ggml_tensor * key_gate = ggml_view_2d(c, cache, D, k.kv_size, cache->nb[1], 0);
-    ggml_tensor * pooled_v = ggml_view_2d(c, cache, D, k.kv_size, cache->nb[1], ggml_row_size(cache->type, D));
-    ggml_tensor * rows = ggml_get_rows(c, key_gate, new_flat);
-    rows = ggml_reshape_3d(c, rows, D, 4, k.n_new);
-    ggml_tensor * pooled_new = nullptr;
-    for (int64_t i = 0; i < 4; ++i) {
-        ggml_tensor * slice = ggml_view_2d(c, rows, D, k.n_new, k.bad_stride ? rows->nb[1] : rows->nb[2], i * rows->nb[1]);
-        pooled_new = pooled_new ? ggml_add(c, pooled_new, slice) : ggml_cont(c, slice);
-    }
-    pooled_new = ggml_scale(c, pooled_new, k.quarter);
-    ggml_tensor * extra = k.extra_consumer ? ggml_sqr(c, pooled_new) : nullptr;
-    pooled_new = ggml_mul(c, ggml_rms_norm(c, pooled_new, 1e-6f), knorm);
-    pooled_new = ggml_reshape_3d(c, pooled_new, D, 1, k.n_new);
-    ggml_tensor * ff = k.freq_factors ? ggml_new_tensor_1d(c, GGML_TYPE_F32, 32) : nullptr;
-    pooled_new = ggml_rope_multi(c, pooled_new, new_pos, ff, 64, const_cast<int *>(sections), k.rope_mode, 4096, 1.0e7f, 1.0f, k.ext_factor, 1.0f, 0.0f, 0.0f);
-    pooled_new = ggml_reshape_2d(c, pooled_new, D, k.n_new);
-    ggml_tensor * scat = ggml_set_rows(c, pooled_v, pooled_new, new_rep);
-    ggml_tensor * pooled = ggml_get_rows(c, pooled_v, pool_cells);
-    pooled = ggml_reshape_3d(c, pooled, D, 1, k.n_pool);
-    ggml_tensor * q = ggml_mul_mat(c, wq, cur);
-    q = ggml_reshape_3d(c, q, D, k.G, T);
-    q = ggml_mul(c, ggml_rms_norm(c, q, 1e-6f), qnorm);
-    q = ggml_rope_multi(c, q, inp_pos, nullptr, 64, const_cast<int *>(sections), k.rope_mode, 4096, 1.0e7f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-    ggml_tensor * weights = ggml_fill(c, ggml_new_tensor_2d(c, GGML_TYPE_F32, k.G, T), k.w);
-    ggml_tensor * score = ggml_lightning_indexer(c, q, pooled, weights, pool_mask);
-    ggml_tensor * top_k = ggml_top_k(c, score, (int) std::min<int64_t>(k.K, k.n_pool));
-    ggml_tensor * keepf = ggml_fill(c, ggml_new_tensor_1d(c, k.mask_type, k.n_kv), k.keep);
-    ggml_tensor * sel = ggml_top_k_mask(c, keepf, top_k, score, pool_idxs, tail_idxs);
-
-    b.g = ggml_new_graph(c);
-    ggml_build_forward_expand(b.g, cpy);
-    ggml_build_forward_expand(b.g, scat);
-    ggml_build_forward_expand(b.g, sel);
-    if (extra != nullptr) ggml_build_forward_expand(b.g, extra);
-    for (int i = 0; i < ggml_graph_n_nodes(b.g); ++i) if (ggml_graph_node(b.g, i) == sel) b.i_sel = i;
-    return b;
-}
-
-static void ok_case(const char * what, const knobs & k) {
-    built b = build(k);
+static void ok_case(const char * what, const qsa_knobs & k) {
+    qsa_built b = build_qsa_graph(k);
     tsr_qsa_region r;
     std::string why;
     const bool ok = tsr_qsa_match(b.g, b.i_sel, &r, &why);
@@ -176,8 +91,8 @@ static void ok_case(const char * what, const knobs & k) {
     ggml_free(b.ctx);
 }
 
-static void refuse_case(const char * what, const knobs & k, const char * needle) {
-    built b = build(k);
+static void refuse_case(const char * what, const qsa_knobs & k, const char * needle) {
+    qsa_built b = build_qsa_graph(k);
     tsr_qsa_region r;
     std::string why;
     CHECK(!tsr_qsa_match(b.g, b.i_sel, &r, &why), "%s: matched", what);
@@ -186,27 +101,27 @@ static void refuse_case(const char * what, const knobs & k, const char * needle)
 }
 
 int main() {
-    ok_case("tiny (G 4, 3 tokens, 2 new pools)", knobs{});
-    { knobs k; k.T = 1; k.n_new = 1; k.n_pool = 64; k.n_kv = 8192; k.kv_size = 8192; k.K = 512; ok_case("decode at 8K cells, K 512", k); }
-    { knobs k; k.T = 4; k.n_new = 5; k.n_pool = 1024; k.n_kv = 4096; k.kv_size = 4096; k.K = 512; ok_case("a 4-token ubatch", k); }
-    { knobs k; k.G = 8; ok_case("8 heads", k); }
-    { knobs k; k.rope_mode = GGML_ROPE_TYPE_NEOX; ok_case("a NEOX rotation", k); }
-    { knobs k; k.quarter = 0.5f; refuse_case("the mean scaled by 1/2", k, "1/4"); }
-    { knobs k; k.w = 0.1f; refuse_case("head weights", k, "head weights"); }
-    { knobs k; k.zero = 1.0f; refuse_case("a non-zero pad", k, "zero half"); }
-    { knobs k; k.keep = -1.0f; refuse_case("a non-zero keep value", k, "TOP_K_MASK"); }
-    { knobs k; k.cache_name = "cache_k_l3"; refuse_case("a cache that is not the idx one", k, "cache_idx_k_l"); }
-    { knobs k; k.extra_consumer = true; refuse_case("a consumer of the mean", k, "reads a node of the region"); }
-    { knobs k; k.G = 9; refuse_case("9 heads", k, "ROPE result"); }
-    { knobs k; k.rope_mode = GGML_ROPE_TYPE_NORMAL; refuse_case("a normal rotation", k, "plain NEOX"); }
+    ok_case("tiny (G 4, 3 tokens, 2 new pools)", qsa_knobs{});
+    { qsa_knobs k; k.T = 1; k.n_new = 1; k.n_pool = 64; k.n_kv = 8192; k.kv_size = 8192; k.K = 512; ok_case("decode at 8K cells, K 512", k); }
+    { qsa_knobs k; k.T = 4; k.n_new = 5; k.n_pool = 1024; k.n_kv = 4096; k.kv_size = 4096; k.K = 512; ok_case("a 4-token ubatch", k); }
+    { qsa_knobs k; k.G = 8; ok_case("8 heads", k); }
+    { qsa_knobs k; k.rope_mode = GGML_ROPE_TYPE_NEOX; ok_case("a NEOX rotation", k); }
+    { qsa_knobs k; k.quarter = 0.5f; refuse_case("the mean scaled by 1/2", k, "1/4"); }
+    { qsa_knobs k; k.w = 0.1f; refuse_case("head weights", k, "head weights"); }
+    { qsa_knobs k; k.zero = 1.0f; refuse_case("a non-zero pad", k, "zero half"); }
+    { qsa_knobs k; k.keep = -1.0f; refuse_case("a non-zero keep value", k, "TOP_K_MASK"); }
+    { qsa_knobs k; k.cache_name = "cache_k_l3"; refuse_case("a cache that is not the idx one", k, "cache_idx_k_l"); }
+    { qsa_knobs k; k.extra_consumer = true; refuse_case("a consumer of the mean", k, "reads a node of the region"); }
+    { qsa_knobs k; k.G = 9; refuse_case("9 heads", k, "ROPE result"); }
+    { qsa_knobs k; k.rope_mode = GGML_ROPE_TYPE_NORMAL; refuse_case("a normal rotation", k, "plain NEOX"); }
     // what the kinds do not do in the pooled key's rotation, the slices and the mask (the backend refuses the layer on the same predicate)
-    { knobs k; k.ext_factor = 1.0f; refuse_case("a YaRN rotation (ext_factor)", k, "plain NEOX"); }
-    { knobs k; k.freq_factors = true; refuse_case("frequency factors", k, "plain NEOX"); }
-    { knobs k; k.bad_stride = true; refuse_case("member slices with another stride", k, "stride of the pools"); }
-    { knobs k; k.mask_type = GGML_TYPE_F32; refuse_case("an F32 mask", k, "F16"); }
+    { qsa_knobs k; k.ext_factor = 1.0f; refuse_case("a YaRN rotation (ext_factor)", k, "plain NEOX"); }
+    { qsa_knobs k; k.freq_factors = true; refuse_case("frequency factors", k, "plain NEOX"); }
+    { qsa_knobs k; k.bad_stride = true; refuse_case("member slices with another stride", k, "stride of the pools"); }
+    { qsa_knobs k; k.mask_type = GGML_TYPE_F32; refuse_case("an F32 mask", k, "F16"); }
     // not a TOP_K_MASK node
     {
-        built b = build(knobs{});
+        qsa_built b = build_qsa_graph(qsa_knobs{});
         tsr_qsa_region r;
         std::string why;
         CHECK(!tsr_qsa_match(b.g, 0, &r, &why) && why.find("selection") != std::string::npos, "node 0 is not the selection: %s", why.c_str());
