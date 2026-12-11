@@ -15,7 +15,13 @@
 //                       in one group, in two and far apart, the cells of the tokens of the same record), the score of
 //                       LINEAR rows (a mod 16 anywhere, a chunked row of 20,000 cells) and of general rows, T = 1 to T_MAX
 //                       heads 4, the flags POOL_ONLY / SKIP_SCORE, a frequency scale; T_MAX 1, 4 and 8 (TSR_QSA_TMAX)
-//             both      a list with QSA_SCORE, then QSA_SELECT on its score rows
+//             both      a list with QSA_SCORE, then QSA_SELECT on its score rows; a NaN in the pooled key of a pool (its score
+//                       and group maximum must be NaN, its cells -inf in the mask)
+//             errors    records with bad cells (a score cell, a member cell of a pool that is kept or dropped, a tail cell
+//                       outside the cache): KERNEL_ERR / RET_BAD_RECORD
+//             cpu       QSA_SCORE and QSA_SELECT against ggml-cpu running the layer of llama.cpp b13085 (LIGHTNING_INDEXER, TOP_K_MASK,
+//                       the pooled key chain): the scores within a stated bound of the row's largest, the masks equal
+//       Every run fills the stack of the image (8 KiB) and reports how deep a launch went; more than 6 KiB fails.
 //       Every plane byte and output row is compared with sw/ctrl/ref/qsa_ref.cpp on a twin simulator, DONE must be OK /
 //       RET 0, the SW §4.7 observables must be equal under every schedule, and no write may leave the planes, the
 //       score rows and the mask rows.
@@ -33,6 +39,10 @@
 #include <string>
 #include <vector>
 
+#ifdef TSR_QSA_WITH_GGML
+#include "ggml-cpu.h"
+#include "ggml.h"
+#endif
 #include "../ref/fw_sim_host.hpp"
 #include "../ref/qsa_ref.hpp"
 #include "tsr/opl.hpp"
@@ -49,6 +59,11 @@ namespace pq = tsr::plan::qsa;
 constexpr uint64_t LINE = 64u;
 constexpr uint32_t NEG_INF = 0xFF800000u;
 const char * g_image = nullptr;
+// The stack of the image: 8 KiB ending at the top of DTCM (link.ld). Each run fills all of it but the top kilobyte with a pattern
+// and reads how far a launch got; STACK_LIMIT leaves a quarter of the stack free.
+constexpr uint32_t STACK_BYTES = 8192u, STACK_IDLE = 1024u, STACK_LIMIT = 6144u;
+constexpr uint8_t STACK_FILL = 0xA5;
+uint32_t g_stack_depth = 0;
 
 uint32_t H(uint32_t ch, uint64_t beat) { return (ch << 28) | uint32_t(beat & 0x0FFFFFFFu); }
 uint32_t f2b(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
@@ -84,6 +99,19 @@ struct qcase {
     // independent oracle for QSA_SELECT rows: the expected mask rows (empty: none) and where they are
     std::vector<std::vector<uint32_t>> want_mask;
     uint32_t mask_h = 0, mask_stride = 0;
+    // independent word checks after the run: the word at byte offset `off` of the area at handle h must equal `val` (any_nan: any NaN)
+    struct wchk {
+        uint32_t h;
+        uint64_t off;
+        uint32_t val;
+        bool any_nan;
+        const char * what;
+    };
+    std::vector<wchk> wchks;
+    // a record that the kernel must refuse: the status and RET of the launch (no output is compared)
+    bool err = false;
+    // called with the simulator after a successful launch on the fixed schedule (the comparison with ggml-cpu)
+    std::function<void(tsr_sim *)> post;
 };
 
 tsr_config base_cfg(uint32_t t_max) {
@@ -219,6 +247,12 @@ bool run_case(const qcase & q, const char * sched, const std::vector<std::vector
     CHECK(ok, "%s [%s]: boot", q.name.c_str(), sched);
     const int gi = ok ? fwh_kernel(&h, "graph") : -1;
     CHECK(!ok || gi >= 0, "%s: no graph kernel in the image", q.name.c_str());
+    uint8_t * dtcm = nullptr;
+    uint32_t dtcm_n = 0;
+    if (ok) {                                   // the stack below its top kilobyte is filled: what a launch overwrites is its depth
+        dtcm = tsr_sim_dtcm(sim, &dtcm_n);
+        memset(dtcm + dtcm_n - STACK_BYTES, STACK_FILL, STACK_BYTES - STACK_IDLE);
+    }
     if (ok && gi >= 0) {
         const uint32_t a[7] = { q.opl_h, uint32_t(q.blob.size()), tsr::opl::LF_VERIFY_CRC, 0, 0, 0, 0 };
         ok = fwh_launch(&h, uint32_t(gi), a, 0) == 0;
@@ -241,6 +275,19 @@ bool run_case(const qcase & q, const char * sched, const std::vector<std::vector
             }
         }
         obs_finish(&out->o, sim);
+        {
+            uint32_t lo = 0;
+            while (lo < STACK_BYTES - STACK_IDLE && dtcm[dtcm_n - STACK_BYTES + lo] == STACK_FILL) ++lo;
+            const uint32_t depth = lo == STACK_BYTES - STACK_IDLE ? STACK_IDLE : STACK_BYTES - lo;   // a floor when nothing was reached
+            g_stack_depth = std::max(g_stack_depth, depth);
+            CHECK(depth <= STACK_LIMIT, "%s [%s]: the stack reached %u bytes (limit %u of %u)", q.name.c_str(), sched, depth, STACK_LIMIT, STACK_BYTES);
+        }
+        if (q.post && strcmp(sched, "fixed") == 0) q.post(sim);
+        for (const auto & c : q.wchks) {
+            const uint32_t got = get_u32_le(tsr_sim_dram(sim, c.h >> 28) + uint64_t(c.h & 0x0FFFFFFFu) * LINE + c.off);
+            CHECK(c.any_nan ? ((got << 1) > 0xFF000000u) : got == c.val, "%s [%s]: %s: 0x%08x, expected %s0x%08x", q.name.c_str(), sched, c.what, got,
+                  c.any_nan ? "a NaN, such as " : "", c.val);
+        }
         // no write outside the regions
         for (uint32_t i = 0; i < out->o.n_dram; ++i) {
             const ival_t & x = out->o.dram_wr[i];
@@ -280,9 +327,41 @@ bool run_case(const qcase & q, const char * sched, const std::vector<std::vector
     return ok;
 }
 
+// A record the kernel must refuse: KERNEL_ERR with RET_BAD_RECORD on the fixed schedule.
+void run_err(const qcase & q) {
+    tsr_sim_opts so;
+    memset(&so, 0, sizeof(so));
+    so.sched = "fixed";
+    tsr_sim * sim = tsr_sim_create_opts(&q.cfg, &so);
+    CHECK(sim != nullptr, "%s: simulator", q.name.c_str());
+    if (sim == nullptr) return;
+    fill_sim(sim, q);
+    fwh h;
+    bool ok = fwh_open(&h, sim, g_image) == 0;
+    CHECK(ok, "%s: boot", q.name.c_str());
+    const int gi = ok ? fwh_kernel(&h, "graph") : -1;
+    if (ok && gi >= 0) {
+        const uint32_t a[7] = { q.opl_h, uint32_t(q.blob.size()), tsr::opl::LF_VERIFY_CRC, 0, 0, 0, 0 };
+        ok = fwh_launch(&h, uint32_t(gi), a, 0) == 0;
+        CHECK(ok, "%s: launch", q.name.c_str());
+        if (ok) {
+            CHECK(fwh_status(&h) == TSR_LCQ_R0_STATUS_KERNEL_ERR && uint32_t(fwh_ret(&h)) == tsr::opl::RET_BAD_RECORD,
+                  "%s: status %u RET 0x%08x, wanted KERNEL_ERR / BAD_RECORD", q.name.c_str(), fwh_status(&h), uint32_t(fwh_ret(&h)));
+            printf("%s: status %u RET 0x%08x\n", q.name.c_str(), fwh_status(&h), uint32_t(fwh_ret(&h)));
+        }
+    }
+    CHECK(gi >= 0 || !ok, "%s: no graph kernel in the image", q.name.c_str());
+    fwh_close(&h);
+    tsr_sim_destroy(sim);
+}
+
 uint32_t g_scheds = 3;
 
 void run_scheds(qcase & q) {
+    if (q.err) {
+        run_err(q);
+        return;
+    }
     std::vector<std::vector<uint8_t>> want;
     if (!expected(q, &want)) return;
     std::vector<run_obs> runs(g_scheds);
@@ -314,7 +393,8 @@ struct planes_t {
 // trap: the raw keys of four consecutive cells are +8e6, +0.2, -8e6 and 0 in every element, so the pooled sum is 0 in the CPU's
 // order ((p0 + p1) + p2: the 0.2 is absorbed by 8e6) and 0.2 in any other order. A pooled key that adds the members in another
 // order differs by a whole key, not by a rounding.
-void make_planes(qcase & q, rng_t * r, uint32_t n_raw, uint32_t n_mem, bool pooled = false, bool trap = false) {
+void make_planes(qcase & q, rng_t * r, uint32_t n_raw, uint32_t n_mem, bool pooled = false, bool trap = false, int nan_pool = -1,
+                 const std::vector<float> * raw_in = nullptr) {
     const tsr_kv_geom g = { 128u, q.C, q.LG };
     q.plane_beats = tsr_kv_plane_beats(&g);
     q.rawB = 0x200000u;
@@ -329,17 +409,25 @@ void make_planes(qcase & q, rng_t * r, uint32_t n_raw, uint32_t n_mem, bool pool
     std::vector<float> x(128u);
     std::vector<uint8_t> qa(size_t(tsr_qa_lines(TSR_QA_A32, 128u)) * LINE);
     for (uint32_t cell = 0; cell < n_raw; ++cell) {
-        for (auto & v : x) v = rnd_normal(r);
+        if (raw_in == nullptr)
+            for (auto & v : x) v = rnd_normal(r);
         if (trap) {
             static const float tv[4] = { 8.0e6f, 0.2f, -8.0e6f, 0.0f };
             for (auto & v : x) v = tv[cell & 3u];
         }
+        if (raw_in != nullptr) std::copy(raw_in->begin() + 128u * cell, raw_in->begin() + 128u * (cell + 1u), x.begin());
         tsr_qact(TSR_QA_A32, x.data(), 128u, qa.data());
         tsr_ref_kvst(TSR_KV_V, &g, rp.data(), cell, 1u, qa.data(), 0u, nullptr);
     }
     for (uint32_t cell = 0; cell < n_mem; ++cell) {
         if (!pooled || (cell & 3u) == 0u)                // pooled: the pooled key is at all four member cells of a pool
             for (auto & v : x) v = rnd_normal(r);
+        // QACT does not carry a NaN into a plane, so the NaN comes from the dot product: +3e38 and -3e38 in the pooled key of the pool
+        // (all four cells) against the query elements 8, 8 (make_score) overflow to +inf and -inf, whose sum is NaN
+        if (nan_pool >= 0 && cell / 4u == uint32_t(nan_pool)) {
+            x[0] = 3.0e38f;
+            x[1] = -3.0e38f;
+        }
         tsr_qact(TSR_QA_A32, x.data(), 128u, qa.data());
         tsr_ref_kvst(TSR_KV_K, &g, mp.data(), cell, 1u, qa.data(), 0u, nullptr);
     }
@@ -354,7 +442,7 @@ void make_planes(qcase & q, rng_t * r, uint32_t n_raw, uint32_t n_mem, bool pool
 // ---------------------------------------------------------------------------------------------
 // QSA_SELECT cases
 // ---------------------------------------------------------------------------------------------
-enum dist_t { D_RAND, D_TIES, D_ZERO, D_SAME, D_SPECIAL, D_TINY, D_RAMP, D_MANYZERO };
+enum dist_t { D_RAND, D_TIES, D_ZERO, D_SAME, D_SPECIAL, D_TINY, D_RAMP, D_MANYZERO, D_TOPTIES, D_GRID };
 
 struct rowp {
     bool linear = true;
@@ -369,6 +457,10 @@ struct selp {
     std::vector<rowp> rows;
     bool mask = true;
     bool exact_oracle = true;
+    // a record with bad data that the kernel must refuse, in row 0 (a general row): 1 a score cell of a visible pool outside the
+    // cache, 2 a member cell outside the cache in the first pool, which is not kept (its score is the lowest), 3 a member cell
+    // outside the cache in a row that rates nothing (nv <= K), 4 a tail cell outside the cache
+    int bad = 0;
 };
 
 uint32_t draw(rng_t * r, dist_t d, uint32_t j, uint32_t n) {
@@ -389,6 +481,12 @@ uint32_t draw(rng_t * r, dist_t d, uint32_t j, uint32_t n) {
             return 0x00800000u + k - (k > 4 ? 6u : 0u);
         }
         case D_RAMP: return f2b(float(j) * (1.0f / float(n ? n : 1)));
+        // an eighth of the pools score exactly 1.0 (a power of two: a prefix with all the low bits zero), the rest below it: with K
+        // much smaller than that eighth the K-th value is 1.0 and the groups that hold a 1.0 hold the bucket
+        // sixteenths: the K-th value is a multiple of 2^-4 and the prefix of the radix equals it, so a group whose maximum equals the
+        // prefix holds members of the bucket
+        case D_GRID: return f2b(float(rng_below(r, 16)) * (1.0f / 16.0f));
+        case D_TOPTIES: return rng_below(r, 8) == 0 ? f2b(1.0f) : f2b(float(rng_below(r, 900)) * (1.0f / 1000.0f));
         case D_MANYZERO: return rng_below(r, 40) == 0 ? f2b(float(std::fabs(rng_normal(r)))) : 0u;
     }
     return 0u;
@@ -419,6 +517,9 @@ void make_select(const selp & p, std::vector<qcase> & out) {
             pcell[pl] = pidx[4u * pl + 3];
         }
     }
+    if (p.bad == 1) pcell[p.rows[0].p0 + 3u] = p.n_kv + 7u;
+    if (p.bad == 2 || p.bad == 3) pidx[4u * p.rows[0].p0 + 1u] = p.n_kv + 5u;
+    q.err = p.bad != 0;
     // placement
     const uint32_t score_h = H(2, 0x10000u), mask_h = H(0, 0x80000u), pidx_h = H(1, 0x40000u), pcell_h = H(1, 0x60000u),
                    pdesc_h = H(0, 0x20000u);
@@ -437,7 +538,7 @@ void make_select(const selp & p, std::vector<qcase> & out) {
         std::vector<uint32_t> cells(x.nv);         // the cell a pool's score is at
         std::vector<uint32_t> members;             // its member cells
         std::vector<uint32_t> tails;
-        std::vector<uint32_t> line_words(size_t(16) * lm, 0u);
+        std::vector<uint32_t> line_words(size_t(16) * lm + 64u, 0u);       // a spare line: the cells of a bad record may lie beyond the row
         if (x.linear) {
             CHECK(uint64_t(x.a) + 4ull * x.nv + x.nt <= p.n_kv, "%s: row %u does not fit", q.name.c_str(), t);
             for (uint32_t j = 0; j < x.nv; ++j) {
@@ -498,6 +599,7 @@ void make_select(const selp & p, std::vector<qcase> & out) {
             if (p.mask) q.want_mask[t] = m;
         }
     }
+    if (p.bad == 4) pd[0][5] = p.n_kv + 3u;
     put_words(q, pdesc_h, pdesc_image(T, p.n_kv, p.mask, pd));
     list_builder lb(q);
     std::vector<uint8_t> pdb(tsr::opl::pdesc_bytes(T));
@@ -525,6 +627,17 @@ void make_select(const selp & p, std::vector<qcase> & out) {
     out.push_back(std::move(q));
 }
 
+// Records the kernel refuses (QSA_SELECT validates the cells of every visible pool before it selects or writes, as the reference does).
+std::vector<selp> error_cases() {
+    std::vector<selp> v;
+    auto gen = [](uint32_t p0, uint32_t nv, uint32_t nt, dist_t d) { rowp r; r.linear = false; r.p0 = p0; r.nv = nv; r.nt = nt; r.dist = d; return r; };
+    v.push_back({ "bad-score-cell", 8, 1024, 8, 200, { gen(2, 40, 0, D_RAND) }, true, false, 1 });
+    v.push_back({ "bad-dropped-member", 8, 1024, 8, 200, { gen(2, 40, 0, D_RAMP) }, true, false, 2 });
+    v.push_back({ "bad-small-member", 8, 1024, 8, 200, { gen(2, 6, 0, D_RAND) }, true, false, 3 });
+    v.push_back({ "bad-tail-cell", 8, 1024, 8, 200, { gen(2, 40, 2, D_RAND) }, true, false, 4 });
+    return v;
+}
+
 std::vector<selp> select_cases() {
     std::vector<selp> v;
     auto lin = [](uint32_t a, uint32_t nv, uint32_t nt, dist_t d = D_RAND) { rowp r; r.linear = true; r.a = a; r.nv = nv; r.nt = nt; r.dist = d; return r; };
@@ -542,6 +655,8 @@ std::vector<selp> select_cases() {
     // K = 64: many ties past the boundary; more tied pools than 256 and than 1000
     v.push_back({ "ties-many", 4, 8192, 64, 1200, { lin(0, 1100, 3, D_ZERO), lin(3, 1100, 2, D_SAME), lin(0, 600, 0, D_MANYZERO), lin(1, 1000, 3, D_TIES), gen(0, 1100, 3, true, D_ZERO), gen(0, 300, 1, true, D_MANYZERO) } });
     // K = 512 (the model's budget): nv = K, K + 1, 2K, 8K
+    v.push_back({ "top-ties", 4, 12600, 64, 3100, { lin(0, 2000, 3, D_TOPTIES), lin(1, 2000, 0, D_TOPTIES), lin(2, 1500, 1, D_TOPTIES), lin(3, 2900, 2, D_TOPTIES), gen(0, 2000, 3, true, D_TOPTIES) } });
+    v.push_back({ "grid-few-groups", 4, 2048, 64, 600, { lin(0, 200, 3, D_GRID), lin(1, 200, 0, D_GRID), lin(2, 230, 1, D_GRID), lin(0, 250, 2, D_GRID), lin(3, 240, 3, D_GRID), lin(0, 120, 0, D_GRID) } });
     v.push_back({ "k512", 1, 40000, 512, 9000, { lin(0, 512, 3), lin(0, 513, 3), lin(0, 1024, 2), lin(0, 8192, 3, D_RAND), lin(3, 8192, 0, D_TIES), lin(2, 2000, 3, D_MANYZERO), lin(0, 1500, 1, D_ZERO) } });
     // one row per case, K = 512, for the cycle counts of the record (the "core cycles" of the run line, with --only meas-)
     v.push_back({ "meas-512", 1, 8192, 512, 1100, { lin(0, 512, 0) } });
@@ -571,6 +686,8 @@ struct scp {
     bool then_select = false;
     uint32_t K = 8;
     bool trap = false;                // the raw keys of make_planes' order trap
+    int nan_pool = -1;                // the pooled key of this pool of row 0 (linear, a = 0) makes its dot product inf - inf = NaN: its
+                                      // score and group maximum must be NaN and QSA_SELECT must drop it
 };
 
 void make_score(const scp & p, std::vector<qcase> & out) {
@@ -586,7 +703,7 @@ void make_score(const scp & p, std::vector<qcase> & out) {
     const uint32_t T = p.T, G = p.G, lm = pq::score_lines(p.n_kv), lg = pq::gm_lines(p.n_kv);
     const uint32_t srow = lm + lg + 1u, mstride = lm + 1u;
     const uint32_t cells = 16u * q.C * q.LG;
-    make_planes(q, &r, p.n_old, p.n_old, p.then_select, p.trap);
+    make_planes(q, &r, p.n_old, p.n_old, p.then_select, p.trap, p.nan_pool);
     const uint32_t kraw_h = H(1, 0x10000u), qidx_h = H(1, 0x20000u), score_h = H(2, 0x10000u), newp_h = H(3, 0x10000u),
                    newpos_h = H(3, 0x20000u), knorm_h = H(3, 0x30000u), pdesc_h = H(0, 0x20000u), kidx_h = H(0, 0x21000u),
                    mask_h = H(0, 0x80000u), pidx_h = H(1, 0x40000u), pcell_h = H(1, 0x60000u);
@@ -601,6 +718,8 @@ void make_score(const scp & p, std::vector<qcase> & out) {
         put_words(q, kraw_h + t * kraw_stride, kr);
         std::vector<uint32_t> qr(size_t(16) * 8u * G, 0u);
         for (uint32_t j = 0; j < 128u * G; ++j) qr[j] = f2b(rnd_normal(&r));
+        if (p.nan_pool >= 0)
+            for (uint32_t h = 0; h < G; ++h) qr[128u * h] = qr[128u * h + 1u] = f2b(8.0f);
         put_words(q, qidx_h + t * qidx_stride, qr);
     }
     std::vector<uint32_t> kcells(T);
@@ -706,6 +825,12 @@ void make_score(const scp & p, std::vector<qcase> & out) {
         rs.deps.push_back(0u);
         q.recs.push_back(rs);
     }
+    if (p.nan_pool >= 0) {
+        const uint32_t c = 4u * uint32_t(p.nan_pool);                     // row 0 is linear at a = 0: the pool's cells are 4 np .. 4 np + 3
+        q.wchks.push_back({ score_h, 4ull * c, 0u, true, "the score of the NaN pool" });
+        q.wchks.push_back({ score_h, 64ull * lm + 4ull * (c >> 4), 0u, true, "the group maximum of the NaN pool" });
+        for (uint32_t k = 0; k < 4u; ++k) q.wchks.push_back({ mask_h, 4ull * (c + k), NEG_INF, false, "the mask of the NaN pool's cells" });
+    }
     lb.finish();
     out.push_back(std::move(q));
 }
@@ -743,11 +868,273 @@ std::vector<scp> both_cases() {
     scp a = { "dec", 4, 1024, 1, 4, 300, 1, { lin(0, 70) }, 0, 0, 0, false, false, true, 8 };
     scp b = { "rows", 4, 1024, 4, 4, 300, 3, { lin(0, 70), lin(0, 40), lin(0, 6), gen(0, 30) }, 0, 0, 0, false, false, true, 8 };
     scp c = { "chunks", 4, 6000, 2, 4, 300, 3, { lin(0, 1400), lin(0, 1300) }, 0, 0, 0, false, false, true, 32 };
+    scp n = { "nan-pool", 4, 1024, 1, 4, 300, 1, { lin(0, 70) }, 0, 0, 0, false, false, true, 8 };
+    n.nan_pool = 5;
+    scp n2 = { "nan-pool-first", 4, 1024, 1, 4, 300, 1, { lin(0, 70) }, 0, 0, 0, false, false, true, 8 };
+    n2.nan_pool = 0;
     v.push_back(a);
     v.push_back(b);
     v.push_back(c);
+    v.push_back(n);
+    v.push_back(n2);
     return v;
 }
+
+
+#ifdef TSR_QSA_WITH_GGML
+// ---------------------------------------------------------------------------------------------
+// The kinds against ggml-cpu. The layer is built with ggml as llama.cpp b13085's build_qsa_sel builds it (src/models/qwen4exp.cpp,
+// src/llama-memory-hybrid-idx.cpp kpool_access) and run on the CPU backend: a q8_0 index cache of [raw | pooled] rows, the pooling of
+// the new pools (the members' mean, RMS norm with the weight, IMROPE rotation, a q8_0 store at the representative cell), the
+// gather, LIGHTNING_INDEXER, TOP_K and TOP_K_MASK. The device runs QSA_SCORE and QSA_SELECT on the same inputs (its planes hold
+// the keys in the A32 format, the CPU's cache holds q8_0, so the scores are close, not equal): every pool's score must agree
+// within CPU_REL_BOUND of the row's largest score, and the mask of TOP_K_MASK must equal the device's where the K-th and
+// (K + 1)-th scores are CPU_GAP_REL apart (a kept pool would differ only at such a near tie). One sequence from an empty cache:
+// P complete pools over the cells 0 .. 4 P - 1, all new (n_new = P), then T <= 3 new tokens at the cells 4 P ..: token t sees all
+// P pools and the t + 1 cells of its incomplete tail.
+// ---------------------------------------------------------------------------------------------
+constexpr float CPU_REL_BOUND = 0.01f, CPU_GAP_REL = 0.02f;
+
+struct cpup {
+    const char * name;
+    uint32_t P, T, G, K;
+};
+
+struct cpu_data {
+    std::vector<float> raw;        // (4 P) rows of 128: the raw keys of the cells of the pools
+    std::vector<float> kraw;       // T rows: the raw keys of the new tokens
+    std::vector<float> q;          // T rows of G * 128: the rotated indexer queries
+    std::vector<float> kn;         // 128: the pooled key's norm weight
+};
+struct cpu_out {
+    std::vector<float> score;      // [n_pool, T]
+    std::vector<uint32_t> mask;    // [n_kv, T]: 0 or NEG_INF
+};
+
+bool cpu_run(const cpup & p, const cpu_data & d, uint32_t n_kv, uint32_t n_pool, cpu_out * out) {
+    const int64_t D = 128, P = p.P, T = p.T, G = p.G;
+    ggml_init_params ip = { 256u << 20, nullptr, false };
+    ggml_context * c = ggml_init(ip);
+    if (c == nullptr) return false;
+    ggml_tensor * cache = ggml_new_tensor_2d(c, GGML_TYPE_Q8_0, 2 * D, n_kv);
+    const ggml_type_traits * tt = ggml_get_type_traits(GGML_TYPE_Q8_0);
+    memset(cache->data, 0, ggml_nbytes(cache));
+    for (int64_t cell = 0; cell < 4 * P; ++cell) tt->from_float_ref(d.raw.data() + D * cell, (char *) cache->data + cell * cache->nb[1], D);
+    ggml_tensor * key_gate = ggml_view_2d(c, cache, D, n_kv, cache->nb[1], 0);
+    ggml_tensor * pooled_v = ggml_view_2d(c, cache, D, n_kv, cache->nb[1], ggml_row_size(cache->type, D));
+    ggml_tensor * new_flat = ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * P);
+    ggml_tensor * new_rep = ggml_new_tensor_1d(c, GGML_TYPE_I64, P);
+    ggml_tensor * new_pos = ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * P);
+    ggml_tensor * knorm = ggml_new_tensor_1d(c, GGML_TYPE_F32, D);
+    ggml_tensor * pool_cells = ggml_new_tensor_1d(c, GGML_TYPE_I32, n_pool);
+    ggml_tensor * pool_idxs = ggml_new_tensor_2d(c, GGML_TYPE_I32, 4, n_pool);
+    ggml_tensor * pool_mask = ggml_new_tensor_2d(c, GGML_TYPE_F16, n_pool, T);
+    ggml_tensor * tail_idxs = ggml_new_tensor_2d(c, GGML_TYPE_I32, 3, T);
+    ggml_tensor * qt = ggml_new_tensor_3d(c, GGML_TYPE_F32, D, G, T);
+    for (int64_t i = 0; i < 4 * P; ++i) ((int32_t *) new_flat->data)[i] = (int32_t) i;
+    for (int64_t i = 0; i < P; ++i) {
+        ((int64_t *) new_rep->data)[i] = 4 * i + 3;
+        for (int s = 0; s < 4; ++s) ((int32_t *) new_pos->data)[s * P + i] = (int32_t) (4 * i + 3);     // [t, h, w, e] of a text token
+    }
+    memcpy(knorm->data, d.kn.data(), 4 * D);
+    memcpy(qt->data, d.q.data(), 4 * d.q.size());
+    for (int64_t j = 0; j < n_pool; ++j) {
+        ((int32_t *) pool_cells->data)[j] = j < P ? (int32_t) (4 * j + 3) : 0;
+        for (int k = 0; k < 4; ++k) ((int32_t *) pool_idxs->data)[4 * j + k] = j < P ? (int32_t) (4 * j + k) : (int32_t) n_kv;
+        for (int64_t t = 0; t < T; ++t) ((uint16_t *) pool_mask->data)[t * n_pool + j] = j < P ? 0x0000u : 0xFC00u;
+    }
+    for (int64_t t = 0; t < T; ++t)
+        for (int k = 0; k < 3; ++k) ((int32_t *) tail_idxs->data)[3 * t + k] = k <= t ? (int32_t) (4 * P + t - k) : (int32_t) n_kv;
+    const int sections[4] = { 11, 11, 10, 0 };
+    ggml_tensor * rows = ggml_reshape_3d(c, ggml_get_rows(c, key_gate, new_flat), D, 4, P);
+    ggml_tensor * pn = nullptr;
+    for (int64_t i = 0; i < 4; ++i) {
+        ggml_tensor * slice = ggml_view_2d(c, rows, D, P, rows->nb[2], i * rows->nb[1]);
+        pn = pn ? ggml_add(c, pn, slice) : ggml_cont(c, slice);
+    }
+    pn = ggml_scale(c, pn, 0.25f);
+    pn = ggml_mul(c, ggml_rms_norm(c, pn, 1e-6f), knorm);
+    pn = ggml_reshape_3d(c, pn, D, 1, P);
+    pn = ggml_rope_multi(c, pn, new_pos, nullptr, 64, const_cast<int *>(sections), GGML_ROPE_TYPE_IMROPE, 4096, 1.0e7f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    pn = ggml_reshape_2d(c, pn, D, P);
+    ggml_tensor * scat = ggml_set_rows(c, pooled_v, pn, new_rep);
+    ggml_tensor * pooled = ggml_reshape_3d(c, ggml_get_rows(c, pooled_v, pool_cells), D, 1, n_pool);
+    ggml_tensor * weights = ggml_fill(c, ggml_new_tensor_2d(c, GGML_TYPE_F32, G, T), 1.0f / sqrtf(128.0f));
+    ggml_tensor * score = ggml_lightning_indexer(c, qt, pooled, weights, pool_mask);
+    ggml_tensor * top_k = ggml_top_k(c, score, (int) std::min<int64_t>(p.K, n_pool));
+    ggml_tensor * keep = ggml_fill(c, ggml_new_tensor_1d(c, GGML_TYPE_F16, n_kv), 0.0f);
+    ggml_tensor * sel = ggml_top_k_mask(c, keep, top_k, score, pool_idxs, tail_idxs);
+    ggml_cgraph * g = ggml_new_graph(c);
+    ggml_build_forward_expand(g, scat);
+    ggml_build_forward_expand(g, sel);
+    const bool ok = ggml_graph_compute_with_ctx(c, g, 4) == GGML_STATUS_SUCCESS;
+    if (ok) {
+        out->score.assign((const float *) score->data, (const float *) score->data + n_pool * T);
+        out->mask.resize(size_t(n_kv) * T);
+        for (size_t i = 0; i < out->mask.size(); ++i) out->mask[i] = ggml_fp16_to_fp32(((const ggml_fp16_t *) sel->data)[i]) == 0.0f ? 0u : NEG_INF;
+    }
+    ggml_free(c);
+    return ok;
+}
+
+// Is every row of the CPU's scores clear of a near tie at its K-th place?
+bool cpu_rows_clear(const cpup & p, const cpu_out & o, uint32_t n_pool) {
+    for (uint32_t t = 0; t < p.T; ++t) {
+        std::vector<float> v(o.score.begin() + size_t(t) * n_pool, o.score.begin() + size_t(t) * n_pool + p.P);
+        std::sort(v.begin(), v.end(), std::greater<float>());
+        if (!(v[0] > 0.0f) || !(v[p.K - 1] - v[p.K] > CPU_GAP_REL * v[0])) return false;
+    }
+    return true;
+}
+
+void make_cpu(const cpup & p, uint32_t t_max, std::vector<qcase> & out) {
+    qcase q;
+    q.name = std::string("cpu-") + p.name + "-tmax" + std::to_string(t_max);
+    q.cfg = base_cfg(t_max);
+    q.C = q.cfg.num_ch;
+    const uint32_t P = p.P, T = p.T, G = p.G, K = p.K, n_kv = 4u * P + 8u, n_pool = (P + 15u) & ~15u;
+    q.n_kv = n_kv;
+    q.LG = tsr_kv_lg_min(n_kv, q.C);
+    const uint32_t lm = pq::score_lines(n_kv);
+    const uint32_t srow = pq::score_row_lines(n_kv), mstride = lm + 1u;
+    uint64_t seed = 0x71735f33u;
+    for (const char * s = p.name; *s; ++s) seed = seed * 131u + uint8_t(*s);
+    rng_t r = { seed };
+    cpu_data d;
+    cpu_out co;
+    bool clear = false;
+    for (int attempt = 0; attempt < 200 && !clear; ++attempt) {      // draw until the K-th place is clear of a near tie in every row
+        d.raw.resize(size_t(4) * P * 128u);
+        d.kraw.resize(size_t(T) * 128u);
+        d.q.resize(size_t(T) * G * 128u);
+        d.kn.resize(128u);
+        for (auto & v : d.raw) v = rnd_normal(&r);
+        for (auto & v : d.kraw) v = rnd_normal(&r);
+        for (auto & v : d.q) v = rnd_normal(&r);
+        for (auto & v : d.kn) v = 1.0f + 0.1f * rnd_normal(&r);
+        if (!cpu_run(p, d, n_kv, n_pool, &co)) {
+            CHECK(0, "%s: ggml-cpu failed", q.name.c_str());
+            return;
+        }
+        clear = cpu_rows_clear(p, co, n_pool);
+    }
+    CHECK(clear, "%s: no draw with a clear K-th place", q.name.c_str());
+    make_planes(q, &r, 4u * P, 0u, false, false, -1, &d.raw);
+    const uint32_t kraw_h = H(1, 0x10000u), qidx_h = H(1, 0x20000u), score_h = H(2, 0x10000u), newp_h = H(3, 0x10000u),
+                   newpos_h = H(3, 0x20000u), knorm_h = H(3, 0x30000u), pdesc_h = H(0, 0x20000u), kidx_h = H(0, 0x21000u),
+                   mask_h = H(0, 0x80000u), pidx_h = H(1, 0x40000u), pcell_h = H(1, 0x60000u);
+    put_region(q, score_h, uint64_t(T) * srow, 0xA5);
+    put_region(q, mask_h, uint64_t(T) * mstride, 0x5A);
+    const uint32_t kraw_stride = 8u + 1u, qidx_stride = 8u * G + 2u;
+    for (uint32_t t = 0; t < T; ++t) {
+        std::vector<uint32_t> kr(16u * 8u, 0u), qr(size_t(16) * 8u * G, 0u);
+        for (uint32_t j = 0; j < 128u; ++j) kr[j] = f2b(d.kraw[size_t(t) * 128u + j]);
+        for (uint32_t j = 0; j < 128u * G; ++j) qr[j] = f2b(d.q[size_t(t) * 128u * G + j]);
+        put_words(q, kraw_h + t * kraw_stride, kr);
+        put_words(q, qidx_h + t * qidx_stride, qr);
+    }
+    std::vector<uint8_t> kidx(8u * T, 0);
+    for (uint32_t t = 0; t < T; ++t) {
+        const uint32_t cell = 4u * P + t;
+        memcpy(kidx.data() + 8u * t, &cell, 4);
+    }
+    std::vector<uint32_t> newp(size_t(4) * P), newpos(P);
+    for (uint32_t i = 0; i < P; ++i) {
+        for (uint32_t k = 0; k < 4u; ++k) newp[4u * i + k] = 4u * i + k;
+        newpos[i] = 4u * i + 3u;
+    }
+    put_words(q, newp_h, newp);
+    put_words(q, newpos_h, newpos);
+    {
+        std::vector<uint32_t> kn(128u);
+        for (uint32_t j = 0; j < 128u; ++j) kn[j] = f2b(d.kn[j]);
+        put_words(q, knorm_h, kn);
+    }
+    std::vector<std::array<uint32_t, 8>> pd(T);
+    for (uint32_t t = 0; t < T; ++t) pd[t] = { tsr::opl::PDESC_LINEAR, 0u, P, 0u, t + 1u, 0, 0, 0 };
+    std::vector<uint32_t> pidx(4u * P, 0u), pcell(P, 0u);
+    put_words(q, pidx_h, pidx);
+    put_words(q, pcell_h, pcell);
+    std::vector<uint8_t> pdb(tsr::opl::pdesc_bytes(T));
+    {
+        const std::vector<uint32_t> img = pdesc_image(T, n_kv, true, pd);
+        memcpy(pdb.data(), img.data(), pdb.size());
+    }
+    list_builder lb(q);
+    const uint32_t pre_k = lb.pre(kidx_h, kidx, true);
+    const uint32_t pre_pd = lb.pre(pdesc_h, pdb, false);
+    rec_t rc;
+    rc.kind = tsr::opl::K_QSA_SCORE;
+    auto & a = rc.a;
+    a[qs::SCORE] = score_h;
+    a[qs::SCORE_STRIDE] = srow;
+    a[qs::KRAW] = kraw_h;
+    a[qs::KRAW_STRIDE] = kraw_stride;
+    a[qs::QIDX] = qidx_h;
+    a[qs::QIDX_STRIDE] = qidx_stride;
+    a[qs::RAW_PLANE] = q.rawB;
+    a[qs::MEM_PLANE] = q.memB;
+    a[qs::GEOM] = tsr::opl::geom_word(2u, q.LG);
+    a[qs::KIDX] = pre_k;
+    a[qs::NEWP] = newp_h;
+    a[qs::NEWPOS] = newpos_h;
+    a[qs::N_NEW] = P;
+    a[qs::KNORM_W] = knorm_h;
+    a[qs::EPS] = f2b(1e-6f);
+    a[qs::INV_D] = f2b(1.0f / 128.0f);
+    a[qs::ROPE_TS] = f2b(powf(1.0e7f, -2.0f / 64.0f));
+    a[qs::ROPE_M] = f2b(1.0f);
+    a[qs::ROPE_FS] = f2b(1.0f);
+    a[qs::ROPE_DIMS] = 64u | (128u << 16);
+    a[qs::W_HEAD] = f2b(1.0f / sqrtf(128.0f));
+    a[qs::PDESC] = pre_pd;
+    a[qs::N_KV] = n_kv;
+    a[qs::T_HEADS] = T | (G << 16);
+    q.recs.push_back(rc);
+    rec_t rs;
+    rs.kind = tsr::opl::K_QSA_SELECT;
+    rs.a[ql::MASK] = mask_h;
+    rs.a[ql::MASK_STRIDE] = mstride;
+    rs.a[ql::SCORE] = score_h;
+    rs.a[ql::SCORE_STRIDE] = srow;
+    rs.a[ql::PDESC] = pre_pd;
+    rs.a[ql::K] = K;
+    rs.a[ql::N_KV] = n_kv;
+    rs.a[ql::T] = T;
+    rs.a[ql::POOL_IDXS] = pidx_h;
+    rs.a[ql::POOL_CELLS] = pcell_h;
+    rs.a[ql::N_POOL] = P;
+    rs.deps.push_back(0u);
+    q.recs.push_back(rs);
+    lb.finish();
+    const std::string name = q.name;
+    q.post = [=](tsr_sim * sim) {
+        float worst = 0.0f;
+        size_t diff = 0;
+        for (uint32_t t = 0; t < T; ++t) {
+            const uint8_t * srw = tsr_sim_dram(sim, score_h >> 28) + (uint64_t(score_h & 0x0FFFFFFFu) + uint64_t(t) * srow) * LINE;
+            const uint8_t * mrw = tsr_sim_dram(sim, mask_h >> 28) + (uint64_t(mask_h & 0x0FFFFFFFu) + uint64_t(t) * mstride) * LINE;
+            float mx = 0.0f;
+            for (uint32_t j = 0; j < P; ++j) mx = std::max(mx, co.score[size_t(t) * n_pool + j]);
+            for (uint32_t j = 0; j < P; ++j) {
+                const float dev = b2f(get_u32_le(srw + 4u * (4u * j))), cpu = co.score[size_t(t) * n_pool + j];
+                const float e = std::fabs(dev - cpu) / mx;
+                worst = std::max(worst, std::isnan(e) ? 1e9f : e);
+            }
+            for (uint32_t cell = 0; cell < n_kv; ++cell) diff += get_u32_le(mrw + 4u * cell) != co.mask[size_t(t) * n_kv + cell];
+        }
+        printf("%s: the largest score difference to ggml-cpu is %.5f of the row's largest score (bound %.3f)\n", name.c_str(), worst, CPU_REL_BOUND);
+        CHECK(worst <= CPU_REL_BOUND, "%s: a score differs from ggml-cpu's LIGHTNING_INDEXER by %.5f of the row's largest (bound %.3f)", name.c_str(), worst, CPU_REL_BOUND);
+        CHECK(diff == 0, "%s: %zu mask words differ from ggml-cpu's TOP_K_MASK", name.c_str(), diff);
+    };
+    out.push_back(std::move(q));
+}
+
+std::vector<cpup> cpu_cases() {
+    // name, P pools, T tokens, G heads, K
+    return { { "dec", 40, 1, 4, 8 }, { "rows", 64, 3, 4, 16 }, { "g8", 50, 2, 8, 8 }, { "k1", 30, 1, 4, 1 } };
+}
+#endif  // TSR_QSA_WITH_GGML
 
 }  // namespace
 
@@ -779,6 +1166,21 @@ int main(int argc, char ** argv) {
                 if (only != nullptr && strstr(p.name, only) == nullptr) continue;
                 make_select(s, cases);
             }
+#ifdef TSR_QSA_WITH_GGML
+    } else if (group == "cpu") {
+        for (const auto & p : cpu_cases())
+            for (uint32_t tm : tmaxs) {
+                if (tm < p.T || (p.G > 4u && tm < 4u) || (only != nullptr && strstr(p.name, only) == nullptr)) continue;
+                make_cpu(p, tm, cases);
+            }
+#endif
+    } else if (group == "errors") {
+        for (const auto & p : error_cases())
+            for (uint32_t tm : tmaxs) {
+                selp s = p;
+                s.t_max = tm;
+                make_select(s, cases);
+            }
     } else if (group == "score" || group == "both") {
         for (const auto & p : group == "score" ? score_cases() : both_cases())
             for (uint32_t tm : tmaxs) {
@@ -795,5 +1197,6 @@ int main(int argc, char ** argv) {
         return 2;
     }
     for (auto & q : cases) run_scheds(q);
+    if (group != "errors") printf("stack: the deepest launch reached %u of %u bytes\n", g_stack_depth, STACK_BYTES);
     return test_finish(("fw_qsa_rv_" + group).c_str());
 }

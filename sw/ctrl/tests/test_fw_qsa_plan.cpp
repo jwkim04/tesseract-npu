@@ -76,6 +76,17 @@ int main() {
         EXPECT(sp.status == RET_OK && sp.scratch_lines <= LIMITS_U200.budget, "select n_kv %u: status 0x%x lines %u", n_kv, sp.status, sp.scratch_lines);
         select_words(s, 512, n_kv, 512, n_kv / 4u);
         EXPECT(plan(tsr::opl::K_QSA_SELECT, s, ql::NARGS).status == RET_OK, "select T 512 n_kv %u", n_kv);
+        // -np 4: the sequences share the cache, so the pool lists have a pool for every cell (n_pool_max = pad64(n_kv + 1)) and
+        // every pool may be new in the probe
+        const uint32_t n_pool4 = (n_kv + 1u + 63u) & ~63u;
+        score_words(a, 4, 4, n_kv, n_pool4, 0, lg);
+        kp = plan(tsr::opl::K_QSA_SCORE, a, qs::NARGS);
+        EXPECT(kp.status == RET_OK && kp.scratch_lines <= LIMITS_U200.budget, "-np 4 probe score n_kv %u: status 0x%x lines %u", n_kv, kp.status, kp.scratch_lines);
+        for (uint32_t T4 : { 1u, 4u, 512u }) {
+            select_words(s, T4, n_kv, 512, n_pool4);
+            sp = plan(tsr::opl::K_QSA_SELECT, s, ql::NARGS);
+            EXPECT(sp.status == RET_OK && sp.scratch_lines <= LIMITS_U200.budget, "-np 4 select T %u n_kv %u: status 0x%x lines %u", T4, n_kv, sp.status, sp.scratch_lines);
+        }
     }
     // refusals of QSA_SCORE
     score_words(a, 1, 4, 4096, 1, 0, 64);

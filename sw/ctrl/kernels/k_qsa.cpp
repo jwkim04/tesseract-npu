@@ -155,12 +155,13 @@ struct rx_t {
 // n_eq the number of elements equal to tau. n_nan counts the NaN elements seen in the first pass.
 [[gnu::noinline]] void radix_kth(const scan_t & s, bool gm_mode, uint32_t rank, uint32_t lo, rx_t * o) {
     uint32_t hist[256];
-    uint32_t prefix = 0u, pmask = 0u, rem = rank, n_cand = 0u, n_nan = 0u, bk = 0u;
+    uint32_t prefix = 0u, pmask = 0u, rem = rank, n_cand = 0u, n_nan = 0u, bk = 0u, above = 0u, n_ge = 0u;
+    scan_t sc = s;          // the scan of the passes: from the second pass on it also skips the groups below the prefix
     auto scan = [&](auto && visit) {
         if (gm_mode) {
             for (uint32_t g = s.ga; g <= s.gb; ++g) visit(spm_rd(s.gm, g - s.gm_org));
         } else {
-            for_pools(s, [&](uint32_t, uint32_t b) { visit(b); });
+            for_pools(sc, [&](uint32_t, uint32_t b) { visit(b); });
         }
     };
     o->all = false;
@@ -187,15 +188,23 @@ struct rx_t {
                 return;
             }
         } else {
+            // An element of the bucket is >= the prefix (its low bits zero), so a group whose maximum is below the prefix
+            // holds none: it is not read (exact; the NaN groups are still read). The check of a group costs about a pool's
+            // read, so it is made when fewer than half of the candidates are >= the prefix (a group of four pools is then
+            // skipped with a chance of at least a sixteenth).
+            if (2u * n_ge < n_cand && prefix > sc.tau_low) sc.tau_low = prefix;
             scan([&](uint32_t b) {
                 if (is_nan(b) || b < lo || ((b ^ prefix) & pmask) != 0u) return;
                 ++hist[(b >> shift) & wm];
             });
         }
+        const uint32_t rem0 = rem;
         for (bk = wm;; --bk) {
             if (hist[bk] >= rem || bk == 0u) break;
             rem -= hist[bk];
         }
+        above += rem0 - rem;          // the candidates in higher buckets than the chosen one, of all passes so far
+        n_ge = above + hist[bk];      // the candidates that are >= the prefix chosen so far
         prefix |= bk << shift;
         pmask |= wm << shift;
     }
@@ -287,6 +296,15 @@ struct rx_t {
         s.pc_off = r.p0 & 15u;
         s.tau_low = 0u;
         if (!ld.none()) join(ld);
+        if (!linear) {
+            // the cells of the pool lists, every visible pool, before anything is selected or written (as the reference does):
+            // the member cells, and the score cell when the pools are rated
+            for (uint32_t j = 0; j < nv; ++j) {
+                for (uint32_t k = 0; k < 4u; ++k)
+                    if (spm_rd(PI, (r.p0 & 3u) * 4u + 4u * j + k) >= n_kv) return ctx.fail(opl::RET_BAD_RECORD);
+                if (big && spm_rd(PC, s.pc_off + j) >= n_kv) return ctx.fail(opl::RET_BAD_RECORD);
+            }
+        }
         uint32_t tau = 0u, take = ALL, n_eq = 0u, n_nan = 0u;
         if (big) {
             if (linear) {
@@ -362,11 +380,7 @@ struct rx_t {
                     if (keep && b == tau && take != ALL) ++taken;
                 }
                 if (!keep) continue;
-                for (uint32_t k = 0; k < 4u; ++k) {
-                    const uint32_t c = spm_rd(PI, (r.p0 & 3u) * 4u + 4u * j + k);
-                    if (c >= n_kv) return ctx.fail(opl::RET_BAD_RECORD);
-                    spm_wr(MB, c, 0u);
-                }
+                for (uint32_t k = 0; k < 4u; ++k) spm_wr(MB, spm_rd(PI, (r.p0 & 3u) * 4u + 4u * j + k), 0u);
             }
             for (uint32_t j = 0; j < nt; ++j) spm_wr(MB, r.tail[j], 0u);
         }

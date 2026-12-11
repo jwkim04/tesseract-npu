@@ -22,7 +22,7 @@ revision are unchanged.
   row of pools that are consecutive cells (a single sequence) takes a linear path; any other layout takes the pool lists.
   The two kinds have planners (`plan_qsa.hpp`), references (`qsa_ref.cpp`, also in `opl_exec`), encoders (`tsr_k_qsa_score`,
   `tsr_k_qsa_select`), hazard ranges, and a descriptor producer for the host (`tsr_qsa_build`: the pool descriptor and the
-  FLASH_ATTN mask summary from llama.cpp's pool inputs). The index cache converts per half in `tsr-kvbuf` (the raw half is
+  FLASH_ATTN mask summary from llama.cpp's pool inputs; it refuses IMROPE positions of the new pools that differ between sections). The index cache converts per half in `tsr-kvbuf` (the raw half is
   byte-identical to the CPU's, the pooled half is not at the non-representative cells of a pool, AT-23). SW §7.2, §7.5,
   SW-124 to SW-126. The profile report, the trace tool and the version check know the two kinds. The ggml lowering of the indexer
   nodes is not part of this entry.
