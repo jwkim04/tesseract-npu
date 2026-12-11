@@ -737,7 +737,7 @@ word2..: args[n_args]                  (n_args <= 16 * n_slots - 2)
 - All f32 parameters are bit patterns computed by the host (§6.1).
 
 Kinds and argument words. Matmul mode uses 0x01 and 0x10 (and 0x1F with MUL_MAT_ID); full mode uses every kind. The
-FILL (0x22) takes the lowest free number after MUL_MAT_END. Gated DeltaNet kinds (0x2D to 0x2F) are numbered from the top of the free range downward. Rev is the kind's
+FILL (0x22) takes the lowest free number after MUL_MAT_END, then HC_MIX (0x23), HC_POST (0x24) and PLE_GATE (0x27). Gated DeltaNet kinds (0x2D to 0x2F) are numbered from the top of the free range downward. Rev is the kind's
 numerics revision (`opl::kind_rev`, §6.9). Shapes are flattened to rows: `rows` =
 ne1·ne2·ne3, and every row of a tensor starts on a line (ensured by `supports_op`).
 
@@ -764,7 +764,10 @@ ne1·ne2·ne3, and every row of a tensor starts on a line (ensured by `supports_
 | 0x20 | MUL_MAT_BEGIN | 1 | words 0–11 as MUL_MAT, with the same checks, and T no larger than the T-tile of `mm_plan` (one tile; else BAD_RECORD). It pushes LD x, the LD of the addend or old y, QACT and MVM, keeps its ring block held and returns the ticket of its last LD. Its ST is its MUL_MAT_END's (§7.4) | MUL_MAT; the builder emits it with its END |
 | 0x21 | MUL_MAT_END | 1 | 0 BEGIN: the op index of a MUL_MAT_BEGIN record of this list. It pushes the ST of that record's y rows with a dependency on its MVM, releases the block and returns the ST | the ST of a MUL_MAT_BEGIN |
 | 0x22 | FILL | 1 | 0 dst, 1 dst stride, 2 n, 3 rows, 4 value (f32 bits) | FILL (`ggml_fill`, `ggml_fill_inplace`): the clearing of a recurrent-state cell (§7.5, SW-109) |
-| 0x23–0x2C | free (MOE_ROUTE and MUL_MAT_ID take 0x1E and 0x1F, the lowest free numbers, MUL_MAT_BEGIN, MUL_MAT_END and FILL the three after them; the Gated DeltaNet kinds take 0x2D–0x2F, numbered downward from the top of the free range) | none | | |
+| 0x23 | HC_MIX | 1 | 0 dst, 1 dst stride, 2 x, 3 x stride, 4 W_NORM, 5 eps, 6 W_DOWN (beats), 7 fmt down, 8 N_DOWN, 9 W_UP (beats), 10 fmt up, 11 N_LO, 12 inject, 13 inject stride, 14 S_DOWN, 15 S_PRE, 16 n_embd, 17 hc, 18 T, 19 flags (bit0 HEAD, bit1 PRE_ONLY), 20 gate, 21 gate stride, 22 and 23 reserved (none), 24 1/n_embd (f32) | DSV4_HC_PRE with its mixer chain, the final mixer, and DSV4_HC_PRE alone (§7.12, SW-122) |
+| 0x24 | HC_POST | 1 | 0 dst, 1 dst stride, 2 res, 3 res stride, 4 x, 5 x stride, 6 inject, 7 inject stride, 8 n_embd, 9 hc, 10 T, 11 S_POST (2.0), 12 flags (bit0 POST) | DSV4_HC_POST with the sigmoid and the SCALE of its weights; with POST the node alone (§7.12, SW-122) |
+| 0x25–0x26, 0x28–0x2C | free (MOE_ROUTE and MUL_MAT_ID take 0x1E and 0x1F, the lowest free numbers, MUL_MAT_BEGIN, MUL_MAT_END and FILL the three after them, then the Qwen4 kinds; the Gated DeltaNet kinds take 0x2D–0x2F, numbered downward from the top of the free range) | none | | |
+| 0x27 | PLE_GATE | 1 | 0 dst, 1 dst stride, 2 a (key), 3 a stride, 4 b (query), 5 b stride, 6 value, 7 value stride, 8 n, 9 hc, 10 T, 11 scale (f32), 12 clamp floor (f32), 13 flags (bit0 GATE_ONLY) | the gate chain of the per-layer embedding of Qwen4 (§7.12, SW-123) |
 | 0x2D | SOFTPLUS | 1 | 0 dst, 1 dst stride, 2 src, 3 src stride, 4 n, 5 rows | UNARY SOFTPLUS (§7.10, SW-69) |
 | 0x2E | SSM_CONV | 1 | 0 dst, 1 dst token stride, 2 x (token rows), 3 x token stride, 4 state in, 5 state out, 6 taps (d_conv rows of C), 7 C, 8 d_conv, 9 T, 10 n_seqs, 11 flags (bit0 SILU) | SSM_CONV with its CONCAT window, state CPY and SILU (§7.10, SW-68, SW-71) |
 | 0x2F | GATED_DELTA_NET | 2 | 0 dst, 1 state out, 2 state in, 3 q, 4 q head stride, 5 q token stride, 6 k, 7 k head stride, 8 k token stride, 9 v, 10 v head stride, 11 v token stride, 12 g, 13 g token stride, 14 beta, 15 beta token stride, 16 S_v, 17 H_k, 18 H_v, 19 T, 20 n_seqs, 21 scale (f32) | GATED_DELTA_NET, scalar gate; K > 1 state snapshots are a chain of these records (§7.10, §7.11, SW-67, SW-83) |
@@ -781,8 +784,8 @@ release image has neither capability bit, so these kinds do not run on it.
 
 Argument rules (`tsr/opl.hpp`). The words of each kind are a struct in word order (`opl::ew_args` for ADD and
 MUL, `scale_args`, `rms_norm_args`, `glu_args`, `rope_args`, `get_rows_args`, `set_rows_kv_args`,
-`flash_attn_args`, `cpy_args`, `unary_args`, `fill_args`; indices in the namespaces `opl::ew`, `scl`, `rms`, `glu`, `rope`,
-`getrows`, `setrows`, `fa`, `cpy`, `unary`, `fill`), written by `writer::add_<kind>` and read by `record::args_as`. These
+`flash_attn_args`, `cpy_args`, `unary_args`, `fill_args`, `hc_mix_args`, `hc_post_args`, `ple_gate_args`; indices in the namespaces
+`opl::ew`, `scl`, `rms`, `glu`, `rope`, `getrows`, `setrows`, `fa`, `cpy`, `unary`, `fill`, `hcmix`, `hcpost`, `plegate`), written by `writer::add_<kind>` and read by `record::args_as`. These
 structural rules hold on every device and are checked by `opl::check_args` (the host reader) and by the kinds
 (BAD_RECORD):
 
@@ -811,6 +814,16 @@ Word semantics the kernels fix (the backend's contract). Where the table leaves 
   set: no rounding, no NaN canonicalization, no read of the old content), and the words [n, 16 L(n)) of each row are 0.
   The planner is UNARY's (rows of n up to 1,048,560, dst rows that do not overlap, a row that fits the ring budget:
   else SCRATCH).
+- HC_MIX, HC_POST, PLE_GATE (§7.12): n_embd is a multiple of 16, so a stream row is whole lines (L = n_embd / 16) and the hc stream rows of
+  a token are hc L dense lines; strides are lines between tokens. HC_MIX FULL: the grouped norm of `x` (W_NORM: hc rows of L lines, the RMS
+  factor of each stream row), the product of `W_DOWN` (N_DOWN = N_LO + hc rows, K = hc n_embd) scaled by S_DOWN, the hc inject words (the
+  words from N_LO on) stored as one line at `inject` (the words after them 0), SiLU on the first N_LO words, the product of `W_UP` (hc n_embd
+  rows, K = N_LO), p = xn sigmoid(g) per stream, and the mixed row = S_PRE (((+0 + p_0) + p_1) + ...), the order of ggml-cpu's `hc_pre`.
+  HEAD (the final mixer: N_DOWN = N_LO, no inject, the sum ((p_0 + p_1) + p_2) + ...), and PRE_ONLY (`x` is xn and `gate` the gate
+  tensor, no weights: the DSV4_HC_PRE node alone) are the other two forms. The two words after FMT are reserved and none. HC_POST: dst =
+  res + x w per stream, w = 2 sigmoid(inject word) (with POST the inject words are w), the rounding of a VU MULCADD. PLE_GATE: s = scale
+  Σ a b per stream row, gate = sigmoid(sgn(s) sqrt(max(|s|, clamp))), dst = value gate per stream; with GATE_ONLY value is none and dst
+  holds the hc gates in one line per token. The planners (`tsr/plan_hc.hpp`) are shared by the firmware and `supports_op`.
 - ROPE: dst and src strides are lines between tokens; a token's heads are contiguous (H = n_heads · head_dim/16
   lines; ggml's [head_dim, n_head, T] views, also a fused-qkv view whose token stride is the qkv row); n_dims is at
   most head_dim (the unrotated tail is copied); mode bit1 (ATAB) needs a table (else BAD_RECORD) and makes the TS
@@ -1047,6 +1060,9 @@ comment states its tile-op sequence; the table summarizes them.
 | FLASH_ATTN | AT §6.6 (normative; reconciled with `tsr_ref_fa`: query tiles, the head subsets inside each chunk, the shared chunk planner `sw/sim/include/tsr_fa_plan.h`): per query tile LD Q, QACT per token; per chunk ATTQK per head subset (FAST) or ATTQK + AMASK (GENERAL), ASMAX, ATTPV per head subset (LSUM), AMERGE, with ATTPV / AMERGE issued one chunk behind ATTQK / ASMAX; ANORM; ST. Buffers S[3], P[2], MK[4] and, for GENERAL chunks, the mask rows M[2] (AT §7.1; the mask LD into M[k mod 2] waits for the AMASK of chunk k − 2), every op ≤ 2 deps | one ring block per op (`plan_attn.hpp` `fa_plan`: 18,948 lines for Qwen2.5-32B decode) | `fattn_ref.cpp` (`tsr_ref_fa`, AT §13.1) |
 | CPY | LD rows, ST rows (one run when dense on both sides); rows beyond half the budget in chunks | block; the one-tile block when it fits | copy (`elem_ref.cpp`) |
 | UNARY | LD, VOP func in place (TANH, GELU16, SILU, EXP, GELU, SIGMOID), ST | rows·L | `elem_ref.cpp` (`tsr_ref_math`) |
+| HC_MIX | per tile of tokens in one ring block: LD x and the norm weight, RED.SUMSQ and VOP.MULCB (RMS_NORM with a weight of period hc), QACT, MVM of the down matrix, VOP.MULC by S_DOWN, ST of the inject line, VOP.SILU, QACT, MVM of the up matrix, VOP.SIGMOID, VOP.MUL, the sum over the streams as VOP.ADD and a closing VOP.ADDMULC, ST | one tile's block (`plan_hc.hpp` `hc_mix_layout`) | `hc_ref.cpp` (`tsr_ref_hc_mix`) |
+| HC_POST | LD res, x and the inject lines; VOP.SIGMOID and VOP.MULC by 2 on the inject lines; per token VOP.MULCADD with x at row stride 0 and the weights as the row vector; ST | tile tokens · (2 hc + 1) L lines | `hc_ref.cpp` (`tsr_ref_hc_post`) |
+| PLE_GATE | LD k, q and the value; VOP.MUL, RED.SUM, VOP.MULC by the scale; per stream SOP ops for |s| = MAX(s, FM(s, -1)), the clamp, SQ and the sign (MIN(MAX(FM(s, 2^127), -1), 1)); VOP.SIGMOID; per token VOP.MULC of the value (row stride 0) by the gates; ST | tile tokens · (3 hc + 1) L lines | `hc_ref.cpp` (`tsr_ref_ple_gate`) |
 | FILL | `SOP.MOVI` s12 = value (through the shadow), one `VOP.SETC` (c = s12) over a ring block of one tile, one ST per tile from that block (every row is the same bits). No LD: the VOP waits for the block's ring deps, the first ST for the VOP and the op's deps. No fast path | tile rows·L | `elem_ref.cpp` (a raw store, SW-109) |
 
 The numerics of a composite kernel are defined by its tile-op sequence. A host C++ reference in `sw/ctrl/ref/`
@@ -1614,6 +1630,44 @@ a step on the copy, and asserts that the replay records ran and that every `GATE
 Not supported: more than one sequence with pending tokens in one ubatch on the device (the node runs on the CPU); the draft head's own `K` chain heads
 (`step35`: one head per draft step) and DFlash; probabilistic (sampled) drafting.
 
+### 7.12 The hyper-connection and per-layer-embedding kinds (SW-122, SW-123)
+
+llama.cpp's `qwen4exp` keeps hc = 4 residual streams per token, `[n_embd, hc, T]`, in place of layer norms. Each block has a mixer that
+turns the streams into the block's input and a combine that adds the block's output back to every stream, and each layer gates a
+per-layer embedding. Three kinds run them (§7.2):
+
+- `HC_MIX` is `build_hc_mix`: the grouped RMS_NORM (the weight is `[n_embd, hc]`, the factor is per stream row), the MUL_MAT of the down
+  matrix (`n_lo + hc` rows when the matrix also holds the inject rows), the SCALE by 1/hc, the SILU of the first `n_lo` rows, the MUL_MAT of the up
+  matrix and the DSV4_HC_PRE node (the sigmoid of the gate times xn, summed over the streams, times 1/hc).
+- `HC_POST` is `build_hc_combine`: the SIGMOID and SCALE 2 of the inject words and the DSV4_HC_POST node.
+- `PLE_GATE` is the gate of `build_ple`: MUL of the key and the query, SUM_ROWS, SCALE, ABS, CLAMP, SQRT, SGN, MUL, SIGMOID, and the MUL of the
+  gate with the REPEAT of the value.
+
+The kinds use existing tile ops only (LD, QACT, MVM, VOP, RED, SOP, ST) and have no fast path. HC_MIX multiplies the up matrix in one MVM of
+`hc n_embd` rows: the weight rows are spread over the channels by the row count of the op, so separate MVMs of one stream's rows would read other
+rows. The references are `sw/ctrl/ref/hc_ref.cpp`; `tsr/plan_hc.hpp` plans the records for the firmware and `supports_op`; `tsr_k_hc_mix`,
+`tsr_k_hc_post` and `tsr_k_ple_gate` encode them without ggml.
+
+The backend takes the groups in `tsr_build_fusion` (matchers in `tsr-build.h`, `tsr_hc_mix_match`, `tsr_hc_post_match`, `tsr_ple_gate_match`; the
+members are the nodes before the head that have no other reader):
+
+- The mixer is one record at the DSV4_HC_PRE node for one token (a decode graph). The record writes the scaled
+  product `[n_lo + hc]` into the tensor of the SCALE, where the inject view reads it, so that the SIGMOID of the combine finds the inject words in place.
+  The product's row is `n_lo + hc` words, so the inject words begin at word `n_lo`, a line start when `n_lo` is a multiple of 16. A mixer of
+  more than one token (a prefill ubatch) is not a group: its product rows are `n_lo + hc` words apart, which are not whole lines, so the
+  nodes run as they are (the MUL_MAT staged, the rest on the CPU where they break the line rule) and the DSV4_HC_PRE node alone is a record of the
+  PRE_ONLY form at any T.
+- The combine is one record at the DSV4_HC_POST node when the inject words are whole lines for each token (decode). The standalone DSV4_HC_POST
+  with `w` given (the POST form) needs the same. A prefill ubatch keeps the combine on the CPU.
+- The PLE gate is one record at the last MUL. The REPEAT of the value is not a member: the record reads the first stream row of its result, so
+  the REPEAT runs where the scheduler placed it (the group takes its result also as the input of a split that the scheduler cut after the REPEAT). The chain's nodes without a record of their own (SUM_ROWS, the SCALE after it, ABS, SGN, CLAMP,
+  SQRT, the product of the sign and the root, the SIGMOID and the MUL by the REPEAT) are accepted by `supports_op` through their producers
+  (`tsr_ple_member_probe`) and run only as members of the group.
+- The weights of the mixer are 2-D and a type the device loads (a float weight is converted to Q8_0 on first use, as for a MUL_MAT); the norm
+  weight is raw F32. A group whose record the planner refuses is not taken.
+
+The FULL form needs the image to have the kind; an image without it runs the members as ordinary records, and DSV4_HC_PRE alone as PRE_ONLY.
+
 ---
 
 ## 8. One launch per decode token: what llama.cpp's graph needs
@@ -1849,6 +1903,8 @@ multiples of 64 bytes.
 | UNARY | TANH; GELU lowered to GELU16; SILU; SIGMOID; SOFTPLUS (kind SOFTPLUS, SW-69). A tensor whose rows break the 64-byte rule is one flat row when it is contiguous (the `[1, H_v]` gate tensors) |
 | GATED_DELTA_NET | F32; scalar gate (`g->ne[0] = 1`), K state snapshots (K > 1 with one sequence only: a chain of records, §7.11), the replay form with one sequence, `H_v` a multiple of 16, `S_k = S_v` and `n_pend <= 16` (two records, SW-112), S_v a multiple of 16 up to 256, H_v a multiple of H_k, g / beta contiguous with H_v a multiple of 16 when there is more than one token, state contiguous; q / k / v rows with heads and tokens 64-byte spaced (§7.10) |
 | CONCAT, SSM_CONV, CPY of a conv state | the group of §7.10 (SW-71): CONCAT(state, transposed tokens) along time, SSM_CONV with F32 taps, d_conv 2 … 8, C a multiple of 16, and the state CPY (one per rollback slot, §7.11), with the state cache in a Tesseract buffer; the replay form of that group (SW-113): `GET_ROWS` of the history, CONCAT along dim 1 (one slice, F32, rows of whole lines: two CPY records), the commit CPY, the CONT and the SSM_CONV that reads it, one sequence; any other CONCAT: F32 along dim 0 with rows of whole lines (two CPY records, SW-85) |
+| DSV4_HC_PRE, DSV4_HC_POST | HC_MIX and HC_POST in the image; F32 streams `[n_embd, hc, T]` with `n_embd` a multiple of 16, whose tokens are a multiple of 64 bytes apart; DSV4_HC_PRE is the gated form (`mixed`, one use of the gate), as PRE_ONLY at any T; DSV4_HC_POST without a fourth operand, with `w` rows of whole lines (one token). The chains before them (§7.12) are the nodes of §7.12's groups, accepted as the nodes they are (RMS_NORM with MUL, MUL_MAT, SCALE, SILU, SIGMOID) |
+| SUM_ROWS, SCALE, ABS, SGN, CLAMP, SQRT, MUL, SIGMOID of the PLE gate chain | PLE_GATE in the image and the producers of the node up to the MUL of two equal-shape F32 tensors that the chain of §7.12 shows (`tsr_ple_member_probe`); the node runs only as a member of the PLE_GATE group (else the builder stops with a message that names the chain) |
 | FILL | F32, contiguous, in a Tesseract buffer: a view of a recurrent-state cache or a tensor of its own. A view starts and ends on a 64-byte line (the stores write whole lines). A view of no rows is supported and makes no record. What is refused runs on the CPU when the tensor is its own; a view of a cache in a Tesseract buffer cannot move, and the scheduler stops with an error. A destination of more than 4,096 lines is written as rows of 4,096 lines and a record for the rest, which the ring budget can lower (SW-109) |
 | GET_ROWS, SCALE, CPY on a recurrent-state cache | when the cache is in a Tesseract buffer; a cache in another backend's memory keeps the op on the CPU (SW-72) |
 | DUP, nodes without `GGML_TENSOR_FLAG_COMPUTE` | false (R1) |
@@ -2163,7 +2219,7 @@ cut into several launches by the 256-line preload area, and a FLASH_ATTN of more
 | Tesseract Core capability | 1.0 (`VERSION` 0x0000_0100; EX §7.5) |
 | Tesseract Basis | 1.7.0, Basis ABI 1 (§6.9) |
 | Image | `tsr_u200_k4`: four channels, `T_MAX` 4, the dual weight stream ([rtl-mvm.md](../rtl-mvm.md) §15), VU with 8 front, 8 EXP and 4 back lanes behind two lane-pipe stages, the QACT scale pipeline (`QACT_PIPE` 1), `CAPS` 0x30121 (VU, ATT, GDN, MVM_DUAL, QACT_PIPE), core clock 200 MHz, `clk_rv` 100 MHz (CC §14) |
-| Firmware kinds | the 24 kinds of §7.2 (MUL_MAT_SCALE and MUL_MAT_SOFTCAP are declared but need `CAPS` bits 13 and 14, which the image does not have; TOPK, DQROW and VMASK are not in the image) |
+| Firmware kinds | the 27 kinds of §7.2 (MUL_MAT_SCALE and MUL_MAT_SOFTCAP are declared but need `CAPS` bits 13 and 14, which the image does not have; TOPK, DQROW and VMASK are not in the image) |
 | Firmware size | ITCM at most 120 KiB of 128 KiB, DTCM at most 56 KiB of 64 KiB (§7.8) |
 | Simulator | `TSR_SIM_CARD=k4qpipe` with `TSR_SIM_GDN=1` models the image (§4.5, §4.9) |
 | Execution modes | Matmul mode and full mode ([design/README.md](README.md) §2) |
@@ -2297,6 +2353,8 @@ cut into several launches by the 256-line preload area, and a FLASH_ATTN of more
 | SW-114 | `CPY` with dense rows: the rows after joining the dimensions that follow each other on each side, whole lines, a stride of its own per side; slices of dimensions 2 and 3 when no row length fits (at most 16); tried after the old rules fail | llama.cpp stores the pending rows of the replay as views whose dimensions do not nest (`v` heads against tokens, `g` and `beta` as one row). Without the rule the scheduler stops, because a view of a cache in a Tesseract buffer cannot move. The old rules go first, so the words of every copy they took are unchanged. |
 | SW-115 | The replay takes the state after the `r` pending tokens from snapshot slots that the new tokens of the step before left (one `GATED_DELTA_NET` record per new token with `keep`, each writing its slot), instead of replaying them; the slots are used only when the backend can show that nothing but its own records wrote the cell since (same cell, no other writer in the graph, no non-keep step, no write of the buffer since, enough tokens), else record A of SW-112 runs | No firmware, kind or ABI change; the state after each token is what the K = 1 record writes, bit for bit the state record A computes from the cell (SW-83). The replay's vector work leaves the dependency chain, and what remains is a state copy that needs no vector unit. The cost is one more state pass per layer and step and `n_pend` states per layer in device memory. |
 | SW-116 | ITCM budget of the production image: 120 KiB (122,880 B), with 8 KiB of the 128 KiB ITCM left as a margin (amends SW-75); `tsr-elf` takes 120 KiB as its default and the production image is stamped against it; test images stay stamped against the whole ITCM | The kinds that Qwen4's sparse attention and hyper-connections need do not fit the 3.4 KiB that SW-75 left. Sampling and debug formatting on the device, for which SW-75 kept 32 KiB, are not built. A larger ITCM would need a new image, and an image above 128 KiB would not run on the current cores. Code overlays from the OPL region come next if 120 KiB is not enough. |
+| SW-122 | HC_MIX (0x23) and HC_POST (0x24) are kinds of their own, one record for the hyper-connection mixer chain (8 to 13 records of existing kinds) and for the combine. The mixer has the FULL form (one token, with the inject words), the HEAD form and the PRE_ONLY form (the DSV4_HC_PRE node alone, any T); the combine has the POST form for a node whose weights are given. The sum over the streams is `((((+0 + p_0) + p_1) + ...) × 1/hc` in FULL and PRE_ONLY, the order of ggml-cpu, and `(p_0 + p_1) + ...` in HEAD, the order of the decomposed final mixer. The up matrix is one MVM of `hc n_embd` rows. The kinds start at revision 1. A mixer of several tokens is not a group (its product rows are not whole lines) | The mixer and the combine are 81 and 80 chains per token, each of 8 to 13 records of the older kinds and now one record. The sign of an all-zero sum is the one corner where FULL and the decomposed graph differ (the sum of four -0 is -0 in HEAD and +0 in FULL and PRE_ONLY, as in ggml-cpu). The weights' rows are spread over the channels by the row count of one MVM, so the up matrix cannot be four MVMs of a stream's rows. |
+| SW-123 | PLE_GATE (0x27) is one kind for the gate chain of the per-layer embedding: the sign is `MIN(MAX(FM(s, 2^127), -1), 1)` (a normal s gives at least 2 in magnitude, a zero or subnormal s gives 0), |s| is `MAX(s, FM(s, -1))` (the VU has no ABS), the floor is `MAX(|s|, CLAMP_MIN)`, and the value is read once per token and multiplied by the gate of every stream (the record does not take the REPEAT, whose result it reads) | The chain is 10 records per layer, and the stream dot product, the root and the sigmoid are the VU's. The VU has no ABS and no MINC / MAXC, so the sign and the absolute value are spelled out with SOP ops on the stream gates. The REPEAT stays a node of its own: llama.cpp's scheduler may split the graph between the REPEAT and the gate, and the record then still finds the value in memory. |
 
 ---
 

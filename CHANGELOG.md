@@ -6,10 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versioning i
 
 ## [Unreleased]
 
-The op list has 24 kinds (kind table signature 0xb995), one more than in 1.7.0. The Basis ABI and every other kind
+The op list has 27 kinds (kind table signature 0x2605), four more than in 1.7.0. The Basis ABI and every other kind
 revision are unchanged.
 
 ### Added
+
+- The op list kinds HC_MIX (0x23), HC_POST (0x24) and PLE_GATE (0x27), each at kind revision 1, for the hyper-connection
+  mixer, the hyper-connection combine and the per-layer-embedding gate of Qwen4 (llama.cpp `qwen4exp`). Each replaces a
+  chain of 8 to 13 records. HC_MIX has the FULL form (one token: the grouped norm, the two weight products, the SiLU, the
+  sigmoid gate and the sum over the streams, with the inject words written for the combine), the HEAD form (the final
+  mixer) and the PRE_ONLY form (the `DSV4_HC_PRE` node alone). HC_POST adds the block output to every stream, scaled by
+  2 sigmoid(inject), or by given weights. PLE_GATE turns the stream dot product into a gate by a signed square root and a
+  sigmoid and multiplies the value by it. They use existing tile ops only. `tsr_k_hc_mix`, `tsr_k_hc_post` and
+  `tsr_k_ple_gate` in `tsr-kinds` encode them without ggml; the planners are in `tsr/plan_hc.hpp` and the references
+  in `sw/ctrl/ref/hc_ref.cpp`. SW §7.2, §7.5, §7.12, SW-122 and SW-123.
+- The ggml backend takes the three chains of `qwen4exp` as one record each: the mixer at the `DSV4_HC_PRE` node of a
+  one-token graph, the combine at the `DSV4_HC_POST` node (decode only: the weights of a prefill ubatch are not whole
+  lines), and the gate chain at its last MUL. `DSV4_HC_PRE` alone is a PRE_ONLY record at any token count, and
+  `DSV4_HC_POST` with given weights a POST record. The nodes of the gate chain that no record of their own runs
+  (SUM_ROWS, ABS, SGN, CLAMP, SQRT and the rest) are accepted by their producers and run only as part of the group.
+  Tesseract Pivot keeps each group in one unit (PV-19).
 
 - The op list kind FILL (0x22), at kind revision 1. It stores one f32 word (raw bits: no rounding, no NaN
   canonicalization) into every element of `rows` rows of `n` values and reads nothing, so a cell that holds NaN or
