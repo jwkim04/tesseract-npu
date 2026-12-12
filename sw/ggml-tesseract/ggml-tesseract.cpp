@@ -623,6 +623,10 @@ static bool tsr_dev_open_locked(tsr_device * d) {
         d->pivot = (pe == nullptr || pe[0] == '\0' || atoi(pe) != 0) && tsr_mm_defer() &&
                    tsr_kind_in_image(d->kind_mask, tsr::opl::K_MUL_MAT_BEGIN) && tsr_kind_in_image(d->kind_mask, tsr::opl::K_MUL_MAT_END);
         d->pivot_dev = tsr_pivot_dev_of(c->num_ch, c->caps);
+        {
+            const char * pl = getenv("TSR_PIVOT_LEAD");
+            d->pivot_dev.qsa_lead = pl == nullptr || pl[0] == '\0' || atoi(pl) != 0;
+        }
         d->pivot_dev.gdn_snap = d->snap_on && tsr_gdn_cell_on();     // SW-115: the replay layer costs a state copy, not the replay (PV-18); kept when the slots turn off later (PV-16)
         TSR_DBG(1, "Tesseract Pivot (graph_optimize): %s\n", d->pivot ? "on" : "off");
     }

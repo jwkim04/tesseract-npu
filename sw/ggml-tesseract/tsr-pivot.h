@@ -17,6 +17,9 @@
 // orders; it does not predict the time of one. All numbers are integers and every step is integer
 // arithmetic, so the same input gives the same result on every host.
 //
+// A unit with `before` set leads: it is hoisted, with its ancestors, in front of that unit before the search, and the unit `before` is pinned behind it
+// (PV-25). A graph with such units is searched twice, with the leads and without them; the order with the lower model time is kept, the one without
+// them when the times are equal.
 // The search starts from the original order and tries, for each unit with MVM work (and each BLOCK unit marked movable), to hoist
 // it (with its ancestors) to an earlier position; it keeps a move when the model's time falls by at least a threshold,
 // and repeats until a pass moves nothing. The order it ends with is a fixed point: a second run on it moves
@@ -60,6 +63,10 @@ struct tsr_pivot_unit {
     bool    defer = false;           // MVM: the ST can wait for the first reader (MUL_MAT_BEGIN / MUL_MAT_END)
     bool    movable = false;         // BLOCK: the search hoists this unit for itself (PV-17): work that needs none of the data of
                                      // the units around it, so that an MVM unit streams while the control core runs it
+    uint32_t before = 0xFFFFFFFFu;   // lead (PV-25): this unit goes, with its ancestors, in front of unit `before` (an MVM unit it does not depend
+                                     // on) before the search starts, and stays there. It puts the unit's own MVM work ahead of `before`'s in the MVM
+                                     // queue, so that a movable unit that waits for it (the selection after the score) can then be hoisted in front
+                                     // of the products and run while they stream
 };
 
 // The control-core cost of one record in core cycles (measured by fw_exec_perf, a clk_rv cycle is two core
@@ -77,6 +84,7 @@ constexpr uint32_t TSR_PIVOT_MAX_OPEN = 8;
 struct tsr_pivot_params {
     uint32_t window    = 64;         // a unit is tried at the positions of this many units before it
     uint32_t max_moved = 8;          // a move of more units (the unit and its ancestors) is not tried
+    uint32_t max_lead  = 32;         // a lead (PV-25) of more units than this is not made
     int64_t  threshold = 256;        // a move is taken when it lowers the model's time by at least this (a value below 1 is
                                      // taken as 1: a move that gains nothing could be undone by the next one, and the search
                                      // would not end)

@@ -181,8 +181,11 @@ int64_t tsr_pivot_eval(const std::vector<tsr_pivot_unit> & units, const std::vec
     return m.finish(s);
 }
 
-tsr_pivot_result tsr_pivot_run(const std::vector<tsr_pivot_unit> & units, const tsr_pivot_params & params,
-                               const tsr_pivot_score_hook * hook) {
+namespace {
+
+// One search. With `leads` the units with `before` lead first (PV-25).
+tsr_pivot_result run_search(const std::vector<tsr_pivot_unit> & units, const tsr_pivot_params & params, const tsr_pivot_score_hook * hook,
+                            bool leads) {
     tsr_pivot_params P = params;
     P.threshold = std::max<int64_t>(1, P.threshold);
     tsr_pivot_result r;
@@ -220,6 +223,69 @@ tsr_pivot_result tsr_pivot_run(const std::vector<tsr_pivot_unit> & units, const 
     std::vector<uint32_t> need_st(n, 0), mv_st(n, 0);
     uint32_t gen = 0;
     std::vector<uint32_t> A, B, seg;
+
+    // The preds that a hoist carries along: the units' own and the pins of the units that lead. A unit that leads stays in front of the unit it
+    // led over (PV-25): the unit that is `before` is pinned behind it, so no hoist puts the two the other way round. The model reads only `preds`.
+    std::vector<std::vector<uint32_t>> up(n);
+    for (uint32_t u = 0; u < n; u++) up[u] = units[u].preds;
+    // the units that lead (PV-25): u and its ancestors at or after the position of unit `before` go in front of it, in their relative order, when
+    // there are at most max_lead of them, `before` is not one of them (u needs no result of it) and the model's time does not rise
+    for (uint32_t u = 0; u < n; u++) {
+        const uint32_t b = leads ? units[u].before : NONE;
+        if (b == NONE || b == u || b >= n) continue;
+        uint32_t pi = 0, pb = 0;
+        for (uint32_t k = 0; k < n; k++) {
+            if (order[k] == u) pi = k;
+            if (order[k] == b) pb = k;
+        }
+        if (pb < pi) {
+            ++gen;
+            mv_st[u] = gen;
+            for (uint32_t q : up[u]) need_st[q] = gen;
+            uint32_t count = 1;
+            bool ok = true;
+            for (uint32_t pp = pi; pp-- > pb;) {
+                const uint32_t v = order[pp];
+                if (need_st[v] != gen) continue;
+                if (v == b || ++count > P.max_lead) { ok = false; break; }
+                mv_st[v] = gen;
+                for (uint32_t q : up[v]) need_st[q] = gen;
+            }
+            if (!ok) continue;
+            std::vector<uint32_t> cand(order.begin(), order.begin() + pb);
+            for (uint32_t k = pb; k <= pi; k++) if (mv_st[order[k]] == gen) cand.push_back(order[k]);
+            for (uint32_t k = pb; k <= pi; k++) if (mv_st[order[k]] != gen) cand.push_back(order[k]);
+            cand.insert(cand.end(), order.begin() + pi + 1, order.end());
+            const int64_t before = tsr_pivot_eval(units, order), after = tsr_pivot_eval(units, cand);
+            if (after > before) continue;
+            tsr_pivot_move mv;
+            mv.unit = u; mv.from = pi; mv.to = pb; mv.moved = count; mv.gain = before - after;
+            r.moves.push_back(mv);
+            order = cand;
+            valid_to = 0;
+        } else if (pb > pi) {                       // already in front of it: the pin only, when `before` is no ancestor of u
+            bool anc = false;
+            std::vector<uint32_t> st{ u };
+            std::vector<char> seen(n, 0);
+            while (!st.empty() && !anc) {
+                const uint32_t v = st.back();
+                st.pop_back();
+                for (uint32_t q : up[v]) {
+                    if (q == b) anc = true;
+                    else if (!seen[q]) { seen[q] = 1; st.push_back(q); }
+                }
+            }
+            if (anc) continue;
+        } else {
+            continue;
+        }
+        up[b].push_back(u);
+    }
+    if (valid_to == 0 && !r.moves.empty()) {
+        extend(n);
+        cur_total = m.score(snap[n], nullptr, 0, NONE);
+    }
+
     // every incremental score goes through here, so that a test can compare it with a full evaluation
     auto scored = [&](uint32_t start, const uint32_t * q, size_t len, uint32_t look) {
         const int64_t t = m.score(snap[start], q, len, look);
@@ -241,7 +307,7 @@ tsr_pivot_result tsr_pivot_run(const std::vector<tsr_pivot_unit> & units, const 
 
             ++gen;
             mv_st[u] = gen;
-            for (uint32_t q : units[u].preds) need_st[q] = gen;
+            for (uint32_t q : up[u]) need_st[q] = gen;
             uint32_t count = 1;
             int64_t  best = INT64_MAX;
             uint32_t best_p = NONE;
@@ -249,7 +315,7 @@ tsr_pivot_result tsr_pivot_run(const std::vector<tsr_pivot_unit> & units, const 
                 const uint32_t p = (uint32_t) pp, v = order[p];
                 if (need_st[v] == gen) {       // an ancestor: it joins the moved set (same order as the position after it)
                     mv_st[v] = gen;
-                    for (uint32_t q : units[v].preds) need_st[q] = gen;
+                    for (uint32_t q : up[v]) need_st[q] = gen;
                     if (++count > P.max_moved) break;
                     continue;
                 }
@@ -290,4 +356,17 @@ tsr_pivot_result tsr_pivot_run(const std::vector<tsr_pivot_unit> & units, const 
     r.order = order;
     r.cycles_after = cur_total;
     return r;
+}
+
+}  // namespace
+
+tsr_pivot_result tsr_pivot_run(const std::vector<tsr_pivot_unit> & units, const tsr_pivot_params & params,
+                               const tsr_pivot_score_hook * hook) {
+    tsr_pivot_result a = run_search(units, params, hook, false);
+    bool any = false;
+    for (const tsr_pivot_unit & x : units) any = any || x.before != NONE;
+    if (!any || !a.ok) return a;
+    // The leads change the starting order of the search; the result is kept when the model's time is lower than the search's without them (PV-25)
+    tsr_pivot_result b = run_search(units, params, hook, true);
+    return b.ok && b.cycles_after < a.cycles_after ? b : a;
 }

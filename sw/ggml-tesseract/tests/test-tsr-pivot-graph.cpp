@@ -1880,13 +1880,17 @@ static void test_memo_check_only() {
 
 // The indexer of a sparse-attention layer (SW-125, SW-126, PV-19, PV-20): llama.cpp's build_qsa_sel and the layer's projections wq, wk and wv in the
 // pinned graph's node order. FLASH_ATTN_EXT's sources q, k and v are expanded before its mask, so the projections and their consumers come first and the
-// indexer after them (the record list of the tiny Qwen4 model has that order: ggml_tesseract_pivot_qwen4). The score is an attention unit and the
-// selection a BLOCK unit; the region's other nodes cost nothing, the order is valid, and the matcher takes the region of the permuted graph again.
-// The pass only moves units to earlier places, so the projections stay in front of the score and no stream runs beneath the selection (PV-20).
+// indexer after them, the attention last (PV-20). The score is an attention unit and the selection a BLOCK unit; the region's other nodes cost nothing,
+// the order is valid, and the matcher takes the region of the permuted graph again. PV-25: the score leads the first projection (it goes in front of it,
+// with the indexer's own products), and the selection, which needs none of the projections' data, is hoisted in front of their consumers, so the
+// product streams beneath it. The attention reads q and k through a RESHAPE and a PERMUTE that llama.cpp expands in front of the mask's FILL: the pass puts
+// them right before the attention, so that the unit of the FILL does not read the query.
 struct qsa_layer {
     ggml_context * ctx = nullptr;
     ggml_cgraph * gf = nullptr;
     ggml_tensor *li = nullptr, *sel = nullptr, *top_k = nullptr, *mm_q = nullptr, *mm_k = nullptr, *mm_v = nullptr;
+    ggml_tensor *use_q = nullptr, *use_k = nullptr, *use_v = nullptr, *fa = nullptr;   // the consumers of the projections, the attention
+    ggml_tensor *view_q = nullptr, *view_k = nullptr;                                   // the plumbing the attention reads q and k through
     ~qsa_layer() { if (ctx != nullptr) ggml_free(ctx); }
 };
 static void build_qsa_layer(qsa_layer & b, int64_t T) {
@@ -1935,19 +1939,40 @@ static void build_qsa_layer(qsa_layer & b, int64_t T) {
     b.mm_q = ggml_mul_mat(c, wq, cur);
     b.mm_k = ggml_mul_mat(c, wk, cur);
     b.mm_v = ggml_mul_mat(c, wv, cur);
-    ggml_tensor * use = ggml_add(c, ggml_add(c, ggml_sum(c, b.mm_q), ggml_sum(c, b.mm_k)), ggml_sum(c, b.mm_v));
+    b.use_q = ggml_rms_norm(c, b.mm_q, 1e-6f);
+    b.use_k = ggml_rms_norm(c, b.mm_k, 1e-6f);
+    b.use_v = ggml_scale(c, b.mm_v, 0.5f);
+    // the attention (built by hand: only its op and sources matter here): q, k and v from the projections, the selection as its mask
+    b.fa = ggml_new_tensor_2d(c, GGML_TYPE_F32, 128, T);
+    b.fa->op = GGML_OP_FLASH_ATTN_EXT;
+    b.view_q = ggml_permute(c, ggml_reshape_3d(c, b.use_q, 128, 32, T), 0, 2, 1, 3);
+    b.view_k = ggml_permute(c, ggml_reshape_3d(c, b.use_k, 128, 4, T), 0, 2, 1, 3);
+    b.fa->src[0] = b.view_q;
+    b.fa->src[1] = b.view_k;
+    b.fa->src[2] = b.use_v;
+    b.fa->src[3] = b.sel;
     b.gf = ggml_new_graph(c);
-    ggml_build_forward_expand(b.gf, use);
+    ggml_build_forward_expand(b.gf, b.use_q);
+    ggml_build_forward_expand(b.gf, b.use_k);
+    ggml_build_forward_expand(b.gf, b.use_v);
     ggml_build_forward_expand(b.gf, cpy);
     ggml_build_forward_expand(b.gf, scat);
-    ggml_build_forward_expand(b.gf, b.sel);
+    ggml_build_forward_expand(b.gf, b.fa);
 }
 
 static void test_qsa_layer(int64_t T) {
     qsa_layer b;
     build_qsa_layer(b, T);
-    const std::vector<ggml_tensor *> orig = nodes_of(b.gf);
     CHECK(node_index(b.gf, b.mm_v) < node_index(b.gf, b.li) && node_index(b.gf, b.li) < node_index(b.gf, b.sel));      // the pinned order: projections first
+    CHECK(node_index(b.gf, b.sel) < node_index(b.gf, b.fa));
+    CHECK(node_index(b.gf, b.view_q) < node_index(b.gf, b.li));       // the attention's plumbing stands in front of the mask chain, as llama.cpp expands it
+    // the pass puts it before the attention first (the graph it analyses and remembers), and a second call changes nothing
+    tsr_pivot_sink_attention_views(b.gf);
+    CHECK(node_index(b.gf, b.fa) - node_index(b.gf, b.view_k) == 1 && node_index(b.gf, b.fa) - node_index(b.gf, b.view_q) == 3);
+    CHECK(node_index(b.gf, b.view_q) > node_index(b.gf, b.sel));
+    const std::vector<ggml_tensor *> orig = nodes_of(b.gf);
+    tsr_pivot_sink_attention_views(b.gf);
+    CHECK(nodes_of(b.gf) == orig);
     tsr_pivot_report rep;
     tsr_pivot_optimize(b.gf, card_dev(), tsr_pivot_params(), &rep);
     CHECK(rep.ran && rep.applied && !rep.refused);
@@ -1960,12 +1985,19 @@ static void test_qsa_layer(int64_t T) {
     CHECK(ub.cls == TSR_PIVOT_BLOCK && ub.body == tsr_pivot_costs::QSA_SELECT_BODY);
     const tsr_pivot_unit & ut = rep.graph.units[(size_t) unit_of(rep.graph, orig, b.top_k)];
     CHECK(ut.cls == TSR_PIVOT_GLUE && ut.body == 0);                                                                       // the top-k runs in QSA_SELECT
-    // PV-20: the projections stay in front of the score (the search moves units to earlier places only), so none lies between the score and the
-    // selection: the selection runs with no matrix product streaming beneath it
-    for (const ggml_tensor * mm : { b.mm_q, b.mm_k, b.mm_v }) {
-        CHECK(node_index(cg, mm) < node_index(cg, b.li));
-    }
-    CHECK(node_index(cg, b.li) < node_index(cg, b.sel));
+    // PV-25: the lead is the unit's field (the first of the projections the attention is fed by), the score goes in front of that product, and the
+    // selection stands behind its BEGIN and in front of its consumer: the product streams beneath the selection. The search is free to place the
+    // other, short products as the model wants
+    CHECK(unit_of(rep.graph, orig, b.mm_q) < unit_of(rep.graph, orig, b.li) && us.before == (uint32_t) unit_of(rep.graph, orig, b.mm_q));
+    CHECK(ub.movable);
+    CHECK(node_index(cg, b.li) < node_index(cg, b.mm_q));
+    CHECK(node_index(cg, b.mm_q) < node_index(cg, b.sel));
+    CHECK(node_index(cg, b.sel) < node_index(cg, b.use_q));
+    CHECK(node_index(cg, b.sel) < node_index(cg, b.fa));
+    CHECK(rep.cycles_after < rep.cycles_before);
+    // the plumbing of q and k stands right before the attention, behind the selection
+    CHECK(node_index(cg, b.sel) < node_index(cg, b.view_q->src[0]) && node_index(cg, b.sel) < node_index(cg, b.view_k->src[0]));
+    CHECK(node_index(cg, b.fa) - node_index(cg, b.view_k) == 1 && node_index(cg, b.fa) - node_index(cg, b.view_q) == 3);
     CHECK(tsr_pivot_check_order(orig, rep.graph, rep.node_order));
     // the permuted graph still has its region
     int i_sel = node_index(cg, b.sel);

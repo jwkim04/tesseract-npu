@@ -249,6 +249,7 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
     std::vector<char> epilogue((size_t) n, 0);                    // a MUL_MAT whose SCALE / softcap partner may fuse
     std::vector<int> mixer_up((size_t) n, -1);                    // the MUL_MAT of an HC_MIX group (the first weight MUL_MAT's partner): its up matrix
     std::vector<char> qsa_score((size_t) n, 0), qsa_sel((size_t) n, 0);   // the LIGHTNING_INDEXER and the TOP_K_MASK of an indexer region (PV-19)
+    std::vector<std::pair<int, int>> qsa_pairs;                   // (the LIGHTNING_INDEXER, the TOP_K_MASK) of each region (PV-25)
     std::vector<int32_t> router_experts((size_t) n, 0);           // a SOFT_MAX that heads a router chain: its expert count
     std::vector<int64_t> replay_body((size_t) n, 0);              // the first node of the gathers of a replay layer: the cost of its replay
     std::vector<std::pair<int, int>> spans;
@@ -340,6 +341,7 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
             absorbed[li] = absorbed[i] = 0;
             qsa_score[li] = 1;
             qsa_sel[i] = 1;
+            qsa_pairs.push_back({ li, i });
             break;
         }
         case GGML_OP_SOFT_MAX: {
@@ -618,6 +620,37 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
             x.issue = TSR_PIVOT_ISSUE_SHORT * n_records;
         }
     }
+    // ---- PV-25: the score of a sparse-attention layer leads the layer's projections. The attention that reads the selection is fed by the
+    // projections wq, wk and wv (through their norms, rotations and stores of the cache), found from the attention's preds a few units back and
+    // not through the selection; the score, with the products of the indexer it needs, goes in front of the first of them, so that the score's MVM
+    // work is ahead of theirs in the MVM queue and the selection can run while they stream.
+    for (const auto & pr : qsa_pairs) {
+        if (!dev.qsa_lead) break;
+        const uint32_t u_li = (uint32_t) g->unit_of[(size_t) pr.first], u_sel = (uint32_t) g->unit_of[(size_t) pr.second];
+        if (u_li >= u_sel) continue;
+        uint32_t fa = TSR_PIVOT_NONE;
+        for (uint32_t v = u_sel + 1; v < (uint32_t) n_units && fa == TSR_PIVOT_NONE; ++v) {
+            const tsr_pivot_unit & xv = g->units[v];
+            if (xv.cls == TSR_PIVOT_ATTN && std::binary_search(xv.preds.begin(), xv.preds.end(), u_sel)) fa = v;
+        }
+        if (fa == TSR_PIVOT_NONE) continue;
+        std::vector<std::pair<uint32_t, int>> work{ { fa, 0 } };
+        std::vector<uint32_t> seen{ fa };
+        uint32_t first = TSR_PIVOT_NONE;
+        for (size_t k = 0; k < work.size(); ++k) {
+            for (uint32_t q : g->units[work[k].first].preds) {
+                if (q == u_sel || std::find(seen.begin(), seen.end(), q) != seen.end()) continue;
+                seen.push_back(q);
+                if (g->units[q].cls == TSR_PIVOT_MVM) {
+                    if (q < u_li) first = std::min(first, q);     // a projection: the walk ends here
+                } else if (g->units[q].cls != TSR_PIVOT_MVM_ID && g->units[q].cls != TSR_PIVOT_BLOCK && work[k].second < 6) {
+                    work.push_back({ q, work[k].second + 1 });
+                }
+            }
+        }
+        g->units[u_li].before = first;
+        if (first != TSR_PIVOT_NONE) g->units[u_sel].movable = true;   // it needs none of the projections' data, so it runs while they stream
+    }
     return true;
 }
 
@@ -855,6 +888,50 @@ void tsr_pivot_stop_on_conflict(const tsr_pivot_report & rep) {
                "graph of its structure: %s. Run with TSR_PIVOT=0.", rep.n_nodes, rep.key, rep.why.c_str());
 }
 
+// PV-25: the attention of a sparse-attention layer reads q, k and v through plumbing nodes (VIEW, PERMUTE, RESHAPE of the rotated query and of
+// the cache planes), which llama.cpp expands in front of the nodes of the mask, so they come right before the first node of the mask chain, the FILL
+// of its zeros. A no-op joins the unit of the next compute node, so that unit would read the rotated query: the selection, which needs the FILL,
+// would depend on the query's rotation and could not run under the stream of the query's product. These nodes are put right before the attention,
+// where they belong, before the graph is analysed (a node's views follow their producers and precede their only readers, so the order stays valid;
+// the order is the same for every graph of a structure, and a second call changes nothing).
+void tsr_pivot_sink_attention_views(ggml_cgraph * cg) {
+    const int n = std::max(cg->n_nodes, 0);
+    std::vector<ggml_tensor *> w(cg->nodes, cg->nodes + n);
+    bool changed = false;
+    for (int f = 0; f < n; ++f) {
+        ggml_tensor * fa = w[(size_t) f];
+        if (fa->op != GGML_OP_FLASH_ATTN_EXT || fa->src[3] == nullptr) continue;
+        const ggml_tensor * m = fa->src[3];
+        while (m != nullptr && (m->op == GGML_OP_VIEW || m->op == GGML_OP_RESHAPE) && m->src[0] != nullptr) m = m->src[0];
+        if (m == nullptr || m->op != GGML_OP_TOP_K_MASK) continue;
+        std::unordered_set<const ggml_tensor *> moved;
+        for (int q = 0; q < 3; ++q) {
+            for (const ggml_tensor * t = fa->src[q]; t != nullptr && tsr_node_is_noop(t) && t->op != GGML_OP_NONE; t = t->src[0]) moved.insert(t);
+        }
+        std::vector<ggml_tensor *> rest, mv;
+        bool shared = false;                    // another node in front of the attention reads one of them: leave the graph alone
+        for (int j = 0; j < f; ++j) {
+            ggml_tensor * x = w[(size_t) j];
+            if (moved.count(x) != 0) {
+                mv.push_back(x);
+                continue;
+            }
+            for (int q = 0; q < GGML_MAX_SRC; ++q) shared = shared || (x->src[q] != nullptr && moved.count(x->src[q]) != 0);
+            rest.push_back(x);
+        }
+        if (shared || mv.empty()) continue;
+        bool tail = true;                       // already right before the attention
+        for (size_t k = 0; k < mv.size(); ++k) tail = tail && w[(size_t) f - mv.size() + k] == mv[k];
+        if (tail) continue;
+        std::vector<ggml_tensor *> out(rest);
+        out.insert(out.end(), mv.begin(), mv.end());
+        out.insert(out.end(), w.begin() + f, w.end());
+        w = std::move(out);
+        changed = true;
+    }
+    if (changed) std::copy(w.begin(), w.end(), cg->nodes);
+}
+
 void tsr_pivot_optimize(ggml_cgraph * cg, const tsr_pivot_dev & dev, const tsr_pivot_params & params, tsr_pivot_report * rep,
                         const std::function<void(std::vector<uint32_t> *)> * tamper, tsr_pivot_memo * memo) {
     using clock = std::chrono::steady_clock;
@@ -863,6 +940,7 @@ void tsr_pivot_optimize(ggml_cgraph * cg, const tsr_pivot_dev & dev, const tsr_p
     tsr_pivot_report & r = rep != nullptr ? *rep : local;
     r = tsr_pivot_report();
     r.n_nodes = (uint32_t) std::max(cg->n_nodes, 0);
+    if (dev.qsa_lead) tsr_pivot_sink_attention_views(cg);
     if (memo == nullptr) {
         search_and_apply(cg, dev, params, r, tamper);
     } else {
