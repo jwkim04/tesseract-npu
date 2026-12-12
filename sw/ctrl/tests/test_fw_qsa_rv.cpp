@@ -444,7 +444,7 @@ void make_planes(qcase & q, rng_t * r, uint32_t n_raw, uint32_t n_mem, bool pool
 // ---------------------------------------------------------------------------------------------
 // QSA_SELECT cases
 // ---------------------------------------------------------------------------------------------
-enum dist_t { D_RAND, D_TIES, D_ZERO, D_SAME, D_SPECIAL, D_TINY, D_RAMP, D_MANYZERO, D_TOPTIES, D_GRID };
+enum dist_t { D_RAND, D_TIES, D_ZERO, D_SAME, D_SPECIAL, D_TINY, D_RAMP, D_MANYZERO, D_TOPTIES, D_GRID, D_PERIOD, D_HALVES, D_NAN10, D_NAN70, D_STRIDE16, D_NAN1 };
 
 struct rowp {
     bool linear = true;
@@ -490,6 +490,17 @@ uint32_t draw(rng_t * r, dist_t d, uint32_t j, uint32_t n) {
         case D_GRID: return f2b(float(rng_below(r, 16)) * (1.0f / 16.0f));
         case D_TOPTIES: return rng_below(r, 8) == 0 ? f2b(1.0f) : f2b(float(rng_below(r, 900)) * (1.0f / 1000.0f));
         case D_MANYZERO: return rng_below(r, 40) == 0 ? f2b(float(std::fabs(rng_normal(r)))) : 0u;
+        // every fourth pool scores high and the rest low: a sample at a stride that is a multiple of four sees one class only, so the sample and
+        // band select must find that its band does not hold the K-th value and take the radix
+        case D_PERIOD: return (j & 3u) == 0u ? f2b(3.0f + float(std::fabs(rng_normal(r)))) : f2b(0.5f * float(std::fabs(rng_normal(r))));
+        // the first half scores high: the sample sees both halves, the K-th value lies in the first
+        case D_HALVES: return 2u * j < n ? f2b(2.0f + float(std::fabs(rng_normal(r)))) : f2b(float(std::fabs(rng_normal(r))));
+        // one pool in sixteen scores high, at a place that a sample of 512 keys from 8,192 pools (stride 16, from 8) never sees: more than K keys lie above
+        // the band's upper bound
+        case D_STRIDE16: return (j & 15u) == 3u ? f2b(5.0f + float(std::fabs(rng_normal(r)))) : f2b(float(std::fabs(rng_normal(r))));
+        case D_NAN10: return rng_below(r, 10) == 0 ? (rng_below(r, 2) == 0 ? 0x7FC00000u : 0xFFC00001u) : f2b(float(std::fabs(rng_normal(r))) * 2.0f);
+        case D_NAN1: return rng_below(r, 100) == 0 ? (rng_below(r, 2) == 0 ? 0x7FC00000u : 0xFFC00001u) : f2b(float(std::fabs(rng_normal(r))) * 2.0f);
+        case D_NAN70: return rng_below(r, 10) < 7 ? 0x7FC00000u : f2b(float(std::fabs(rng_normal(r))) * 2.0f);
     }
     return 0u;
 }
@@ -660,12 +671,26 @@ std::vector<selp> select_cases() {
     v.push_back({ "top-ties", 4, 12600, 64, 3100, { lin(0, 2000, 3, D_TOPTIES), lin(1, 2000, 0, D_TOPTIES), lin(2, 1500, 1, D_TOPTIES), lin(3, 2900, 2, D_TOPTIES), gen(0, 2000, 3, true, D_TOPTIES) } });
     v.push_back({ "grid-few-groups", 4, 2048, 64, 600, { lin(0, 200, 3, D_GRID), lin(1, 200, 0, D_GRID), lin(2, 230, 1, D_GRID), lin(0, 250, 2, D_GRID), lin(3, 240, 3, D_GRID), lin(0, 120, 0, D_GRID) } });
     v.push_back({ "k512", 1, 40000, 512, 9000, { lin(0, 512, 3), lin(0, 513, 3), lin(0, 1024, 2), lin(0, 8192, 3, D_RAND), lin(3, 8192, 0, D_TIES), lin(2, 2000, 3, D_MANYZERO), lin(0, 1500, 1, D_ZERO) } });
+    // the sample and band select (SW-140), K = 512: bands that do not hold the K-th value (a periodic row, an unbalanced one), NaN scores in the band's
+    // counting pass and so many that fewer than K candidates are left, ties wider than the buffer of the band (1,125 pools equal to the K-th value, more
+    // than the 1,024 it holds) and narrower (875), all equal, a sample of 1,024 keys, the sample's sizes at their limits, and K = 64 at nv = 512 (the
+    // smallest row it takes)
+    v.push_back({ "band-dist", 1, 60000, 512, 10000, { lin(0, 4096, 3, D_PERIOD), lin(1, 8192, 2, D_PERIOD), lin(2, 8192, 0, D_HALVES), lin(3, 6000, 1, D_NAN10), lin(0, 6000, 3, D_NAN70), lin(1, 6000, 2, D_NAN1), lin(0, 3000, 0, D_NAN1),
+                                                     lin(0, 3000, 0, D_SPECIAL), lin(0, 1500, 2, D_PERIOD), lin(0, 8192, 1, D_STRIDE16), lin(1, 8192, 3, D_STRIDE16), lin(1, 2047, 3, D_RAND), lin(0, 2048, 0, D_RAND), lin(0, 4999, 1, D_RAND), lin(0, 5000, 2, D_RAND) } });
+    v.push_back({ "band-ties", 1, 60000, 512, 10000, { lin(0, 9000, 3, D_TOPTIES), lin(0, 7000, 2, D_TOPTIES), lin(0, 3000, 0, D_SAME), lin(0, 3000, 1, D_ZERO), lin(1, 2500, 3, D_MANYZERO),
+                                                     lin(2, 2048, 3, D_GRID), lin(0, 6000, 0, D_TIES) } });
+    v.push_back({ "band-large", 1, 110000, 512, 25000, { lin(0, 19999, 3, D_RAND), lin(0, 20000, 0, D_RAND), lin(1, 24000, 2, D_PERIOD), lin(0, 26000, 0, D_HALVES) } });
+    v.push_back({ "band-small-k", 4, 16384, 64, 4200, { lin(0, 512, 3, D_RAND), lin(0, 511, 0, D_RAND), lin(0, 600, 1, D_RAND), lin(0, 2000, 3, D_RAND), lin(1, 2000, 1, D_SPECIAL), lin(2, 1500, 2, D_GRID), lin(0, 4000, 0, D_TIES) } });
     // one row per case, K = 512, for the cycle counts of the record (the "core cycles" of the run line, with --only meas-)
     v.push_back({ "meas-512", 1, 8192, 512, 1100, { lin(0, 512, 0) } });
     v.push_back({ "meas-513", 1, 8192, 512, 1100, { lin(0, 513, 0) } });
     v.push_back({ "meas-2048", 1, 16384, 512, 2100, { lin(0, 2048, 0) } });
     v.push_back({ "meas-1024", 1, 8192, 512, 1100, { lin(0, 1024, 0) } });
+    v.push_back({ "meas-1440", 1, 8192, 512, 1500, { lin(0, 1440, 0) } });
+    v.push_back({ "meas-4096", 1, 40000, 512, 4200, { lin(0, 4096, 0) } });
     v.push_back({ "meas-8192", 1, 40000, 512, 8300, { lin(0, 8192, 0) } });
+    v.push_back({ "meas-16384", 1, 70000, 512, 16500, { lin(0, 16384, 0) } });
+    v.push_back({ "meas-32768", 1, 140000, 512, 33000, { lin(0, 32768, 0) } });
     v.push_back({ "meas-8192-a1", 1, 40000, 512, 8300, { lin(1, 8192, 0) } });
     v.push_back({ "meas-8192-zero", 1, 40000, 512, 8300, { lin(0, 8192, 0, D_ZERO) } });
     v.push_back({ "meas-8192-gen", 1, 40000, 512, 8300, { gen(0, 8192, 0, false) } });
