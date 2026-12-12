@@ -240,6 +240,10 @@ void fill_record(rec * r, const pl::dev_cfg & cfg, const rec * begin) {
         }
         r->rd_bytes = r->w_bytes + (uint64_t) T * U * (K / 16u) * 64ull + (uint64_t) T * U * 4ull;
         r->wr_bytes = (uint64_t) T * U * ((N + 15u) / 16u) * 64ull;
+        if ((a[opl::mmid::FLAGS] & opl::mmid::FLAG_FOLD) != 0u) {       // FOLD: one row of the sum, the weights line read
+            r->wr_bytes = (uint64_t) ((N + 15u) / 16u) * 64ull;
+            r->rd_bytes += 64ull;
+        }
         break;
     }
     default: {

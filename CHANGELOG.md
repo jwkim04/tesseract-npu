@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versioning i
 
 ## [Unreleased]
 
+### Added
+
+- MUL_MAT_ID FLAGS bit 0 (FOLD): for one token the down projection also multiplies the slots by the router's weights and adds them in
+  slot order, as `build_moe_ffn`'s `ffn_moe_weighted` MUL, views and ADD chain do, with the same operations: the results are
+  bit-identical. The builder takes the group by structure and replaces those records; `TSR_MOE_FOLD=0` turns it off. SW-136.
+
+### Changed
+
+- A launch reads the expert numbers of a layer once for its single-token MUL_MAT_ID records (the up and down projections reuse the
+  gate-up's), and the down projection's scale table and router weights are joined after its first MVMs are queued. SW-137.
+- MOE_ROUTE's selection rejects most words by one compare of the raw bits against the k-th key. The selected experts and their
+  order are unchanged. SW-135.
+
 ## [1.9.0] - 2026-12-12
 
 Basis ABI 1. Targets Tesseract Core capability 1.0. Qwen4 35B-A3B (llama.cpp `qwen4exp`) runs on the device in full

@@ -990,7 +990,9 @@ an optional per-expert output scale. The backend fuses llama.cpp's router nodes 
 views) into one MOE_ROUTE record, and the scale nodes (reshape, repeat, get_rows, mul) into the MUL_MAT_ID
 record of the down projection. The combine follows ggml's order: the expert output is multiplied by its scale
 and then by its router weight after the down MVM, and the outputs are added in slot order, so the
-model-level KL compares like with like.
+model-level KL compares like with like. For one token the down record also does this combine itself (FLAGS bit FOLD,
+SW-136): the multiplication by the router weight and the sum run on the VU under the next expert's MVM, with the
+same operations and the same order, so the bits do not change.
 
 Device-only example with the TOPK op (a C++ kernel of the control core, one token, 8 experts, a gate-up
 matrix 2816 → 1408 in Q4_K and a down matrix 704 → 2816 in Q8_0, the router weight multiplied into h

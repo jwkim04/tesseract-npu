@@ -291,6 +291,14 @@ struct tsr_moe_scale {
     int mmid = -1, repeat = -1, get_rows = -1, mul = -1;
     const ggml_tensor * table = nullptr;     // the F32 tensor of n_expert elements (a leaf: the weight, or the scheduler's copy of its reshaped view)
 };
+// The fold group (SW-136) of the down MUL_MAT_ID `mmid` of build_moe_ffn: the MUL by the router's weights (`mul`, ffn_moe_weighted), the
+// n_used VIEWs of its result (no device work) and the ADD chain over them, ((v_0 + v_1) + v_2) ... (`adds`, in order; the last one's
+// tensor is ffn_moe_out). The MUL_MAT_ID record with FLAG_FOLD computes all of it for one token: its DST is the last ADD's tensor.
+struct tsr_moe_fold {
+    int mmid = -1, mul = -1;
+    std::vector<int> adds;
+    const ggml_tensor * weights = nullptr;   // the MUL's src[1]: F32 [1, n_used, T], contiguous
+};
 
 // The SSM_CONV record of a Gated DeltaNet layer (SW §7.10): the SSM_CONV node with its CONCAT absorbed, the state CPY
 // (nullptr in probe mode) and an optional SILU. False with *why if the group cannot be expressed as one record.
@@ -454,9 +462,10 @@ struct tsr_fusion {
     // to the MUL_MAT's position), whether or not the image has the fused kind: a head stored in row blocks lowers the chain per
     // block. -1 for none. softcap_mid / softcap_tail above are set only when the image has MUL_MAT_SOFTCAP.
     std::vector<int32_t> cap_first, cap_mid, cap_tail;
-    std::vector<int32_t> route_of, scale_of;
+    std::vector<int32_t> route_of, scale_of, fold_of;
     std::vector<tsr_moe_route> routes;
     std::vector<tsr_moe_scale> scales;
+    std::vector<tsr_moe_fold> folds;                      // fold_of[i]: the index of the group of the MUL_MAT_ID i (SW-136), else -1
     // SSM_CONV groups (tsr_lower_conv_group): for the SSM_CONV node i, the CONCAT, the state CPY (both earlier in the
     // graph) and the SILU (later) that its record absorbs; -1 for no group (silu: the group without SILU)
     std::vector<int32_t> conv_concat, conv_cpy, conv_silu;
@@ -513,6 +522,9 @@ bool tsr_fuse_pair_shape(const ggml_tensor * node, const ggml_tensor * u);
 bool tsr_softcap_shape(const ggml_cgraph * cg, int k, int * mid, int * tail);
 bool tsr_moe_route_match(const ggml_cgraph * cg, int i, tsr_moe_route * out);
 bool tsr_moe_scale_match(const ggml_cgraph * cg, int i, tsr_moe_scale * out);
+// The fold group of the MUL_MAT_ID i, by structure (no token count, no address): the MUL, the VIEWs and the ADD chain of build_moe_ffn with
+// the use counts that make the MUL and the ADDs but the last unobserved. The builder takes it for one token (T = 1, n_used >= 2).
+bool tsr_moe_fold_match(const ggml_cgraph * cg, int i, tsr_moe_fold * out);
 bool tsr_conv_group_shape(const ggml_cgraph * cg, int i, tsr_conv_shape * out);
 bool tsr_gdn_state_shape(const ggml_cgraph * cg, int i, tsr_gdn_shape * out);
 
@@ -522,13 +534,15 @@ bool tsr_gdn_state_shape(const ggml_cgraph * cg, int i, tsr_gdn_shape * out);
 // tokens (SW-76) the MOE_ROUTE record writes them to the device scratch (env.scratch) and two CPY records move them into
 // the ARGSORT and DIV tensors, because the allocator may have put those where the logits of a later tile still are;
 // tsr_lower_mul_mat_id: the MUL_MAT_ID record of a node, with the table of its src[3] scale or of the scale group (sc != nullptr,
-// the record then writes the MUL_MAT_ID's own tensor); w: the resolved weights (nullptr in probe mode). False with *why if a record cannot
+// the record then writes the MUL_MAT_ID's own tensor); fold (with the graph cg): the fold group, the record then writes its last ADD's
+// tensor (SW-136); w: the resolved weights (nullptr in probe mode). False with *why if a record cannot
 // be expressed or the firmware's planner refuses it.
 constexpr uint32_t TSR_MOE_ROUTE_RECS = 3;
 bool tsr_lower_moe_route(const tsr_build_env & env, const ggml_cgraph * cg, const tsr_moe_route & g, tsr_rec * recs, uint32_t * n,
                          std::string * why);
 bool tsr_lower_mul_mat_id(const tsr_build_env & env, bool probe, const ggml_tensor * node, const tsr_moe_scale * sc,
-                          const tsr_moe_w * w, tsr_rec * out, std::string * why);
+                          const tsr_moe_w * w, tsr_rec * out, std::string * why, const tsr_moe_fold * fold = nullptr,
+                          const ggml_cgraph * cg = nullptr);
 // The CPY record that moves the scaled MUL_MAT_ID result into the MUL's tensor (src: the MUL_MAT_ID's tensor).
 bool tsr_lower_moe_scale_copy(const tsr_build_env & env, const ggml_tensor * mmid, const ggml_tensor * mul, tsr_rec * out,
                               std::string * why);

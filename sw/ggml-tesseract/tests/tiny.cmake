@@ -587,6 +587,14 @@ if (TARGET llama-completion AND TSR_FW_ELF)
                          ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_TMAX=4;LLAMA_ATTN_ROT_DISABLE=1")
 endif()
 
+# The MUL_MAT_ID fold (SW-136): the tiny MoE models generate the same logits with the fold off and on, bit for bit (test_moe_fold.sh).
+if (TSR_FW_ELF)
+    add_test(NAME ggml_tesseract_moe_fold
+             COMMAND bash ${CMAKE_CURRENT_LIST_DIR}/test_moe_fold.sh $<TARGET_FILE:klcheck> ${TSR_TINY_MODEL_DIR}
+                     ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/moe_fold)
+    set_tests_properties(ggml_tesseract_moe_fold PROPERTIES TIMEOUT 900)
+endif()
+
 # ---- the profile report (sw/tools/prof, docs/prof-dbg.md "The profile report") ----------------------
 # TSR_DUMP_PLAN on a tiny MoE model and a tiny dense Gemma 4 on the simulator: the dump's files, the same generated text as
 # without it, prof_report.py's report.html / trace.perfetto.json / summary.json and the rules of the page. The ideal MVM

@@ -55,6 +55,7 @@ constexpr uint64_t LINE = 64u;
 uint32_t H(uint32_t ch, uint64_t beat) { return (ch << 28) | uint32_t(beat & 0x0FFFFFFFu); }
 
 const char * g_image = nullptr;
+double g_logit_scale = 2.0;          // the standard deviation of the host logits (perf mode sets it)
 
 // ---------------------------------------------------------------------------
 // The list: records, host data, expected written ranges
@@ -140,7 +141,8 @@ void add_ranges(std::vector<ival_t> & v, const rec & r) {
         line(r.a[mr::W], 0, tsr::plan::vu_lines(T * k));
     } else {
         const uint32_t nu = r.a[mi::N_USED], T = r.a[mi::T], yl = (r.a[mi::N] + 15u) / 16u;
-        for (uint32_t i = 0; i < T * nu; ++i) line(r.a[mi::DST], uint64_t(i) * r.a[mi::DST_STRIDE], yl);
+        if ((r.a[mi::FLAGS] & mi::FLAG_FOLD) != 0u) line(r.a[mi::DST], 0, yl);       // FOLD: the sum, one row
+        else for (uint32_t i = 0; i < T * nu; ++i) line(r.a[mi::DST], uint64_t(i) * r.a[mi::DST_STRIDE], yl);
     }
 }
 std::vector<ival_t> merged(std::vector<ival_t> v) {
@@ -188,6 +190,10 @@ bool expected(suite & s, std::vector<std::vector<uint8_t>> * out) {
         const int st = r.kind == tsr::opl::K_MOE_ROUTE ? tsr::ref::moe_route_ref(v, r.a) : tsr::ref::mul_mat_id_ref(v, r.a, 4);
         CHECK(st == tsr::ref::MM_OK, "%s: reference of op %u failed (%d)", s.name, r.index, st);
         ok = ok && st == tsr::ref::MM_OK;
+    }
+    // the bytes of every output range after the whole list (the DUT's DRAM is compared at the end; a later record may overwrite the
+    // ids and weights tensors of an earlier one, as the allocator reuses them from layer to layer)
+    for (auto & r : s.recs) {
         std::vector<ival_t> rg;
         add_ranges(rg, r);
         for (const ival_t & x : rg) out->push_back(std::vector<uint8_t>(v.ch[x.ch] + x.lo * LINE, v.ch[x.ch] + x.hi * LINE));
@@ -315,7 +321,7 @@ rec make_route(suite & s, alloc & al, uint32_t n, uint32_t k, uint32_t T, uint32
     r.a[mr::FLAGS] = 0;
     const uint32_t h = r.a[mr::LOGITS];
     s.fills.push_back([=](tsr_sim * sim, rng_t * rg) {
-        put_f32_rows(sim, rg, h, T, ls, n, 2.0);
+        put_f32_rows(sim, rg, h, T, ls, n, g_logit_scale);
         if (mode == L_RANDOM) return;
         for (uint32_t t = 0; t < T; ++t) {
             uint8_t * row = tsr_sim_dram(sim, h >> 28) + (uint64_t(h & 0x0FFFFFFFu) + uint64_t(t) * ls) * LINE;
@@ -516,6 +522,124 @@ suite suite_mmid_group(uint32_t t_max) {
     return s;
 }
 
+// FOLD (SW-136): a T = 1 record that also forms the weighted sum of its slots. The weights are host words
+// (wmode 0: positive and normalized like a router's, 1: any sign and size, with subnormals and inf, the roundings and the
+// special cases of FM / FA) or the output of a MOE_ROUTE of the list (route_w handle).
+rec make_fold(suite & s, alloc & al, uint32_t fmt, uint32_t N, uint32_t K, uint32_t nu, uint32_t ne, bool shared_x, bool scale,
+              int wmode, uint32_t route_w = 0u, uint32_t ids_h = 0u, uint32_t xch = 0, uint32_t ych = 1, uint32_t wch = 2) {
+    rec r = make_mmid(s, al, fmt, N, K, 1, nu, ne, shared_x, scale, ids_h, ids_h != 0u ? 64u : 4u * nu, xch, ych);
+    r.a[mi::FLAGS] = mi::FLAG_FOLD;
+    if (route_w != 0u) {
+        r.a[mi::DST_STRIDE] = route_w;
+    } else {
+        r.a[mi::DST_STRIDE] = H(wch, al.take(wch, 2));
+        const uint32_t wh = r.a[mi::DST_STRIDE];
+        s.fills.push_back([=](tsr_sim * sim, rng_t * rg) {
+            std::vector<uint32_t> w(16u, 0u);
+            for (uint32_t j = 0; j < nu; ++j) {
+                if (wmode == 0) {
+                    w[j] = f2u(0.05f + 0.4f * float(rng_below(rg, 1000u)) / 1000.0f);
+                } else {
+                    static const uint32_t sp[] = { 0x00000001u, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x3F800000u, 0xBF800000u, 0x007FFFFFu, 0x7F7FFFFFu };
+                    w[j] = rng_below(rg, 3u) == 0u ? sp[rng_below(rg, 8u)] : f2u(float(rng_normal(rg) * 3.0));
+                }
+            }
+            put_words(sim, wh, w);
+        });
+    }
+    return r;
+}
+
+suite suite_fold() {
+    suite s{};
+    s.name = "fold";
+    s.cfg = base_cfg(4u << 20);
+    s.seed = 0xF01D;
+    alloc al;
+    const uint32_t Q8 = TSR_FMT_Q8_0, Q4 = TSR_FMT_Q4_K;
+    s.recs.push_back(make_fold(s, al, Q8, 192, 128, 4, 16, false, false, 0));          // the down form, router-like weights
+    s.recs.push_back(make_fold(s, al, Q8, 192, 128, 8, 16, false, true, 0));           // with the scale table (Gemma 4 26B-A4B)
+    s.recs.push_back(make_fold(s, al, Q4, 256, 512, 8, 16, false, false, 1));          // any weights: signs, subnormals, inf, overflow
+    s.recs.push_back(make_fold(s, al, Q8, 64, 64, 2, 8, true, true, 1));               // k = 2, one x row shared by the slots
+    s.recs.push_back(make_fold(s, al, Q8, 112, 96, 16, 32, false, false, 1));          // k = 16, N % 32 != 0
+    {   // ids and weights from a MOE_ROUTE of the list (the dependency on its ST)
+        rec rt = make_route(s, al, 16, 4, 1, 0, 8, L_RANDOM, 2, 3, 0);
+        s.recs.push_back(rt);
+        const uint32_t ri = uint32_t(s.recs.size()) - 1u;
+        rec m1 = make_fold(s, al, Q8, 128, 64, 4, 16, false, true, 0, rt.a[mr::W], rt.a[mr::IDS], 3, 0);
+        m1.deps = { ri };
+        s.recs.push_back(m1);
+        rec m2 = make_fold(s, al, Q4, 256, 256, 4, 16, false, false, 0, rt.a[mr::W], rt.a[mr::IDS], 1, 2);
+        m2.deps = { ri };
+        s.recs.push_back(m2);
+    }
+    return s;
+}
+
+// SW-137: the launch's cache of the expert numbers. A MOE_ROUTE record starts a new epoch; the records with T = 1 behind it that read its ids
+// (the gate-up, the down with the scale table, the down with the FOLD) reuse the numbers of the first. A second MOE_ROUTE that writes the SAME
+// ids and weights tensors (the allocator reuses them for the next layer) with other logits must give its own records its own numbers,
+// whatever their handle: the references see the second route's ids, a stale cache would not. Host-written ids shared by two records, and
+// records with other N_USED or another ids handle in between, are the cases around it.
+suite suite_idscache() {
+    suite s{};
+    s.name = "idscache";
+    s.cfg = base_cfg(4u << 20);
+    s.seed = 0x1DC;
+    alloc al;
+    const uint32_t Q8 = TSR_FMT_Q8_0, Q4 = TSR_FMT_Q4_K;
+    auto add_layer = [&](const rec & rt, uint32_t ri, bool second) {
+        rec g = make_mmid(s, al, Q4, 128, 256, 1, 4, 16, true, false, rt.a[mr::IDS], 64u, 3, 0);                    // gate-up form: a miss
+        g.deps = { ri };
+        s.recs.push_back(g);
+        const uint32_t gi = uint32_t(s.recs.size()) - 1u;
+        rec u = make_mmid(s, al, Q4, 128, 256, 1, 4, 16, true, false, rt.a[mr::IDS], 64u, 3, 1);                    // the up: a hit
+        u.deps = { gi };
+        s.recs.push_back(u);
+        rec d = make_fold(s, al, Q8, 128, 64, 4, 16, false, !second, 0, rt.a[mr::W], rt.a[mr::IDS], 1, 2);        // the down: a hit, FOLD, the scale table or not
+        d.deps = { gi + 1 };
+        s.recs.push_back(d);
+        rec d2 = make_mmid(s, al, Q8, 128, 64, 1, 4, 16, false, true, rt.a[mr::IDS], 64u, 2, 3);                    // the down with the scale table: a hit, lazy scale
+        d2.deps = { gi + 2 };
+        s.recs.push_back(d2);
+        return uint32_t(s.recs.size()) - 1u;
+    };
+    rec r1 = make_route(s, al, 16, 4, 1, 0, 8, L_RANDOM, 2, 3, 0);
+    s.recs.push_back(r1);
+    const uint32_t last1 = add_layer(r1, uint32_t(s.recs.size()) - 1u, false);
+    rec r2 = make_route(s, al, 16, 4, 1, 0, 8, L_RANDOM, 0, 1, 2);       // other logits ...
+    r2.a[mr::IDS] = r1.a[mr::IDS];                                       // ... for the same ids and weights tensors
+    r2.a[mr::W] = r1.a[mr::W];
+    r2.deps = { last1 };
+    s.recs.push_back(r2);
+    add_layer(r2, uint32_t(s.recs.size()) - 1u, true);
+    {   // host ids read by two records, then by a record of another N_USED at the same handle
+        rec a = make_mmid(s, al, Q8, 64, 64, 1, 4, 16, true, true, 0, 16, 0, 1);
+        s.recs.push_back(a);
+        rec b = make_mmid(s, al, Q8, 64, 64, 1, 4, 16, true, true, a.a[mi::IDS], 16, 1, 2);
+        b.deps = { uint32_t(s.recs.size()) - 1u };
+        s.recs.push_back(b);
+        rec c = make_mmid(s, al, Q8, 64, 64, 1, 2, 16, true, true, a.a[mi::IDS], 16, 2, 3);
+        c.deps = { uint32_t(s.recs.size()) - 1u };
+        s.recs.push_back(c);
+    }
+    return s;
+}
+
+// FOLD records the planner refuses: T > 1, k = 1, an unknown flag bit.
+suite err_fold(int what) {
+    suite s{};
+    s.name = "err_fold";
+    s.cfg = base_cfg(4u << 20);
+    s.seed = 0xF0E;
+    alloc al;
+    rec r = make_fold(s, al, TSR_FMT_Q8_0, 64, 64, what == 1 ? 1u : 4u, 8, false, false, 0);
+    if (what == 0) r.a[mi::T] = 2;
+    if (what == 2) r.a[mi::FLAGS] = mi::FLAG_FOLD | 2u;
+    s.recs.push_back(r);
+    return s;
+}
+
 // Small SPMs. The pending table of 4,096 experts (256 slots) does not fit the one-tile block (448 lines) at T_MAX 8
 // and fits it exactly at T_MAX 4. The tight SPM has a ring of 2,896 lines for tiles of 4 rows of 329 lines (a
 // little under nine rows): two full tiles fit, but after a one-row tile (an expert above 256) a full tile and the
@@ -642,7 +766,7 @@ suite err_suite(int which) {
 
 int main(int argc, char ** argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s IMAGE suite|errors [--scheds N]\n", argv[0]);
+        fprintf(stderr, "usage: %s IMAGE suite|errors|perf [--scheds N]\n", argv[0]);
         return 2;
     }
     g_image = argv[1];
@@ -672,6 +796,26 @@ int main(int argc, char ** argv) {
         }
         suite tt = suite_mmid_tight();
         run_scheds(tt, n_sched);
+        suite fo = suite_fold();
+        run_scheds(fo, n_sched);
+        suite ic = suite_idscache();
+        run_scheds(ic, n_sched);
+    } else if (mode == "perf") {
+        // The cost of MOE_ROUTE at the production shapes (decode, T = 1): the core cycles and RISC-V instructions of a
+        // list of 24 routing records (its own logits each), fixed schedule, to compare two builds of the selection.
+        const struct { uint32_t n, k; double sd; } shapes[] = { { 128, 8, 1.0 }, { 128, 8, 3.0 }, { 256, 8, 0.5 }, { 256, 8, 1.0 },
+                                                                 { 256, 8, 2.0 }, { 256, 8, 4.0 }, { 512, 16, 2.0 } };
+        for (const auto & sh : shapes) {
+            suite s{};
+            s.name = "perf";
+            s.cfg = base_cfg(4u << 20);
+            s.seed = 0x9E4F + sh.n + uint64_t(sh.sd * 8);
+            alloc al;
+            g_logit_scale = sh.sd;
+            for (uint32_t i = 0; i < 24; ++i) s.recs.push_back(make_route(s, al, sh.n, sh.k, 1, 0, 8, L_RANDOM, i % 4, (i + 1) % 4, (i + 2) % 4));
+            printf("perf: %u experts, %u used, logits sd %.1f\n", sh.n, sh.k, sh.sd);
+            run_scheds(s, 1u);
+        }
     } else if (mode == "errors") {
         const uint32_t BAD = tsr::opl::RET_BAD_RECORD;
         const err_case cases[] = {
@@ -685,6 +829,9 @@ int main(int argc, char ** argv) {
             { "grouped: bad id, middle pair", [] { return err_suite(7); }, 1u, TSR_LCQ_R0_STATUS_TILE_ERR },
             { "grouped: negative id, last pair", [] { return err_suite(8); }, 1u, TSR_LCQ_R0_STATUS_TILE_ERR },
             { "grouped: id 300 of 300 experts", [] { return err_suite(9); }, 1u, TSR_LCQ_R0_STATUS_TILE_ERR },
+            { "FOLD with T > 1", [] { return err_fold(0); }, BAD, TSR_LCQ_R0_STATUS_KERNEL_ERR },
+            { "FOLD with one slot", [] { return err_fold(1); }, BAD, TSR_LCQ_R0_STATUS_KERNEL_ERR },
+            { "FOLD with an unknown flag", [] { return err_fold(2); }, BAD, TSR_LCQ_R0_STATUS_KERNEL_ERR },
         };
         for (const err_case & c : cases) run_err(c);
     } else {

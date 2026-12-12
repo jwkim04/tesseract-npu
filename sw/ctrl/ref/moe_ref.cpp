@@ -73,7 +73,9 @@ int moe_route_ref(const dram_view & d, const uint32_t a[9]) {
 int mul_mat_id_ref(const dram_view & d, const uint32_t a[17], uint32_t threads) {
     namespace m = opl::mmid;
     const uint32_t fmt = a[m::FMT], N = a[m::N], K = a[m::K], T = a[m::T], nu = a[m::N_USED], ne = a[m::N_EXPERT];
-    if (a[m::FLAGS] != 0u || nu == 0u || nu > m::MAX_USED || ne == 0u || T == 0u) return MM_BAD_RECORD;
+    const bool fold = (a[m::FLAGS] & m::FLAG_FOLD) != 0u;
+    if ((a[m::FLAGS] & ~m::FLAGS_KNOWN) != 0u || nu == 0u || nu > m::MAX_USED || ne == 0u || T == 0u ||
+        (fold && (T != 1u || nu < 2u))) return MM_BAD_RECORD;
     const plan::dev_cfg cfg = {65536u, 8u, 32768u};
     if (plan::mm_plan(cfg, fmt, N, K, 1u, nullptr) == opl::RET_BAD_RECORD) return MM_BAD_RECORD;
     const uint32_t x_lines = K / 16u, y_lines = plan::ceil_div(N, 16u);
@@ -87,6 +89,14 @@ int mul_mat_id_ref(const dram_view & d, const uint32_t a[17], uint32_t threads) 
     }
     const uint64_t row_beats = tsr_row_beats(fmt, K);
     const uint64_t w_need = uint64_t(tsr_rows_per_ch(N, d.num_ch)) * row_beats;
+    // FOLD: the weights, and the sum of the slots in ggml's order (the MUL by the weights, then the ADD chain of
+    // build_moe_ffn: ((e_0 + e_1) + e_2) ...), one row of N for the token.
+    std::vector<uint32_t> wts(fold ? nu : 0u), acc(fold ? N : 0u);
+    if (fold) {
+        const uint8_t * wp = at(d, a[m::DST_STRIDE], 0, LINE);
+        if (wp == nullptr) return MM_RANGE;
+        for (uint32_t j = 0; j < nu; ++j) wts[j] = rd32(wp + 4u * j);
+    }
     for (uint32_t t = 0; t < T; ++t) {
         for (uint32_t j = 0; j < nu; ++j) {
             const uint8_t * ip = at_bytes(d, a[m::IDS], uint64_t(t) * a[m::IDS_STRIDE] + 4u * j, 4u);
@@ -97,7 +107,7 @@ int mul_mat_id_ref(const dram_view & d, const uint32_t a[17], uint32_t threads) 
             if ((w_off + w_need) * LINE > d.ch_bytes) return MM_RANGE;
             const uint8_t * xp = at(d, a[m::X], uint64_t(t) * a[m::X_TOK_STRIDE] + uint64_t(j) * a[m::X_SLOT_STRIDE],
                                     uint64_t(x_lines) * LINE);
-            uint8_t * yp = at(d, a[m::DST], uint64_t(t * nu + j) * a[m::DST_STRIDE], uint64_t(y_lines) * LINE);
+            uint8_t * yp = at(d, a[m::DST], fold ? 0u : uint64_t(t * nu + j) * a[m::DST_STRIDE], uint64_t(y_lines) * LINE);
             if (xp == nullptr || yp == nullptr) return MM_RANGE;
             for (uint32_t i = 0; i < K; ++i) x[i] = rdf(xp + 4u * i);
             mulmat_ref_token(d, fmt, N, K, w_off, x.data(), nullptr, y.data(), threads);
@@ -105,7 +115,19 @@ int mul_mat_id_ref(const dram_view & d, const uint32_t a[17], uint32_t threads) 
                 uint32_t v;
                 std::memcpy(&v, &y[i], 4);
                 if (has_scale) v = tsr_ref_vop_elem(TSR_VOP_FUNC_MULC, v, 0u, scale[e]);
+                if (fold) {
+                    v = tsr_ref_vop_elem(TSR_VOP_FUNC_MUL, v, wts[j], 0u);
+                    acc[i] = j == 0u ? v : tsr_ref_vop_elem(TSR_VOP_FUNC_ADD, acc[i], v, 0u);
+                    continue;
+                }
                 wr32(yp + 4u * i, v);
+            }
+            if (fold) {
+                if (j + 1u == nu) {
+                    for (uint32_t i = 0; i < N; ++i) wr32(yp + 4u * i, acc[i]);
+                    std::memset(yp + 4u * uint64_t(N), 0, size_t(uint64_t(y_lines) * LINE - 4u * uint64_t(N)));
+                }
+                continue;
             }
             std::memset(yp + 4u * uint64_t(N), 0, size_t(uint64_t(y_lines) * LINE - 4u * uint64_t(N)));
         }

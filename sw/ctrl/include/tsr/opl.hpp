@@ -404,12 +404,16 @@ constexpr uint32_t TILE_TOKENS = 64u;                     // tokens per tile (th
 // matrix of N_USED words per token, rows IDS_STRIDE bytes apart (a multiple of 4), at a line-aligned
 // handle. An id outside [0, N_EXPERT) makes the op fail with DRAM_RANGE on its MVM (TILE_ERR on this
 // op, never a panic). SCALE: HANDLE_NONE or an f32 table of N_EXPERT words at a line-aligned handle.
-// FLAGS must be 0.
+// FLAGS: see FLAG_FOLD (others must be 0).
 namespace mmid {
 constexpr uint32_t DST = 0, DST_STRIDE = 1, X = 2, X_SLOT_STRIDE = 3, X_TOK_STRIDE = 4, IDS = 5, IDS_STRIDE = 6,
                    W_OFF = 7, EXP_STRIDE = 8, FMT = 9, N = 10, K = 11, T = 12, N_USED = 13, N_EXPERT = 14,
                    SCALE = 15, FLAGS = 16, NARGS = 17;
 constexpr uint32_t MAX_USED = 16u, MAX_EXPERTS = 4096u;
+// FLAGS bit 0, FOLD (T = 1, N_USED >= 2): the record also forms the weighted sum of the slots, y = ((e_0 + e_1) + e_2) ...
+// with e_j = FM(y_j, w_j) (build_moe_ffn's `ffn_moe_weighted` MUL and ADD chain). DST is one row of N elements and
+// DST_STRIDE the handle (line-aligned) of the weights: N_USED packed f32 of the token, what MOE_ROUTE writes.
+constexpr uint32_t FLAG_FOLD = 1u, FLAGS_KNOWN = FLAG_FOLD;
 }  // namespace mmid
 
 // The GDN kinds (SW §7.10): composed from existing VU operations and the DMA.
@@ -997,7 +1001,7 @@ constexpr uint32_t check_args(uint32_t kind, const uint32_t * a, uint32_t n_args
             ok = a[moer::FLAGS] == 0u;
             break;
         case K_MUL_MAT_ID:
-            ok = a[mmid::FLAGS] == 0u && (a[mmid::IDS_STRIDE] & 3u) == 0u;
+            ok = (a[mmid::FLAGS] & ~mmid::FLAGS_KNOWN) == 0u && (a[mmid::IDS_STRIDE] & 3u) == 0u;
             break;
         case K_SSM_CONV:
             ok = (a[sconv::FLAGS] & ~sconv::FLAGS_KNOWN) == 0u;
