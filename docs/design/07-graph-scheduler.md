@@ -64,7 +64,7 @@ The unit number is its place in the original order.
 |---|---|---|
 | GLUE | LD, VU and ST work: norms, RoPE, activations, copies, adds | the glue pipeline for `body` |
 | MVM | a matrix product with a weight | LD of x on the glue pipeline, QACT, the MVM unit; its ST may be deferred |
-| MVM_ID | a MUL_MAT_ID with its scale chain, or with its weights and sum (the fold) | the control core joins on the ids, then the MVM unit for all tiles |
+| MVM_ID | a MUL_MAT_ID with its scale chain, or with its weights and sum (the fold) | the control core joins on the ids (once per MOE_ROUTE record, SW-137: a later record on the same ids joins only on its scale table and weights, after its first MVMs are queued), then the MVM unit for all tiles |
 | BLOCK | the MoE router chain, the Gated DeltaNet recurrence, the replay of the pending tokens of a Gated DeltaNet layer | the control core and the glue pipeline for `body`; the MVM unit is free |
 | ATTN | FLASH_ATTN_EXT | the MVM unit |
 

@@ -1303,13 +1303,13 @@ weights from a MOE_ROUTE), `fw_kernels_moe_rv_errors`, `ggml_tesseract_moe_fold`
 for byte). The knob `TSR_MOE_FOLD=0` turns the group off.
 
 SW-137 The launch's cache of the expert numbers. The gate-up, the up and the down projection of a layer read the same ids tensor. The
-first single-token MUL_MAT_ID record of a launch LDs the ids, joins and keeps the numbers (and the handle) in the launch's context; every
-MOE_ROUTE record starts a new epoch. A single-token record with the same handle and N_USED in the same epoch skips the LD and the
+first single-token MUL_MAT_ID record of a launch LDs the ids, joins and keeps the numbers and the handle (file-static words of `k_moe.cpp`, valid while the launch's context holds N_USED for them); every
+MOE_ROUTE record clears that word. A single-token record with the same handle and N_USED and no MOE_ROUTE record between skips the LD and the
 join: it pushes its first MVMs from the cached numbers, and the scale table and the router weights (LDs it pushed first) are joined
 after the first slots' MVMs are queued, so the MVM unit does not wait for the control core. Inside a launch only MOE_ROUTE writes
 ids (the allocator reuses the ids tensor from layer to layer, and each layer's router writes it again); a host write, a snapshot
 restore, a replay of a Gated DeltaNet layer and the fallback of the snapshot slots are other launches, which start with no cache. The
-pushes depend only on the record, the ids and the epoch, never on the data of a hit (§4.7). Tests: `fw_kernels_moe_rv` (the `idscache`
+pushes depend only on the record and the ids, never on the data of a hit (§4.7). Tests: `fw_kernels_moe_rv` (the `idscache`
 suite: records that hit, with the FOLD and the scale table; a second MOE_ROUTE that writes the same ids and weights tensors with
 other logits; host ids shared by records of another N_USED).
 

@@ -1136,6 +1136,30 @@ static void test_kind_ranges() {
     const uint32_t en[1] = { 0x10000u };
     b.kind_ranges(opl::K_MUL_MAT_END, en, 0, rd, wr);
     CHECK(rd.empty() && wr.empty());
+    // MUL_MAT_ID with FOLD (SW-136): DST_STRIDE is the handle of the router's weights, so the record reads one line of them (4 * N_USED
+    // bytes) and writes exactly one row of N elements at DST; without FOLD it writes T * N_USED rows and reads no weights
+    {
+        namespace mi = opl::mmid;
+        const uint32_t NU = 8, NE = 64, N = 96, K = 256;
+        const uint32_t X = tsr_dram_handle(1, 0x10000), I = tsr_dram_handle(1, 0x20000), WT = tsr_dram_handle(1, 0x30000),
+                       Y = tsr_dram_handle(2, 0x40000);
+        uint32_t f[mi::NARGS] = {};
+        f[mi::DST] = Y; f[mi::DST_STRIDE] = WT; f[mi::X] = X; f[mi::X_SLOT_STRIDE] = 0; f[mi::X_TOK_STRIDE] = 0; f[mi::IDS] = I;
+        f[mi::IDS_STRIDE] = 0; f[mi::W_OFF] = 0; f[mi::EXP_STRIDE] = 1; f[mi::FMT] = TSR_FMT_Q8_0; f[mi::N] = N; f[mi::K] = K; f[mi::T] = 1;
+        f[mi::N_USED] = NU; f[mi::N_EXPERT] = NE; f[mi::SCALE] = opl::HANDLE_NONE; f[mi::FLAGS] = mi::FLAG_FOLD;
+        std::vector<tsr_dram_range> fr, fw;
+        b.kind_ranges(opl::K_MUL_MAT_ID, f, 0, fr, fw);
+        CHECK(fw.size() == 1 && fw[0].ch == 2 && fw[0].lo == 0x40000ull && fw[0].hi == 0x40000ull + 64ull * ((N * 4 + 63) / 64));
+        size_t n_wts = 0;
+        for (const tsr_dram_range & r : fr) n_wts += (r.ch == 1 && r.lo == 0x30000ull && r.hi == 0x30000ull + 64ull);
+        CHECK(n_wts == 1);
+        f[mi::FLAGS] = 0;
+        f[mi::DST_STRIDE] = 7;                                  // a plain record: DST_STRIDE is a stride in lines, not a handle
+        std::vector<tsr_dram_range> pr, pw;
+        b.kind_ranges(opl::K_MUL_MAT_ID, f, 0, pr, pw);
+        CHECK(pw.size() == 1 && pr.size() + 1 == fr.size());
+        for (const tsr_dram_range & r : pr) CHECK(!(r.ch == 1 && r.lo == 0x30000ull));
+    }
 }
 
 static void test_builder_preload() {

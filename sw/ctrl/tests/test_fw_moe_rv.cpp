@@ -576,7 +576,7 @@ suite suite_fold() {
     return s;
 }
 
-// SW-137: the launch's cache of the expert numbers. A MOE_ROUTE record starts a new epoch; the records with T = 1 behind it that read its ids
+// SW-137: the launch's cache of the expert numbers. A MOE_ROUTE record clears the cache; the records with T = 1 behind it that read its ids
 // (the gate-up, the down with the scale table, the down with the FOLD) reuse the numbers of the first. A second MOE_ROUTE that writes the SAME
 // ids and weights tensors (the allocator reuses them for the next layer) with other logits must give its own records its own numbers,
 // whatever their handle: the references see the second route's ids, a stale cache would not. Host-written ids shared by two records, and
@@ -622,6 +622,20 @@ suite suite_idscache() {
         rec c = make_mmid(s, al, Q8, 64, 64, 1, 2, 16, true, true, a.a[mi::IDS], 16, 2, 3);
         c.deps = { uint32_t(s.recs.size()) - 1u };
         s.recs.push_back(c);
+    }
+    {   // a hit needs the same N_USED, not only the same handle: ids of 4 numbers, other ids of 4 (they fill the cache's words 2 and 3), the
+        // first ids again with N_USED 2 (a miss: the cache gets two numbers), then with N_USED 4 (a miss: words 2 and 3 are the other ids')
+        rec a = make_mmid(s, al, Q8, 64, 64, 1, 4, 16, true, true, 0, 16, 0, 1);
+        s.recs.push_back(a);
+        rec e = make_mmid(s, al, Q8, 64, 64, 1, 4, 16, true, true, 0, 16, 1, 2);
+        e.deps = { uint32_t(s.recs.size()) - 1u };
+        s.recs.push_back(e);
+        rec f = make_mmid(s, al, Q8, 64, 64, 1, 2, 16, true, true, a.a[mi::IDS], 16, 2, 3);
+        f.deps = { uint32_t(s.recs.size()) - 1u };
+        s.recs.push_back(f);
+        rec g = make_mmid(s, al, Q8, 64, 64, 1, 4, 16, true, true, a.a[mi::IDS], 16, 3, 0);
+        g.deps = { uint32_t(s.recs.size()) - 1u };
+        s.recs.push_back(g);
     }
     return s;
 }

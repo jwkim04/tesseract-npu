@@ -44,8 +44,8 @@
 // The outputs do not depend on the path: the dot product, the QACT and the scale of a row do not depend on the
 // other rows of a tile or on the number of weight streams.
 // FOLD (SW-136, T = 1): the record also multiplies the slots by the router's weights and sums them in slot order, one ST of the sum.
-// The ids of a single-token record are kept in the launch's context (g_ids_e, SW-137) and reused by the next record that reads
-// the same ids in the same MOE_ROUTE epoch.
+// The ids of a single-token record are kept (g_ids_e, SW-137) and reused by the next record of the launch that reads the same ids,
+// until a MOE_ROUTE record of the launch writes them again.
 #include "k_mulmat.hpp"
 #include "tsr/plan_moe.hpp"
 
@@ -62,7 +62,8 @@ namespace mi = opl::mmid;
 
 constexpr uint32_t S_SCALE = 14u;   // the s register of the per-expert scale
 constexpr uint32_t S_WEIGHT = 12u;  // FOLD: the s register of the slot's router weight
-uint32_t g_ids_e[mi::MAX_USED];     // SW-137: the expert numbers that kind_ctx::ids_n counts (valid only while the context says so)
+uint32_t g_ids_e[mi::MAX_USED];     // SW-137: the expert numbers that kind_ctx::ids_n counts and the handle of their tensor (valid only while
+uint32_t g_ids_h;                   // the launch's ids_n is not 0: a launch starts with 0, MOE_ROUTE sets 0)
 
 // ---------------------------------------------------------------------------------------------
 // The selection (integer only, SW-63). Same order as tsr_ref_topk (VU §6.8): x^ = DAZ(x) with every
@@ -206,7 +207,7 @@ TSR_HOT op vop_vec(uint32_t func, spm d, spm a, spm c, uint32_t m, uint32_t rows
     spm_ring & ring = *ctx.ring;
     ticket last{};
     bool first = true;
-    ++ctx.moe_epoch;                                       // the ids tensor gets new numbers (SW-137)
+    ctx.ids_n = 0u;                                        // the ids tensor gets new numbers (SW-137)
     for (uint32_t t0 = 0; t0 < T; t0 += mr::TILE_TOKENS) {
         const uint32_t tr = T - t0 < mr::TILE_TOKENS ? T - t0 : mr::TILE_TOKENS;
         const uint32_t pk_lines = plan::vu_lines(tr * k);
@@ -635,7 +636,7 @@ ticket grp_back(const mmid_op & m, kind_ctx & ctx, const gtile & g) {
         m.ldx = kf::push_g(LD(tbl, m.scale, plan::vu_lines(m.ne)), first, m.pf);
         first = deps{};
     }
-    if (m.T == 1u && ctx.ids_n == m.nu && ctx.ids_h == w[mi::IDS] && ctx.ids_ep == ctx.moe_epoch) {
+    if (m.T == 1u && ctx.ids_n == m.nu && g_ids_h == w[mi::IDS]) {
         // SW-137: the numbers are the ones of the last single-token record of this launch (no MOE_ROUTE record since): no LD, no join
         // before the first MVMs; the scale table and the weights are joined after them
         uint32_t sb[mi::MAX_USED], wb[mi::MAX_USED];
@@ -663,8 +664,7 @@ ticket grp_back(const mmid_op & m, kind_ctx & ctx, const gtile & g) {
             for (uint32_t j = 0; j < m.nu; ++j) e[j] = ip[j];
             mmid_read_words(m, e, sb, wb);
             if (m.T == 1u) {                               // SW-137: the next single-token record of the launch with these ids reuses them
-                ctx.ids_h = w[mi::IDS];
-                ctx.ids_ep = ctx.moe_epoch;
+                g_ids_h = w[mi::IDS];
                 ctx.ids_n = m.nu;
                 for (uint32_t j = 0; j < m.nu; ++j) g_ids_e[j] = e[j];
             }
