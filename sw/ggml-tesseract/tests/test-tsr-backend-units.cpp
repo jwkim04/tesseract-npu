@@ -2129,7 +2129,8 @@ static void test_supports_refusals() {
                 ggml_build_forward_expand(cg, v[i]);
             }
             ggml_tensor * acc;
-            if (order == 0) {                                  // ((v0 + v1) + v2): the slot order
+            if (order == 2) ggml_build_forward_expand(cg, ggml_scale(c.ctx, x, 2.0f));   // a node of its own between the views and the adds
+            if (order == 0 || order == 2) {                    // ((v0 + v1) + v2): the slot order
                 acc = ggml_add(c.ctx, v[0], v[1]);
                 ggml_build_forward_expand(cg, acc);
                 acc = ggml_add(c.ctx, acc, v[2]);
@@ -2167,6 +2168,13 @@ static void test_supports_refusals() {
             gctx c;                                            // the adds in another order than the slots': no group
             ggml_tensor *mm, *last, *w;
             ggml_cgraph * cg = build(c, 1, false, &mm, &last, &w);
+            tsr_moe_fold fo;
+            CHECK(!tsr_moe_fold_match(cg, node_index(cg, mm), &fo));
+        }
+        {
+            gctx c;                                            // another node between the MUL_MAT_ID and the sum: no group (the sum would overwrite what it reads)
+            ggml_tensor *mm, *last, *w;
+            ggml_cgraph * cg = build(c, 2, false, &mm, &last, &w);
             tsr_moe_fold fo;
             CHECK(!tsr_moe_fold_match(cg, node_index(cg, mm), &fo));
         }

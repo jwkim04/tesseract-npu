@@ -4066,6 +4066,9 @@ bool tsr_moe_fold_match(const ggml_cgraph * cg, int i, tsr_moe_fold * out) {
         acc = cg->nodes[a];
         at = a;
     }
+    // nothing else lies in the span: the record writes the last ADD's tensor where the MUL_MAT_ID is, and ggml-alloc gave that tensor its place
+    // at the last ADD, so a node between them could read a tensor that the sum then overwrites (the MUL_MAT_ID, the MUL, the views and the ADDs)
+    if (g.adds.back() - i + 1 != 2 * nu + 1) return false;
     *out = g;
     return true;
 }

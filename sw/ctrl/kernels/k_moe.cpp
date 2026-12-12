@@ -44,7 +44,7 @@
 // The outputs do not depend on the path: the dot product, the QACT and the scale of a row do not depend on the
 // other rows of a tile or on the number of weight streams.
 // FOLD (SW-136, T = 1): the record also multiplies the slots by the router's weights and sums them in slot order, one ST of the sum.
-// The ids of a single-token record are kept in the launch's context (kind_ctx::ids_e, SW-137) and reused by the next record that reads
+// The ids of a single-token record are kept in the launch's context (g_ids_e, SW-137) and reused by the next record that reads
 // the same ids in the same MOE_ROUTE epoch.
 #include "k_mulmat.hpp"
 #include "tsr/plan_moe.hpp"
@@ -62,6 +62,7 @@ namespace mi = opl::mmid;
 
 constexpr uint32_t S_SCALE = 14u;   // the s register of the per-expert scale
 constexpr uint32_t S_WEIGHT = 12u;  // FOLD: the s register of the slot's router weight
+uint32_t g_ids_e[mi::MAX_USED];     // SW-137: the expert numbers that kind_ctx::ids_n counts (valid only while the context says so)
 
 // ---------------------------------------------------------------------------------------------
 // The selection (integer only, SW-63). Same order as tsr_ref_topk (VU §6.8): x^ = DAZ(x) with every
@@ -639,9 +640,9 @@ ticket grp_back(const mmid_op & m, kind_ctx & ctx, const gtile & g) {
         // before the first MVMs; the scale table and the weights are joined after them
         uint32_t sb[mi::MAX_USED], wb[mi::MAX_USED];
         m.lazy = m.fold || m.has_scale;
-        if (!m.lazy) mmid_read_words(m, ctx.ids_e, sb, wb);       // nothing to read: zero scale bits
+        if (!m.lazy) mmid_read_words(m, g_ids_e, sb, wb);       // nothing to read: zero scale bits
         bool ok = true;
-        const ticket t1 = mmid_token(m, ctx, 0u, ctx.ids_e, sb, wb, first, &ok);
+        const ticket t1 = mmid_token(m, ctx, 0u, g_ids_e, sb, wb, first, &ok);
         return ok ? t1 : ctx.fail(opl::RET_SCRATCH);
     }
     ticket last{};
@@ -665,7 +666,7 @@ ticket grp_back(const mmid_op & m, kind_ctx & ctx, const gtile & g) {
                 ctx.ids_h = w[mi::IDS];
                 ctx.ids_ep = ctx.moe_epoch;
                 ctx.ids_n = m.nu;
-                for (uint32_t j = 0; j < m.nu; ++j) ctx.ids_e[j] = e[j];
+                for (uint32_t j = 0; j < m.nu; ++j) g_ids_e[j] = e[j];
             }
             bool ok = true;
             last = mmid_token(m, ctx, t, e, sb, wb, deps{}, &ok);

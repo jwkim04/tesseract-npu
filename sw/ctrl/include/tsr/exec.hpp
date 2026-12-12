@@ -81,12 +81,11 @@ struct kind_ctx {
     // one_lines = 0: none (every record then takes the ring). Set once per launch like `pl`.
     spm one;
     uint32_t one_lines;
-    // SW-137: the expert numbers of the last single-token MUL_MAT_ID of this launch (ids_n words in ids_e, read from the ids tensor at handle
-    // ids_h when the launch had pushed moe_epoch MOE_ROUTE records; ids_n = 0: none), so the up and down projections of a layer do not read
-    // them again. Only MOE_ROUTE writes ids inside a launch, and each of its records starts a new epoch; a launch starts with none.
+    // SW-137: the launch's cache of the expert numbers of the last single-token MUL_MAT_ID (k_moe.cpp holds the words): ids_n of them, read
+    // from the ids tensor at handle ids_h when the launch had pushed moe_epoch MOE_ROUTE records (ids_n = 0: none). Only MOE_ROUTE writes ids
+    // inside a launch and each of its records starts a new epoch; a launch starts with none.
     uint32_t moe_epoch;
     uint32_t ids_h, ids_ep, ids_n;
-    uint32_t ids_e[16];
 
     // --- helpers of the kind handlers -------------------------------------------------------
     // A failing handler's exit: ctx.ret = code (opl::RET_BAD_RECORD / RET_SCRATCH), no ticket.
