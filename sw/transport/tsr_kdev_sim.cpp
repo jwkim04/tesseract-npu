@@ -25,8 +25,9 @@ bool sim_options_from_env(const char * who, sim_options * o) {
     // (k4f250: HAS_GDN 1; SW-78). TSR_SIM_CARD=k4dual is k4full with the dual weight stream (CAPS bit 16, docs/rtl-mvm.md §15):
     // the MVM's cycle model reads two weight streams per channel for T <= T_MAX / 2 (TSR_MVM_DUAL=0 turns the run-time enable
     // off, TSR_SIM_MEM_RATE bounds the memory rate). TSR_SIM_CARD=k4qpipe is k4dual with the pipelined A32 scales of QACT (CAPS
-    // bit 17: about 2 cycles per 32-block instead of 16): the image of tsr_u200_k4. The variables below still override what they
-    // name (SW-80).
+    // bit 17: about 2 cycles per 32-block instead of 16): the image of tsr_u200_k4. k4dual and k4qpipe also bound the memory rate of the
+    // MVM's cycle model to 1.4 weight beats per cycle and channel, what the card delivers (SW-141). The variables below still override
+    // what they name (SW-80).
     if (const char * card = getenv("TSR_SIM_CARD"); card != nullptr && card[0] != '\0') {
         if (strcmp(card, "k4full") != 0 && strcmp(card, "k4dual") != 0 && strcmp(card, "k4qpipe") != 0) {
             fprintf(stderr, "%s: TSR_SIM_CARD=\"%s\": expected k4full, k4dual or k4qpipe\n", who, card);
@@ -36,9 +37,10 @@ bool sim_options_from_env(const char * who, sim_options * o) {
         if (strcmp(card, "k4qpipe") == 0) cfg.caps |= TSR_CAPS_QACT_PIPE;
         cfg.t_max = 4;
         cfg.caps &= ~(TSR_CAPS_ATT_LOCAL | TSR_CAPS_MVM_LOCAL_SCALE | TSR_CAPS_MVM_LOCAL_SOFTCAP | TSR_CAPS_GDN);
-        const char * rr = getenv("TSR_SIM_RV_RATIO"), * vt = getenv("TSR_SIM_VU_TIMING");
+        const char * rr = getenv("TSR_SIM_RV_RATIO"), * vt = getenv("TSR_SIM_VU_TIMING"), * mr = getenv("TSR_SIM_MEM_RATE");
         if (rr == nullptr || rr[0] == '\0') o->rv_ratio = 0.5;
         if (vt == nullptr || vt[0] == '\0') o->vu_timing = "k4";
+        if ((strcmp(card, "k4dual") == 0 || strcmp(card, "k4qpipe") == 0) && (mr == nullptr || mr[0] == '\0')) o->mem_rate = 1.4;
     }
     if ((r = env_u64(who, "TSR_SIM_ATT_LOCAL", 0, 1, &v)) < 0) return false;
     if (r && v == 0) cfg.caps &= ~TSR_CAPS_ATT_LOCAL;
@@ -83,6 +85,7 @@ sim_kdev::sim_kdev(const sim_options & o) : cfg_(o.cfg), run_ahead_(o.run_ahead 
     so.threads = o.threads;
     so.rv_ratio = o.rv_ratio;
     so.vu_timing = o.vu_timing;
+    so.mem_rate = o.mem_rate;
     uint8_t depth[TSR_NUM_UNITS] = { TSR_QDEPTH_U200_DMA, TSR_QDEPTH_U200_QACT, TSR_QDEPTH_U200_MVM,
                                      TSR_QDEPTH_U200_VU,  TSR_QDEPTH_U200_ATT,  TSR_QDEPTH_U200_SYNC };
     if (o.no_vu) {
@@ -98,10 +101,11 @@ sim_kdev::sim_kdev(const sim_options & o) : cfg_(o.cfg), run_ahead_(o.run_ahead 
 sim_kdev::~sim_kdev() { tsr_sim_destroy(sim_); }
 
 std::string sim_kdev::describe() const {
-    char b[256];
-    snprintf(b, sizeof(b), "simulator in-process: %u channels of %.2f GiB, T_MAX %u, CAPS 0x%08x, F_RV / F_CORE %.4f, schedule %s\n",
+    char b[256], mr[48] = "";
+    if (tsr_sim_mem_rate(sim_) > 0.0) snprintf(mr, sizeof(mr), ", memory rate %g", tsr_sim_mem_rate(sim_));
+    snprintf(b, sizeof(b), "simulator in-process: %u channels of %.2f GiB, T_MAX %u, CAPS 0x%08x, F_RV / F_CORE %.4f, schedule %s%s\n",
              cfg_.num_ch, (double) cfg_.ch_bytes / (1u << 30), cfg_.t_max, cfg_.caps, tsr_sim_rv_ratio(sim_),
-             tsr_sim_opt_sched(sim_));
+             tsr_sim_opt_sched(sim_), mr);
     return b;
 }
 

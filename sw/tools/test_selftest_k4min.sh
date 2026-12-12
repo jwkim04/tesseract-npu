@@ -41,3 +41,19 @@ for e in "TSR_SIM_CARD=k4dual:0x00010000:(MVM_DUAL)" "TSR_SIM_MVM_DUAL=1:0x00010
     grep -q "VU 0, ATT 0" "$log" || fail "sim $senv TSR_SIM_VU=0: Q_DEPTH has a VU queue"
     echo "sim $senv TSR_SIM_VU=0: CAPS $scaps${snames:+ $snames}, no VU queue"
 done
+
+# SW-141: the card configurations k4dual and k4qpipe bound the memory rate of the MVM cycle model to 1.4 weight beats per cycle and channel,
+# TSR_SIM_MEM_RATE overrides it, k4full and the plain simulator leave the memory unbounded.
+for e in "TSR_SIM_CARD=k4dual:1.4" "TSR_SIM_CARD=k4qpipe:1.4" "TSR_SIM_CARD=k4qpipe TSR_SIM_MEM_RATE=2:2" "TSR_SIM_CARD=k4full:" "TSR_SIM_MVM_DUAL=1:"; do
+    IFS=: read -r senv want <<<"$e"
+    log="$OUT/sim_rate.log"
+    rc=0
+    env $senv TSR_SIM_TMAX=8 TSR_SIM_THREADS=4 "$SELFTEST" --device sim --image "$IMAGE" --no-mem --no-kernel --rate-n 0 -v >"$log" 2>&1 || rc=$?
+    [ "$rc" -eq 0 ] || { tail -20 "$log" >&2; fail "sim $senv: tsr-selftest exit $rc"; }
+    if [ -n "$want" ]; then
+        grep -q "schedule [a-z]*, memory rate $want\$" "$log" || fail "sim $senv: the memory rate is not $want"
+    else
+        ! grep -q "memory rate" "$log" || fail "sim $senv: the memory rate is bounded"
+    fi
+    echo "sim $senv: memory rate ${want:-unbounded}"
+done

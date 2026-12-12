@@ -61,7 +61,7 @@ beat per cycle and channel). With `CAPS.MVM_DUAL` (bit 16: the core has two weig
 the rest, and the weight phase is `max_c ceil(rows_c / 2) * ROW_BEATS`. `TSR_SIM_MEM_RATE=<r>` bounds the memory: a
 channel delivers at most `r` weight beats per cycle, so its weight phase is at least `beats_c / r` (unset: unbounded,
 which is the ideal memory of the first formula). Attention ops and `T > T_MAX / 2` keep one stream. Results never depend
-on any of it. `TSR_SIM_CARD=k4dual` (`sw/transport`) is the card configuration with the dual weight stream.
+on any of it. `TSR_SIM_CARD=k4dual` (`sw/transport`) is the card configuration with the dual weight stream, and with the memory rate 1.4 unless `TSR_SIM_MEM_RATE` is set.
 
 ## QACT cycle model and the scale pipeline
 
