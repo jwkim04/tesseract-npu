@@ -408,6 +408,119 @@ static void build_qwen(qwen_graph & qg, int layers, int64_t T) {
     g.expand(lg);
 }
 
+
+// ---- a Gated DeltaNet layer of Qwen4 35B-A3B (llama.cpp qwen4exp.cpp build_layer_attn_linear): the merged qkvz product and the merged beta / alpha
+// product, views of them, the sigmoid gate of the output norm. Hyper-connections are left out: the input is a plain activation.
+struct qwen4_gdn_nodes {
+    ggml_tensor *qkvz, *ba, *bsig, *add, *softplus, *gate, *conv, *silu, *gdn, *gate_sig, *nrm, *gated, *out, *l_out;
+};
+
+static qwen4_gdn_nodes qwen4_gdn_layer(gctx & g, const qwen_dims & d, ggml_tensor * inp, int il, int64_t T, ggml_tensor * rs_idx) {
+    qwen4_gdn_nodes n = {};
+    ggml_context * c = g.ctx;
+    auto W = [&](int64_t K, int64_t N, const char * nm) { return g.w(GGML_TYPE_Q8_0, K, N, nm); };
+    auto F = [&](int64_t n0, const char * nm) { return g.f32(n0, 1, nm); };
+    ggml_tensor * an = norm_mul(g, inp, F(d.E, "attn_norm.w"), "attn_norm", il);
+    g.expand(an);
+    const int64_t C = d.C(), V = d.S * d.HV, cells = 4, conv_size = (d.DC - 1) * C;
+    ggml_tensor * cache_r = g.f32(conv_size, cells, "cache_r_l");
+    ggml_format_name(cache_r, "cache_r_l%d", il);
+    ggml_tensor * cell_r = ggml_view_1d(c, cache_r, conv_size * d.zero_rows, 0);
+    g.expand(ggml_fill_inplace(c, cell_r, 0.0f));
+    ggml_tensor * states_r = ggml_reshape_2d(c, cache_r, conv_size, cells);
+    ggml_tensor * gather_r = ggml_get_rows(c, states_r, ggml_view_1d(c, rs_idx, d.zero_rows, 0));
+    g.expand(ggml_cpy(c, ggml_view_2d(c, gather_r, conv_size, d.zero_rows, gather_r->nb[1], 0),
+                      ggml_view_2d(c, states_r, conv_size, d.zero_rows, states_r->nb[1], 0)));
+    ggml_tensor * out_r = ggml_view_2d(c, states_r, conv_size, 1, states_r->nb[1], 0);
+    g.expand(out_r);
+    ggml_tensor * conv_states = ggml_reshape_3d(c, out_r, d.DC - 1, C, 1);
+    // the merged product: the qkv rows, then the z rows
+    n.qkvz = ggml_mul_mat(c, W(d.E, C + V, "attn_qkv_gate.weight"), an);
+    g.named(n.qkvz, "linear_attn_qkvz", il);
+    ggml_tensor * qkv = ggml_view_3d(c, n.qkvz, C, T, 1, n.qkvz->nb[1], n.qkvz->nb[1] * T, 0);
+    ggml_tensor * z = ggml_view_2d(c, n.qkvz, V, T, n.qkvz->nb[1], (size_t) C * 4);
+    ggml_tensor * xt = ggml_transpose(c, qkv);
+    ggml_tensor * cat = ggml_concat(c, conv_states, xt, 0);
+    g.named(cat, "conv_input", il);
+    ggml_tensor * last = ggml_view_3d(c, cat, d.DC - 1, C, 1, cat->nb[1], cat->nb[2], (size_t) (cat->ne[0] - (d.DC - 1)) * 4);
+    ggml_tensor * cell_r2 = ggml_view_1d(c, cache_r, conv_size, 0);
+    g.expand(ggml_cpy(c, last, cell_r2));
+    const int64_t SD = d.S * d.S * d.HV;
+    ggml_tensor * cache_s = g.f32(SD, cells, "cache_s_l");
+    ggml_format_name(cache_s, "cache_s_l%d", il);
+    g.expand(ggml_fill_inplace(c, ggml_view_1d(c, cache_s, SD * d.zero_rows, 0), 0.0f));
+    ggml_tensor * states = ggml_reshape_2d(c, cache_s, SD, cells);
+    ggml_tensor * gather = ggml_get_rows(c, states, ggml_view_1d(c, rs_idx, d.zero_rows, 0));
+    g.expand(ggml_cpy(c, ggml_view_2d(c, gather, SD, d.zero_rows, gather->nb[1], 0), ggml_view_2d(c, states, SD, d.zero_rows, states->nb[1], 0)));
+    ggml_tensor * out_states = ggml_view_2d(c, states, SD, 1, states->nb[1], 0);
+    g.expand(out_states);
+    ggml_tensor * taps = g.f32(d.DC, C, "ssm_conv1d.weight");
+    n.conv = ggml_ssm_conv(c, cat, taps);
+    g.named(n.conv, "conv_output_raw", il);
+    n.silu = ggml_silu(c, n.conv);
+    g.named(n.silu, "conv_output_silu", il);
+    ggml_tensor * qv = ggml_view_4d(c, n.silu, d.S, d.HK, T, 1, d.S * 4, d.S * d.HK * 4, d.S * d.HK * T * 4, 0);
+    ggml_tensor * kv = ggml_view_4d(c, n.silu, d.S, d.HK, T, 1, d.S * 4, d.S * d.HK * 4, d.S * d.HK * T * 4, (size_t) (d.S * d.HK * 4));
+    ggml_tensor * vv = ggml_view_4d(c, n.silu, d.S, d.HV, T, 1, d.S * 4, d.S * d.HV * 4, d.S * d.HV * T * 4, (size_t) (2 * d.S * d.HK * 4));
+    qv = ggml_scale(c, ggml_rms_norm(c, qv, 1e-6f), 1.0f / std::sqrt((float) d.S));
+    kv = ggml_scale(c, ggml_rms_norm(c, kv, 1e-6f), 1.0f);
+    // the merged beta / alpha product and the gate chain: llama.cpp's DFS reaches them after the convolution's norms
+    n.ba = ggml_mul_mat(c, W(d.E, 2 * d.HV, "ssm_beta_alpha.weight"), an);
+    g.named(n.ba, "beta_alpha", il);
+    ggml_tensor * beta = ggml_view_4d(c, n.ba, 1, d.HV, T, 1, 4, n.ba->nb[1], n.ba->nb[1] * T, 0);
+    ggml_tensor * alpha = ggml_view_3d(c, n.ba, d.HV, T, 1, n.ba->nb[1], n.ba->nb[1] * T, (size_t) d.HV * 4);
+    n.bsig = ggml_sigmoid(c, beta);
+    g.named(n.bsig, "beta_sigmoid", il);
+    n.add = ggml_add(c, alpha, g.f32(d.HV, 1, "ssm_dt.bias"));
+    n.softplus = ggml_softplus(c, n.add);
+    g.named(n.softplus, "a_softplus", il);
+    n.gate = ggml_mul(c, n.softplus, g.f32(d.HV, 1, "ssm_a"));
+    g.named(n.gate, "gate", il);
+    ggml_tensor * gate4 = ggml_reshape_4d(c, n.gate, 1, d.HV, T, 1);
+    ggml_tensor * st4 = ggml_reshape_4d(c, out_states, d.S, d.S, d.HV, 1);
+    n.gdn = ggml_gated_delta_net(c, qv, kv, vv, gate4, n.bsig, st4, 1);
+    g.named(n.gdn, "gdn", il);
+    ggml_tensor * ns_view = ggml_view_4d(c, n.gdn, d.S, d.S, d.HV, 1, d.S * 4, d.S * d.S * 4, d.S * d.S * d.HV * 4, (size_t) (d.S * d.HV * T * 4));
+    g.expand(ggml_cpy(c, ns_view, ggml_view_2d(c, cache_s, SD, 1, cache_s->nb[1], 0)));
+    ggml_tensor * att = ggml_view_4d(c, n.gdn, d.S, d.HV, T, 1, d.S * 4, d.S * d.HV * 4, d.S * d.HV * T * 4, 0);
+    // build_norm_gated: the sigmoid of z gates the normed output
+    n.nrm = norm_mul(g, att, F(d.S, "ssm_norm.w"), "attn_out_norm", il);
+    ggml_tensor * z4 = ggml_view_4d(c, z, d.S, d.HV, T, 1, d.S * 4, z->nb[1], z->nb[1] * T, 0);
+    n.gate_sig = ggml_sigmoid(c, z4);
+    n.gated = ggml_mul(c, n.nrm, n.gate_sig);
+    ggml_tensor * fo = ggml_reshape_2d(c, n.gated, V, T);
+    n.out = ggml_mul_mat(c, W(V, d.E, "ssm_out.weight"), fo);
+    g.named(n.out, "linear_attn_out", il);
+    n.l_out = g.named(ggml_add(c, n.out, inp), "l_out", il);
+    g.expand(n.l_out);
+    return n;
+}
+
+struct qwen4_graph {
+    gctx g;
+    qwen_dims d;
+    std::vector<qwen4_gdn_nodes> L;
+};
+
+static void build_qwen4(qwen4_graph & qg, int layers, int64_t T) {
+    qg.d.E = 2048;
+    qg.d.HV = 32;
+    gctx & g = qg.g;
+    ggml_tensor * inp = g.f32(qg.d.E, T, "inp_embd");
+    ggml_set_input(inp);
+    ggml_tensor * rs_idx = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I32, 1);
+    ggml_set_name(rs_idx, "rs_s_copy");
+    ggml_tensor * cur = ggml_scale(g.ctx, inp, 1.0f);
+    g.expand(cur);
+    for (int il = 0; il < layers; ++il) {
+        qg.L.push_back(qwen4_gdn_layer(g, qg.d, cur, il, T, rs_idx));
+        cur = qg.L.back().l_out;
+    }
+    ggml_tensor * fin = norm_mul(g, cur, g.f32(qg.d.E, 1, "output_norm.w"), "result_norm", -1);
+    g.named(fin, "result_norm");
+    g.expand(fin);
+}
+
 // ---- a Gated DeltaNet layer of llama.cpp's rs_replay (b13085: build_conv_state_replay, build_recurrent_attn_replay), Qwen3.8 27B ----
 struct qwen_replay_nodes {
     ggml_tensor *qkv, *conv_w, *cols, *cont, *conv, *silu, *gdn, *cpy_state, *tail_cpy, *z, *out, *l_out;
@@ -859,6 +972,45 @@ static void test_moves_qwen(int64_t T) {
         CHECK(node_index(cg, n.conv) + 1 == node_index(cg, n.silu) ||
               (node_index(cg, n.conv) < node_index(cg, n.silu) && node_index(cg, n.silu) - node_index(cg, n.conv) <= 1));
         CHECK(node_index(cg, n.alpha) < node_index(cg, n.gdn) && node_index(cg, n.beta) < node_index(cg, n.gdn));
+    }
+    CHECK(fusion_of(qg.g.gf) == fused_before);
+    CHECK(tsr_pivot_check_order(orig, rep.graph, rep.node_order));
+}
+
+// PV-22: the gate chain of the Gated DeltaNet of Qwen4 (the sigmoid of beta and the add, the softplus and the multiplication that make g)
+// depends on the layer's input and the small beta / alpha product alone. The search puts it, with that product, in front of the
+// convolution and its norms, so that it runs under the stream of the merged qkvz product. The units: the nodes that make the g and beta
+// operands are movable glue units.
+static void test_moves_qwen4(int64_t T) {
+    qwen4_graph qg;
+    build_qwen4(qg, 3, T);
+    const std::vector<ggml_tensor *> orig = nodes_of(qg.g.gf);
+    tsr_pivot_graph pg;
+    CHECK(tsr_pivot_analyze(qg.g.gf, card_dev(), &pg));
+    if (g_verbose && T == 1) { for (size_t u = 0; u < pg.units.size() && u < 45; ++u) { const auto & x = pg.units[u]; printf("  unit %zu %s cls %d mov %d body %lld mvm %lld issue %lld preds", u, pg.names[u].c_str(), (int) x.cls, (int) x.movable, (long long) x.body, (long long) x.mvm, (long long) x.issue); for (auto q : x.preds) printf(" %u", q); printf("\n"); } }
+    for (const qwen4_gdn_nodes & n : qg.L) {
+        for (const ggml_tensor * t : { n.gate, n.bsig }) {
+            const tsr_pivot_unit & u = pg.units[(size_t) unit_of(pg, orig, t)];
+            CHECK(u.cls == TSR_PIVOT_GLUE && u.movable);
+        }
+        for (const ggml_tensor * t : { n.add, n.softplus, n.conv, n.gate_sig, n.nrm }) {
+            CHECK(!pg.units[(size_t) unit_of(pg, orig, t)].movable);                 // only the producers of g and beta move for themselves
+        }
+    }
+    const fused_set fused_before = fusion_of(qg.g.gf);
+    tsr_pivot_report rep;
+    tsr_pivot_optimize(qg.g.gf, card_dev(), tsr_pivot_params(), &rep);
+    CHECK(rep.ran && rep.applied && !rep.refused && rep.cycles_after < rep.cycles_before);
+    if (g_verbose && T == 1) { print_moves(rep); print_order(qg.g.gf); }
+    const ggml_cgraph * cg = qg.g.gf;
+    for (const qwen4_gdn_nodes & n : qg.L) {
+        const int conv_in = node_index(cg, n.conv->src[0]);                             // the CONCAT of the convolution's input
+        // the products come first, the gate chain next, then the convolution
+        CHECK(node_index(cg, n.ba) < node_index(cg, n.qkvz));
+        CHECK(node_index(cg, n.qkvz) < node_index(cg, n.bsig) && node_index(cg, n.qkvz) < node_index(cg, n.add));
+        CHECK(node_index(cg, n.bsig) < conv_in && node_index(cg, n.gate) < conv_in);
+        CHECK(node_index(cg, n.add) < node_index(cg, n.softplus) && node_index(cg, n.softplus) < node_index(cg, n.gate));
+        CHECK(node_index(cg, n.gate) < node_index(cg, n.gdn) && node_index(cg, n.bsig) < node_index(cg, n.gdn));
     }
     CHECK(fusion_of(qg.g.gf) == fused_before);
     CHECK(tsr_pivot_check_order(orig, rep.graph, rep.node_order));
@@ -2207,6 +2359,8 @@ int main(int argc, char ** argv) {
     test_moves_gemma(64);
     test_moves_qwen(1);
     test_moves_qwen(64);
+    test_moves_qwen4(1);
+    test_moves_qwen4(2);
     test_qsa_layer(1);
     test_qsa_layer(4);
     test_hc_mix_unit();

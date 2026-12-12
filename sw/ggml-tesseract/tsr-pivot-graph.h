@@ -127,6 +127,11 @@ struct tsr_pivot_graph {
     // node 0 is a MUL_MAT_ID: it stays node 0. llama.cpp's expert-copy callback (llama_context::sched_copy_experts) looks at the
     // first node of a split only; a split that starts with the MUL_MAT_ID of host-resident experts copies just the selected experts.
     bool                             pin_first = false;
+    // PV-23: in a graph with a GATED_DELTA_NET the view nodes (no-ops) carry no dependency of their own and are placed in front of the
+    // first node that reads them. floating[i]: node i is one; pull lists, for node i, the floating nodes it reads through its operands
+    // (the view chains, the one next to the producer first): pull_nodes[pull_off[i] .. pull_off[i + 1]). Empty without a recurrence.
+    std::vector<char>                floating;
+    std::vector<int>                 pull_off, pull_nodes;
     uint32_t                         n_units = 0;  // units.size(), also when the analysis was made for a check only
 };
 

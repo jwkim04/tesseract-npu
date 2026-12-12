@@ -213,12 +213,19 @@ namespace sc = opl::sconv;
             const spm WIN = B, TAP = B + nw * lj, ACC = TAP + dc * lj, TMP = ACC + T * lj;
             deps f = first ? ek::first_deps(d, rd) : kf::drop_dma(rd);
             first = false;
-            ticket ld{};
-            for (uint32_t k = 0; k < dc; ++k, f = deps{}) ld = pld(TAP + k * lj, taps + k * Lc + j0, lj, f, pf);
-            for (uint32_t k = 0; k + 1u < dc; ++k)
-                ld = pld(WIN + k * lj, sin + (s * (dc - 1u) + k) * Lc + j0, lj, deps{}, pf);
-            for (uint32_t t = 0; t < T; ++t)
-                ld = pld(WIN + (dc - 1u + t) * lj, xs + (s * T + t) * xts + j0, lj, deps{}, pf);
+            // Tap k and state row k load as a pair, then the last tap and the token rows; the op of tap k waits for the last LD it reads:
+            // the state row k + T - 1 of its window, or the token row k + T - d_conv (the DMA queue order implies the LDs before it).
+            // ps[k]: the LD of state row k; tx[i]: the LD of token row T - d_conv + i (the last d_conv rows).
+            ticket ps[sc::D_CONV_MAX], tx[sc::D_CONV_MAX];
+            for (uint32_t k = 0; k + 1u < dc; ++k, f = deps{}) {
+                pld(TAP + k * lj, taps + k * Lc + j0, lj, f, pf);
+                ps[k] = pld(WIN + k * lj, sin + (s * (dc - 1u) + k) * Lc + j0, lj, deps{}, pf);
+            }
+            pld(TAP + (dc - 1u) * lj, taps + (dc - 1u) * Lc + j0, lj, deps{}, pf);
+            for (uint32_t t = 0; t < T; ++t) {
+                const ticket x = pld(WIN + (dc - 1u + t) * lj, xs + (s * T + t) * xts + j0, lj, deps{}, pf);
+                if (t + dc >= T) tx[t + dc - T] = x;
+            }
             // The new state rows (window rows T .. T + d_conv - 2) leave as soon as the window is loaded.
             if (lj == Lc) {
                 pst(WIN + T * lj, sout + s * (dc - 1u) * Lc, (dc - 1u) * lj, deps{}, pf);
@@ -230,7 +237,7 @@ namespace sc = opl::sconv;
             ticket vt{};
             for (uint32_t k = 0; k < dc; ++k) {
                 const uint32_t line[4] = {WIN.line + k * lj, TAP.line + k * lj, ACC.line, TMP.line};
-                vt = pv(k == 0u ? MUL0 : MULK, line, 0xDu, m, T, lj, k == 0u ? deps{ld} : deps{}, pf);   // matrices: window, ACC, TMP
+                vt = pv(k == 0u ? MUL0 : MULK, line, 0xDu, m, T, lj, deps{k + T >= dc ? tx[k] : ps[k + T - 1u]}, pf);   // matrices: window, ACC, TMP
                 if (k != 0u) vt = pv(ADDK, line, 0xCu, m, T, lj, deps{}, pf);
             }
             if (silu) {
@@ -254,6 +261,12 @@ namespace sc = opl::sconv;
 // ---------------------------------------------------------------------------------------------
 namespace gd = opl::gdn;
 constexpr uint32_t S_G = 12u, S_SCALE = 13u, S_BETA = 14u, S_ALPHA = 15u;
+// The token block pipeline loads the alpha and the beta of up to NB_GDN heads into the s registers before their GDN ops (SW-132): head i of a
+// batch takes registers GREG(2 i) and GREG(2 i + 1), s0 .. s7. A batch is four heads: the VU queue (16 entries) then holds the next batch's
+// SOP.LDS behind the GDN ops of this one, and the unit does not wait for the control core's pushes between two batches (a batch of seven
+// does: 14 SOP.LDS and 7 GDN ops do not fit the queue). The first batch of a step is one head.
+constexpr uint32_t NB_GDN = 4u;
+constexpr uint32_t GREG(uint32_t i) { return i < S_SCALE ? i : i + 1u; }
 // Roles: 0 S (the head's state tile), 1 P, 2 k, 3 q, 4 v, 5 u, 6 w; the matrices (stride L) are S and P.
 constexpr uint8_t R_S = 0, R_P = 1, R_K = 2, R_Q = 3, R_V = 4, R_U = 5, R_W = 6;
 constexpr uint32_t TILES = (1u << R_S) | (1u << R_P);
@@ -425,8 +438,8 @@ struct step_out {
 // the last VU op that reads the block, is done. A GDN op depends on the latest DMA op of what it reads (the state
 // LD, the last LD of the block and, which the LD already implies, the ST that last read the o rows): q and v are not
 // among the op's extents (VU-35), so these dependencies order them.
-// T = 1: R = 2, Gs = H_v, a step is a sequence; the head after next loads into a tile after the ST of the state of
-// the head that used it (DMA queue order). T > 1: R = Gs, the state tiles of a group stay in the SPM while the T
+// T = 1: R = min(8, heads) (at least 2), Gs = H_v, a step is a sequence; the state of head x + R loads into a tile after the ST of the
+// state of head x (DMA queue order). The alpha and the beta of up to four heads go into s registers before their GDN ops (SW-132). T > 1: R = Gs, the state tiles of a group stay in the SPM while the T
 // tokens run, tokens outer and heads inner. During the first token the state of head j + 2 loads after the step of
 // head j (the first two load before the group's first step); during the last token the state ST follows each GDN
 // op. The next group's first state LDs come after those STs in the DMA queue, as do the LDs of the rows of
@@ -449,7 +462,7 @@ struct gcur {
     const uint32_t pf = ctx.push_flags;
     const uint32_t sv = a[gd::S_V], hk = a[gd::H_K], hv = a[gd::H_V], T = a[gd::N_TOKENS], ns = a[gd::N_SEQS];
     const uint32_t L = kp.row_lines, SL = sv * L, Lg = (hv + 15u) >> 4, Gs = kp.aux[3];
-    const bool res = T > 1u;                    // the state tiles stay for the tokens (R = Gs), else two tiles in turn
+    const bool res = T > 1u;                    // the state tiles stay for the tokens (R = Gs), else a ring of tiles in turn
     const uint32_t nheads = ns * hv;
     const dram dst = from_handle(a[gd::DST]), sout = from_handle(a[gd::STATE_OUT]), sin = from_handle(a[gd::STATE_IN]),
                qd = from_handle(a[gd::Q]), kd = from_handle(a[gd::K]), vd = from_handle(a[gd::V]),
@@ -470,8 +483,13 @@ struct gcur {
         b.o = b.v + Gs * L;
     }
     ek::sreg_set(true, ctx, S_SCALE, a[gd::SCALE], pf);
-    kf::sreg_clobber(ctx, S_BETA);
-    kf::sreg_clobber(ctx, S_ALPHA);
+    for (uint32_t i = 0; i < 2u * NB_GDN; ++i) kf::sreg_clobber(ctx, GREG(i));
+
+    // The state tiles: T > 1, one per head of the group, whose states load two heads ahead; T = 1, a ring of aux[2] tiles in turn:
+    // the state of head x + R loads into the tile of head x after its ST (the DMA queue order).
+    const uint32_t R = kp.aux[2], LA = res ? 2u : R;
+    ticket lq[8];                               // the LD of the state of head x (the global index) at lq[x & 7]
+    uint32_t tcur = B.line;                     // T = 1: the tile of the next head
 
     // The step after c; gn is the heads of its group.
     auto adv = [&](gcur & c) {
@@ -494,12 +512,10 @@ struct gcur {
         load_rows(spm{b.q}, qd + n * a[gd::Q_TOKEN_STRIDE], a[gd::Q_HEAD_STRIDE], L, 0u, hk, deps{}, pf);
         b.ld = load_rows(spm{b.v}, vd + n * a[gd::V_TOKEN_STRIDE], a[gd::V_HEAD_STRIDE], L, c.h0, c.gn, deps{}, pf);
     };
-    ticket ldc{}, ldn{};                        // the state LDs of the current head and of the next one
-    // The states of the first two heads of a group into tiles 0 and 1 (T = 1: of the record).
+    // The states of the first LA heads of a group into tiles 0 .. (T = 1: of the record).
     auto group_start = [&](uint32_t x0, uint32_t gn) {
-        const uint32_t lim = res ? gn : nheads;
-        ldc = pld(B, sin + x0 * SL, SL, deps{}, pf);
-        ldn = lim > 1u ? pld(B + SL, sin + (x0 + 1u) * SL, SL, deps{}, pf) : ticket{};
+        const uint32_t lim = min_u(LA, res ? gn : nheads);
+        for (uint32_t i = 0; i < lim; ++i) lq[(x0 + i) & 7u] = pld(B + i * SL, sin + (x0 + i) * SL, SL, deps{}, pf);
     };
 
     gcur lc{0u, 0u, min_u(Gs, hv), 0u};         // the step whose rows load next
@@ -531,37 +547,46 @@ struct gcur {
                 e.rows = 1u;
                 push_g(kf::vop_fast(e), deps{b.ld_g}, pf);
                 uint32_t hq = hq0, kq = hq0 * L, tl = B.line, xl = x0 * SL, vo = 0u;
-                for (uint32_t j = 0; j < gn; ++j) {
-                    if (!res) tl = B.line + (((x0 + j) & 1u) != 0u ? SL : 0u);
-                    psop(SOP_SUB_LDS, S_ALPHA, 0u, 16u * b.a + h0 + j, deps{}, pf);
-                    psop(SOP_SUB_LDS, S_BETA, 0u, 16u * b.b + h0 + j, j == 0u ? deps{b.ld_b} : deps{}, pf);
-                    gdn_f f{};
-                    f.sa = S_ALPHA;
-                    f.sb = S_BETA;
-                    f.d = f.a = tl;
-                    f.k = b.k + kq;
-                    f.q = b.q + kq;
-                    f.v = b.v + vo;
-                    f.o = b.o + vo;
-                    f.m = sv;
-                    f.rows = sv;
-                    ticket dma = j == 0u ? later(b.ld, b.st_o) : ticket{};
-                    if (ft) dma = later(dma, ldc);
-                    const ticket gt = push_g(GDN(f), deps{dma}, pf);
-                    if (lt) pst(spm{tl}, sout + xl, SL, deps{gt}, pf);
-                    // The state of the head two on, into the tile this head's ST has read (T = 1) or into its own.
-                    ticket nl{};
-                    if (res ? (ft && j + 2u < gn) : (x0 + j + 2u < nheads))
-                        nl = pld(spm{res ? tl + 2u * SL : tl}, sin + (xl + 2u * SL), SL, deps{}, pf);
-                    ldc = ldn;
-                    ldn = nl;
-                    if (res) tl += SL;
-                    xl += SL;
-                    vo += L;
-                    kq += L;
-                    if (++hq == hk) {
-                        hq = 0u;
-                        kq = 0u;
+                for (uint32_t jb = 0, nb = 1u; jb < gn; jb += nb) {
+                    // alpha and beta of the next heads (up to NB_GDN) into registers: the GDN ops of the batch then run back to back. The first
+                    // batch of a step is one head, so that the first op does not wait for the loads of the others
+                    nb = jb == 0u ? 1u : min_u(NB_GDN, gn - jb);
+                    for (uint32_t i = 0; i < nb; ++i) {
+                        psop(SOP_SUB_LDS, GREG(2u * i), 0u, 16u * b.a + h0 + jb + i, deps{}, pf);
+                        psop(SOP_SUB_LDS, GREG(2u * i + 1u), 0u, 16u * b.b + h0 + jb + i, jb + i == 0u ? deps{b.ld_b} : deps{}, pf);
+                    }
+                    for (uint32_t i = 0; i < nb; ++i) {
+                        const uint32_t j = jb + i;
+                        if (!res) {
+                            tl = tcur;
+                            tcur += SL;
+                            if (tcur == B.line + R * SL) tcur = B.line;
+                        }
+                        gdn_f f{};
+                        f.sa = GREG(2u * i);
+                        f.sb = GREG(2u * i + 1u);
+                        f.d = f.a = tl;
+                        f.k = b.k + kq;
+                        f.q = b.q + kq;
+                        f.v = b.v + vo;
+                        f.o = b.o + vo;
+                        f.m = sv;
+                        f.rows = sv;
+                        ticket dma = j == 0u ? later(b.ld, b.st_o) : ticket{};
+                        if (ft) dma = later(dma, lq[(x0 + j) & 7u]);
+                        const ticket gt = push_g(GDN(f), deps{dma}, pf);
+                        if (lt) pst(spm{tl}, sout + xl, SL, deps{gt}, pf);
+                        // The state of the head LA on, into the tile this head's ST has read (T = 1) or into its own.
+                        if (res ? (ft && j + 2u < gn) : (x0 + j + R < nheads))
+                            lq[(x0 + j + LA) & 7u] = pld(spm{res ? tl + 2u * SL : tl}, sin + (xl + LA * SL), SL, deps{}, pf);
+                        if (res) tl += SL;
+                        xl += SL;
+                        vo += L;
+                        kq += L;
+                        if (++hq == hk) {
+                            hq = 0u;
+                            kq = 0u;
+                        }
                     }
                 }
                 vop_f m{};                      // o = o' * scale over the Gs rows (one vector of Gs S_v words)
