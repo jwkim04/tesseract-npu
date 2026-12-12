@@ -99,7 +99,8 @@ build/dev/bin/klcheck all -m models/qwen2.5-0.5b-instruct-q8_0.gguf -o build/klc
   fit in RAM needs file-backed simulator DRAM: `TSR_SIM_DRAM_DIR=<dir>`.
 - `TSR_SIM_CARD=k4qpipe TSR_SIM_GDN=1` configures the simulated core like the release image: `T_MAX` 4, the
   vector unit's 8 / 8 / 4 lanes, the RISC-V clock at half the core clock, the Gated DeltaNet op, the dual
-  weight stream, the pipelined A32 scales of QACT and none of the local-intermediate features. `k4dual` is the
+  weight stream, the pipelined A32 scales of QACT, the memory rate 1.4 weight beats per cycle and channel that the card
+  delivers (`TSR_SIM_MEM_RATE` overrides it) and none of the local-intermediate features. `k4dual` is the
   same without the QACT pipeline. Use it to replay a card run on the simulator.
 - Without a GGUF file, `build/dev/bin/tsr-selftest --device sim` boots the firmware on the simulator and runs
   its self-checks.
@@ -287,6 +288,7 @@ ignored. Each component document holds the complete list for its own variables.
 | `TSR_IMAGE` | firmware ELF to boot. Default: the build's `tsr-fw.elf`. |
 | `TSR_XCLBIN` | `xrt`: the xclbin to load ([`xrt-host.md`](xrt-host.md) §4.3) |
 | `TSR_KINDS` | the op kinds the device takes. Unset: every kind of the booted image. `m6`: the matrix products. |
+| `TSR_PIVOT_LEAD` | `0` keeps llama.cpp's order of a sparse-attention layer's indexer (the score behind the layer's projections) and leaves the rest of Tesseract Pivot on. Default on ([`design/07-graph-scheduler.md`](design/07-graph-scheduler.md) PV-25). |
 | `TSR_PIVOT` | `0` turns off Tesseract Pivot, the graph scheduler that orders the nodes of a split before they are lowered ([`design/07-graph-scheduler.md`](design/07-graph-scheduler.md)). Default on; it is also off with `TSR_MM_DEFER=0` or an image without MUL_MAT_BEGIN and MUL_MAT_END. |
 | `TSR_SIM_*`, `TSR_TRACE` | the simulated core, its resources and its schedule ([`sw/transport/README.md`](../sw/transport/README.md), [`sw/sim/README.md`](../sw/sim/README.md)) |
 | `TSR_LOG`, `TSR_LOG_LEVEL`, `TSR_STATS`, `TSR_DEBUG` | the device log, device counters at exit, the backend's placement and launch log |

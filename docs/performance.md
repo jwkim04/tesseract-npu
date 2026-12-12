@@ -58,6 +58,7 @@ Complete lists are in [getting-started.md](getting-started.md) and [prof-dbg.md]
 | `TSR_GDN_CELL=0`, `TSR_HEAD_SPLIT=0`, `TSR_GDN_SNAP=0` | switch off a host lowering choice, for an A/B comparison |
 | `TSR_MVM_DUAL=0` | one weight stream per cluster on a core with the dual weight stream, for an A/B comparison ([rtl-mvm.md](rtl-mvm.md) §15) |
 | `TSR_PIVOT=0` | Tesseract Pivot off, the nodes keep llama.cpp's order, for an A/B comparison ([design/07-graph-scheduler.md](design/07-graph-scheduler.md)) |
+| `TSR_PIVOT_LEAD=0` | the indexer of a sparse-attention layer keeps llama.cpp's order, Tesseract Pivot otherwise on, for an A/B comparison (PV-25) |
 
 Full mode and matmul mode are defined in [design/README.md](design/README.md).
 

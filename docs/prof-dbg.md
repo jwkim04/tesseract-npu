@@ -132,7 +132,8 @@ to that run. A speed measurement is always taken with the profiler off.
 `TSR_DUMP_PLAN=<dir>` the backend writes, next to a normal run and without changing a record or an output bit, one
 `plan_<id>.json` for each graph it builds (the ggml nodes with their placement, the fusion groups, the op-list
 records with their argument words, dependencies, DRAM ranges, weight bytes, ideal MVM cycles and the firmware's SPM
-tile plan, and why each list ended), `launches.jsonl` (one line per launch with the PERF deltas),
+tile plan, and why each list ended), `launches.jsonl` (one line per launch with the PERF deltas; a launch of plan 0 is one that no
+graph owns, such as a staged chunk of a prefill: it has no plan file, and the report leaves it out of its table of launch groups),
 `cpu_fallback.json` (the nodes `supports_op` refused, with the reason), `trw.raw` (the trace writer's records) and
 `meta.json`. It starts the trace writer itself when the device opens and stops it when the backend is freed, so the
 card needs no `tsr-dbg` step. It also sets the PROF bit: the `NODE_BEGIN` marker before every record, with its push

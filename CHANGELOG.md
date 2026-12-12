@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versioning i
 
 ## [Unreleased]
 
+### Changed
+
+- QSA_SELECT of a LINEAR row of 512 pools or more finds the K-th value from a sample and a band: a sample of the scores at a
+  fractional stride, the sample's keys at three standard deviations from the expected rank as the band's bounds, one counting
+  pass that keeps the band's keys in DTCM, and a selection of the K-th largest of the band. When the counts show that the band
+  does not hold the K-th value, when it does not fit in its 1,024-word buffer or when the work passes a budget, the radix
+  select runs as before. The result is the same for every row (the K-th value, the ties taken, the NaN scores). The record no
+  longer reads the group maxima of QSA_SCORE and the group bound of the radix is gone. The kind revision does not change.
+  SW-140.
+- HC_MIX waits for the load of `x` alone before the RMS sums and for the load of the norm weight only at the first multiply, so
+  the first reduction runs while the weight loads. The results do not change. SW-142.
+- Tesseract Pivot hoists the selection of a sparse-attention layer under the streams of its projections: the score of the
+  indexer leads the projections wq, wk and wv in the MVM queue, and the selection, which needs none of their data, runs while
+  they stream. The views through which the attention reads q, k and v move to the attention first, so that the mask's FILL does not
+  depend on the query. `TSR_PIVOT_LEAD=0` keeps llama.cpp's order of the indexer. The order of the records changes, the results do
+  not. PV-25.
+- `TSR_SIM_CARD=k4dual` and `k4qpipe` bound the memory rate of the simulator's MVM model to 1.4 weight beats per cycle and
+  channel, what the card delivers, unless `TSR_SIM_MEM_RATE` is set. Only the cycle counts change. SW-141.
+- The profile report accepts launches that are outside a dumped plan (plan 0: the staged chunks of a prefill). SW-143.
+
 ## [1.9.0] - 2026-12-12
 
 Basis ABI 1. Targets Tesseract Core capability 1.0. Qwen4 35B-A3B (llama.cpp `qwen4exp`) runs on the device in full
