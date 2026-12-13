@@ -76,7 +76,8 @@ Attention for a ubatch of more than 680 tokens runs on the CPU.
 Power. While `llama-bench` runs, read the board power of the card every 0.2 s, with a timestamp. The
 reading is `power1_input` (microwatts) of the hwmon node of the card's user function, which is the
 XRT shell's board sensor and not the host's power. Take the idle power as the mean of ten readings
-before the run, with no process on the card. Take the decode power as the mean of the readings inside
+before the run, with no process on the card. The sensor updates about once a second, so leave out the
+first readings while they still show the run before. Take the decode power as the mean of the readings inside
 the `tg64` repetitions. A result line is timestamped when `llama-bench` prints it, and its
 `samples_ns` give the length of the timed repetitions. The decode rate per watt is the `tg64` mean
 over the decode power.
@@ -161,20 +162,20 @@ at the same ratio.
 
 ## Results
 
-Eight models on one Alveo U200 card with the Tesseract Core 1.2.1 image and Tesseract Basis 1.9.0, in
+Eight models on one Alveo U200 card with the Tesseract Core 1.2.1 image and Tesseract Basis 1.10.0, in
 full mode, measured as described under Procedure. Prefill and decode rates are the mean ± the
 standard deviation of three repetitions.
 
 | Model | Quantization | File size | Device memory | Prefill tok/s (pp512, -ub 512) | Decode tok/s (tg64) | Decode power (W) | tok/s/W | Device cycles per token |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen4 35B-A3B | Q4_K_M | 30.6 GiB | 20.1 GiB | 20.909 ± 0.006 | 11.509 ± 0.036 | 49.5 | 0.232 | 16.91 M |
-| Qwen3.8 27B | Q8_0 | 26.6 GiB | 25.8 GiB | 5.620 ± 0.000 | 2.326 ± 0.004 | 60.9 | 0.038 | 85.00 M |
-| Qwen3.5 9B | Q8_0 | 8.9 GiB | 8.1 GiB | 18.655 ± 0.000 | 7.282 ± 0.004 | 60.1 | 0.121 | 27.19 M |
-| Gemma 4 31B | Q4_K_M | 17.1 GiB | 19.1 GiB | 9.498 ± 0.002 | 3.436 ± 0.004 | 61.9 | 0.055 | 57.83 M |
-| Gemma 4 26B-A4B | Q8_0 | 25.0 GiB | 25.6 GiB | 40.366 ± 0.014 | 14.852 ± 0.018 | 59.9 | 0.248 | 13.26 M |
-| Gemma 4 12B | Q8_0 | 11.8 GiB | 12.2 GiB | 15.753 ± 0.004 | 5.323 ± 0.001 | 61.7 | 0.086 | 37.36 M |
-| Gemma 4 E4B | Q8_0 | 7.6 GiB | 4.9 GiB | 66.654 ± 0.009 | 12.872 ± 0.003 | 60.7 | 0.212 | 15.37 M |
-| Gemma 4 E2B | Q8_0 | 4.7 GiB | 2.4 GiB | 219.699 ± 0.137 | 24.439 ± 0.014 | 56.6 | 0.432 | 8.05 M |
+| Qwen4 35B-A3B | Q4_K_M | 30.6 GiB | 20.1 GiB | 21.641 ± 0.003 | 13.011 ± 0.035 | 53.4 | 0.244 | 14.92 M |
+| Qwen3.8 27B | Q8_0 | 26.6 GiB | 25.8 GiB | 5.622 ± 0.000 | 2.332 ± 0.001 | 61.3 | 0.038 | 84.83 M |
+| Qwen3.5 9B | Q8_0 | 8.9 GiB | 8.1 GiB | 18.653 ± 0.001 | 7.282 ± 0.003 | 59.6 | 0.122 | 27.12 M |
+| Gemma 4 31B | Q4_K_M | 17.1 GiB | 19.1 GiB | 9.497 ± 0.003 | 3.437 ± 0.001 | 61.6 | 0.056 | 57.83 M |
+| Gemma 4 26B-A4B | Q8_0 | 25.0 GiB | 25.6 GiB | 41.306 ± 0.032 | 15.467 ± 0.030 | 59.3 | 0.261 | 12.75 M |
+| Gemma 4 12B | Q8_0 | 11.8 GiB | 12.2 GiB | 15.749 ± 0.004 | 5.324 ± 0.003 | 62.0 | 0.086 | 37.36 M |
+| Gemma 4 E4B | Q8_0 | 7.6 GiB | 4.9 GiB | 66.629 ± 0.029 | 12.843 ± 0.010 | 60.0 | 0.214 | 15.37 M |
+| Gemma 4 E2B | Q8_0 | 4.7 GiB | 2.4 GiB | 219.299 ± 0.400 | 24.389 ± 0.043 | 59.5 | 0.410 | 8.05 M |
 
 - Device memory is the largest `mem_used` of the chat run at `-c 4096`. It holds the weights, the KV cache
   and the work buffers. A weight type other than Q8_0 and Q4_K is converted to Q8_0 when the model
@@ -183,33 +184,34 @@ standard deviation of three repetitions.
 - Decode power is the mean card board power over the timed `tg64` repetitions. The tok/s/W column is
   the decode rate over it.
 - Device cycles per token are the mean over the 64 decode launches of the chat run, in millions of
-  core cycles. At the 200 MHz core clock the device time of a token is 97.3 percent of the time per token
-  of `tg64` for Qwen4 35B-A3B and 98.4 to 99.4 percent for the other models.
+  core cycles. At the 200 MHz core clock the device time of a token is 97.0 percent of the time per token
+  of `tg64` for Qwen4 35B-A3B and 98.2 to 99.4 percent for the other models.
 - Each chat run was repeated with `TSR_PIVOT=0`, Tesseract Pivot off. The text was identical in every row,
   the bytes read per token were the same to within 0.002 percent, and the device cycles per token were 1.002
-  to 1.071 times as many: Gemma 4 26B-A4B 1.071, Qwen3.8 27B 1.036, Qwen3.5 9B 1.030, Qwen4 35B-A3B 1.021,
-  Gemma 4 31B 1.011, Gemma 4 12B 1.008, Gemma 4 E4B 1.007 and Gemma 4 E2B 1.002. Gemma 4 26B-A4B, Qwen3.8
-  27B and Qwen3.5 9B gain most, because their layers have matrix products that depend on nothing nearby (the
-  dense FFN beside the router, the products beside the Gated DeltaNet recurrence). Qwen4 35B-A3B gains 2.1
-  percent and the dense Gemma 4 models 1.1 percent or less.
+  to 1.070 times as many: Gemma 4 26B-A4B 1.070, Qwen4 35B-A3B 1.055, Qwen3.8 27B 1.036, Qwen3.5 9B 1.031,
+  Gemma 4 31B 1.011, Gemma 4 12B 1.008, Gemma 4 E4B 1.007 and Gemma 4 E2B 1.002. Gemma 4 26B-A4B, Qwen4
+  35B-A3B, Qwen3.8 27B and Qwen3.5 9B gain most, because their layers have matrix products that depend on
+  nothing nearby (the dense FFN beside the router, the products beside the Gated DeltaNet recurrence, the
+  projections beside the indexer of a sparse-attention layer). In Qwen4 35B-A3B Pivot also moves the gate
+  chain of a Gated DeltaNet layer under the qkvz product. The dense Gemma 4 models gain 1.1 percent or less.
 - A third chat run of the five Gemma 4 models set `TSR_HEAD_SPLIT=0`, which lowers the logit soft cap of
   the output head over whole rows and not per row block. The text was identical in every row, and the
-  device cycles per token were 1.002 to 1.015 times as many: Gemma 4 E2B 1.015, Gemma 4 26B-A4B 1.009,
+  device cycles per token were 1.002 to 1.015 times as many: Gemma 4 E2B 1.015, Gemma 4 26B-A4B 1.010,
   Gemma 4 E4B 1.008, Gemma 4 12B 1.003 and Gemma 4 31B 1.002. The output head is a larger share of a
   token in the models with fewer device cycles per token. The Qwen models have no soft cap.
 - In Gemma 4 E4B and E2B the last layers share the KV cache of earlier layers and write none.
   llama.cpp computes those layers only for the output rows of a prompt (`prune_shared` in its
   `gemma4.cpp`), so a prefill skips their work for the other rows.
 - In the decode launches of the chat runs of the seven models other than Qwen4 35B-A3B with Tesseract
-  Pivot on, a channel read 17.3 to 18.2 GB/s while the MVM unit was busy, and the four channels
+  Pivot on, a channel read 17.4 to 18.2 GB/s while the MVM unit was busy, and the four channels
   together 61.5 to 68.2 GB/s over the whole token. The dual weight stream is on in every run. The rest
   of the token is time in which the MVM unit reads no weights: vector unit work, waits on results and
   an empty queue. The figures come from `PERF_CH_RD_BEATS`, which counts reads of every kind. Qwen4
-  35B-A3B reads 3.19 GB per token, and its four channels together read 37.7 GB/s over the whole
-  token: its MVM unit was busy 54 percent of the token, against 87 to 95 percent for the other models.
+  35B-A3B reads 3.18 GB per token, and its four channels together read 42.7 GB/s over the whole
+  token: its MVM unit was busy 63 percent of the token, against 87 to 95 percent for the other models.
   The rest is vector unit work (the Gated DeltaNet recurrence, the mixers of the residual streams and
-  the indexer), waits on results and an empty queue: the vector unit was busy 27 percent and the queue
-  was empty 38 percent of the token.
+  the indexer), waits on results and an empty queue: the vector unit was busy 30 percent and the queue
+  was empty 30 percent of the token.
 - Each chat run produced 65 tokens of coherent text. The runs do not measure accuracy; see
   [klcheck](klcheck.md) and [numcheck](numcheck.md).
 
@@ -220,9 +222,9 @@ and `-d 16384 -r 1`), on the same image and with the same settings as the table 
 
 | Context | Decode tok/s | Repetitions |
 | ---: | ---: | ---: |
-| 0 (`tg64`) | 11.51 ± 0.04 | 3 |
-| 4,096 | 9.20 ± 0.73 | 2 |
-| 16,384 | 7.10 | 1 |
+| 0 (`tg64`) | 13.01 ± 0.04 | 3 |
+| 4,096 | 11.52 ± 1.17 | 2 |
+| 16,384 | 10.76 | 1 |
 
 - Above 2,051 tokens of context each of the ten sparse-attention layers keeps 512 pools of four cells. The
   indexer scores every pooled key and ranks the pools, and the flash attention of the layer runs over the
@@ -231,6 +233,8 @@ and `-d 16384 -r 1`), on the same image and with the same settings as the table 
   model with per-layer embeddings, and three perturbed CPU runs give the floor): on four short prompts the
   mean KL was 1.21 times the floor and the top-1 agreement 95.8 percent; on two prompts of 5,758 and 12,156
   tokens 1.50 times the floor and 91.9 percent. The criterion is at most 3 times the floor.
+  These runs used Basis 1.9.0. Basis 1.10.0 gives the same logits on the card bit for bit: 95 of 95 rows of the
+  short prompts and 62 of 62 rows of the long ones.
 - The simulator in the card's configuration (`TSR_SIM_CARD=k4qpipe`, `TSR_SIM_TMAX=4`, `TSR_SIM_GDN=1`) gave
   the card's logits bit for bit on the four short prompts (95 of 95 rows). The Q8_0 files do not fit the
   card's 32 GiB. With 16 GiB channels (`TSR_SIM_CH_GIB=16`, 64 GiB) the simulator ran it against the CPU's
@@ -247,22 +251,21 @@ Multi-token prediction on the same card and image, in full mode. The target deco
 draft head's tokens in one launch and rolls back on a rejection: the Qwen models replay the pending
 tokens of their recurrent state or take the state after them from snapshot slots, and Gemma 4, which
 has no recurrent layers, removes KV rows ([software verification](design/06-software-verification.md)
-§7.11). The numbers were measured with Basis 1.8.0; Basis 1.9.0 gives the same per-K cycles to within 0.3
-percent and the same token streams.
+§7.11). The numbers were measured with Basis 1.10.0.
 
 | Model | Quantization (target / MTP) | Best K | Plain tok/s | MTP tok/s | Speedup | Accepted per step | tok/s/W |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen3.8 27B | Q4_K_M / Q8_0 (separate file) | 1 | 3.24 | 4.43 | 1.37x | 0.87 | 0.078 |
-| Qwen3.8 2B | Q4_K_M / Q4_K_M (in the file) | 1 | 32.13 | 33.61 | 1.05x | 0.81 | 0.64 |
-| Gemma 4 26B-A4B | Q8_0 / Q8_0 (separate file) | 1 | 14.79 | 18.25 | 1.23x | 0.81 | 0.314 |
+| Qwen3.8 27B | Q4_K_M / Q8_0 (separate file) | 1 | 3.25 | 4.45 | 1.37x | 0.87 | 0.079 |
+| Qwen3.8 2B | Q4_K_M / Q4_K_M (in the file) | 1 | 32.27 | 33.66 | 1.04x | 0.81 | 0.63 |
+| Gemma 4 26B-A4B | Q8_0 / Q8_0 (separate file) | 1 | 15.38 | 18.39 | 1.20x | 0.81 | 0.325 |
 
 Device cycles per generated token, in millions, and the tok/s of each K:
 
 | Model | Plain | K = 1 | K = 2 | K = 3 | K = 4 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen3.8 27B, without snapshot slots | 61.31 (3.24) | 47.01 (4.19) | 52.12 (3.78) | 50.19 (3.91) | 67.56 (2.91) |
-| Qwen3.8 2B | 6.09 (32.13) | 5.68 (33.61) | 6.48 (29.52) | 6.91 (27.57) | 9.07 (21.08) |
-| Gemma 4 26B-A4B | 13.27 (14.79) | 10.70 (18.25) | 11.62 (16.81) | 11.47 (17.01) | 14.35 (13.63) |
+| Qwen3.8 27B, without snapshot slots | 61.15 (3.25) | 46.92 (4.20) | 52.07 (3.78) | 50.15 (3.92) | 67.53 (2.92) |
+| Qwen3.8 2B | 6.05 (32.27) | 5.65 (33.66) | 6.46 (29.55) | 6.90 (27.58) | 9.06 (21.12) |
+| Gemma 4 26B-A4B | 12.76 (15.38) | 10.61 (18.39) | 11.45 (17.04) | 11.28 (17.27) | 14.18 (13.81) |
 
 Command line, with `TSR_DEVICE=xrt`, the release image, `LLAMA_ATTN_ROT_DISABLE=1` and the default
 `tsr-mtp` settings (flash attention, q8_0 KV for target and draft, every layer on the device):
@@ -282,9 +285,10 @@ tsr-mtp -m TARGET.gguf [-md MTP.gguf] --spec-type draft-mtp --mtp-mode all --mtp
   speedup use the second run at K = 1 (below) and the plain rate of the per-K run.
 - Power is the mean card board power (`power1_input`, every 0.2 s) of a second run at the best K, over
   the samples in which the card works: those above the midpoint between the idle power and the run's
-  95th percentile. The short prefills between the decode loops are in it. The idle power was 37.1 to
-  37.5 W. The tok/s/W column is the rate of that second run over its power: 4.43 tok/s over 56.6 W for
-  the 27B, 33.68 tok/s over 52.3 W for the 2B and 18.24 tok/s over 58.0 W for Gemma 4.
+  95th percentile. The short prefills between the decode loops are in it. The idle power was 36.8 to
+  37.1 W, without the first readings that still show the run before. The tok/s/W column is the rate of
+  that second run over its power: 4.45 tok/s over 56.5 W for
+  the 27B, 33.83 tok/s over 53.8 W for the 2B and 18.35 tok/s over 56.6 W for Gemma 4.
 - The MTP token stream equals plain greedy decoding in every run: 3 of 3 prompts identical for each K
   of the three models.
 - The best K is 1 for all three models. A verify launch of K = 1 has two tokens, so its MVMs read two
@@ -294,8 +298,8 @@ tsr-mtp -m TARGET.gguf [-md MTP.gguf] --spec-type draft-mtp --mtp-mode all --mtp
 - The per-K run of the 27B runs every K in one process, so the target keeps 5 pending tokens, those of
   K = 4. Their snapshot slots (720 MiB) are larger than any window the backend can place them in (at
   most 512 MiB), so that process prints the warning of the fallback and replays the pending tokens at
-  every K without slots. The second run, K = 1 alone (2 pending tokens), takes the slots: 44.29 M
-  cycles and 4.43 tok/s, the figure of the first table. `tsr-mtp` runs K = 1 by default; `llama-cli`
+  every K without slots. The second run, K = 1 alone (2 pending tokens), takes the slots: 44.20 M
+  cycles and 4.45 tok/s, the figure of the first table. `tsr-mtp` runs K = 1 by default; `llama-cli`
   and `llama-server` need `--spec-draft-n-max 1`, because llama.cpp drafts 3 tokens by default.
 - Gemma 4 has no recurrent layers, so its target keeps no pending tokens to replay and the process phase
   costs no launches. The draft head shares the target's KV cache. The target is about 25.6 GiB on the
@@ -400,32 +404,33 @@ LLAMA_ATTN_ROT_DISABLE=1 llama-bench -m qwen2.5-0.5b-instruct-q8_0.gguf -ngl 99 
 
 - Host: AMD Ryzen 7 9700X (8 cores, 16 threads), 14.7 GiB RAM, Linux 7.0.0-38-generic (Ubuntu 24.04),
   XRT 2.18.179 (2024.2). `-t 8`. The 1-minute load average at the start of the `llama-bench` runs of
-  the eight models was 0.9 to 3.6.
+  the eight models was 1.0 to 3.8.
 - Card: Alveo U200 with the shell `xilinx_u200_gen3x16_xdma_base_2` (platform 202110.1), PCIe Gen3 x16,
   32 GiB of DDR4 in four channels of 8 GiB (measured at open).
 - Image: `tsr_u200_k4.xclbin`, sha256
   `7f1223a6dd51b3c3adebb187cf85c7b5f22b05afef521f7d34fa067956b1a2d4`, UUID
   `b35a35ad-1a16-d76e-ac75-d7ad01ea158f`. Core clock 200 MHz and RISC-V clock 100 MHz (the monitor's
-  fit of the core clock against host time: 199.995 MHz in every run). Tesseract Core 1.2.1 (capability
+  fit of the core clock against host time: 199.994 to 199.995 MHz). Tesseract Core 1.2.1 (capability
   1.0), `CAPS` 0x30121 (VU, ATT, GDN, MVM_DUAL, QACT_PIPE), `NUM_CH` 4, `T_MAX` 4, 128 lanes, `K_MAX` 32768.
-- Firmware: `tsr-fw.elf`, sha256 `ee54e20832442ee212dc3c0f28b2b486e590c773b3e7bcf6920dfaafb29837e2`,
-  Tesseract Basis 1.9.0 (ABI 1), image id `ac9a527d3c37fd82`, 29 kinds, kind table signature 0xd508.
-- Software: this repository at commit 715b4d3 for the eight models and the depth runs, Release build with
-  `TSR_WITH_XRT=ON`, llama.cpp pinned at aa16847d7 (b13085) with
+- Firmware: `tsr-fw.elf`, sha256 `1ad40c7576684e81bf95e9002d92e2023229c9588c0c700b69eea1603e69d536`,
+  Tesseract Basis 1.10.0 (ABI 1), image id `782c234898481650`, 29 kinds, kind table signature 0xd508.
+- Software: this repository at commit 4e9194c for the eight models, the depth runs and the MTP section, Release
+  build with `TSR_WITH_XRT=ON`, llama.cpp pinned at aa16847d7 (b13085) with
   `third_party/patches/0001-ggml-tesseract.patch`, `0002-gemma4-prune-inputs.patch`,
   `0003-qwen4-host-indexer.patch` and `0004-qwen4-kpool-input-names.patch`. The klcheck runs of Qwen4
-  35B-A3B used commit b14b2fc, which 715b4d3 changes only in the version number. The MTP section was
-  measured at commit 9e20bc7 (Basis 1.8.0) with the firmware of that build, image id `99f886259586fb21`.
+  35B-A3B used the Basis 1.9.0 code (commit b14b2fc); commit 4e9194c gives the same logits on the card.
 - The numbers of the section PyTorch backend were measured with Tesseract Basis 1.7.0 on the Core 1.2.1
-  image. Basis 1.8.0 and 1.9.0 leave the code of the PyTorch backend and its runtime as it is. In one card
-  session a generation of Qwen2.5-0.5B-Instruct (64 new tokens, cached attention) took 142.30 M device
+  image. Basis 1.8.0, 1.9.0 and 1.10.0 leave the code of the PyTorch backend and its runtime as it is. In one
+  card session a generation of Qwen2.5-0.5B-Instruct (64 new tokens, cached attention) took 142.30 M device
   cycles with a build of the Basis 1.8.0 code and 142.34 M with Basis 1.7.0 (the median of three generations
-  each), with the same text.
+  each), with the same text. With Basis 1.10.0 the same generation took 142.34 M cycles, as with Basis 1.9.0
+  in the same session, with the same text.
 - Mode: full mode (`TSR_KINDS` unset), the dual weight stream on (`TSR_MVM_DUAL` unset), Tesseract Pivot on
   (`TSR_PIVOT` unset), Q8_0 KV cache, flash attention on. The chat run uses greedy sampling.
 - Power: the card board power from the U200 sensors (`power1_input` of the hwmon node of the card's
   user function, 0.2 s interval), not the host's power. Idle power with no process on the card,
-  as the mean of ten readings before each run: 37.4 W (36.6 to 38.1 W over the eight runs).
+  as the mean of ten readings before each run, without the first readings that still show the run
+  before: 37.0 W (36.6 to 37.2 W over the eight runs).
 
 Environment of the runs: `TSR_DEVICE=xrt`, `TSR_XCLBIN=<tsr_u200_k4.xclbin>`,
 `TSR_IMAGE=build/xrt/fw/tsr-fw.elf`, `LLAMA_ATTN_ROT_DISABLE=1`. The chat run adds `TSR_STATS=1` and

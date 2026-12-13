@@ -5,7 +5,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat"></a>
   <a href="rtl/CHANGELOG.md"><img alt="Core: 1.2.1" src="https://img.shields.io/badge/core-1.2.1-green?style=flat"></a>
-  <a href="CHANGELOG.md"><img alt="Basis: 1.9.0" src="https://img.shields.io/badge/basis-1.9.0-green?style=flat"></a>
+  <a href="CHANGELOG.md"><img alt="Basis: 1.10.0" src="https://img.shields.io/badge/basis-1.10.0-green?style=flat"></a>
   <a href="docs/platform-u200.md"><img alt="Platform: AMD Alveo U200" src="https://img.shields.io/badge/platform-AMD%20Alveo%20U200-lightgrey?style=flat"></a>
 </p>
 
@@ -55,19 +55,19 @@ simulator, the records by layer, and the device counters ([profiling](docs/prof-
 
 ## Latest releases
 
-**Tesseract Basis 1.9.0** (2026-12-12), the firmware SDK and the host side
+**Tesseract Basis 1.10.0** (2026-12-13), the firmware SDK and the host side
 
-- Qwen4 35B-A3B runs on the card in full mode, one launch per decode token: 11.51 tok/s decode and 20.91 tok/s
-  prefill in Q4_K_M. After a context of 16,384 tokens it decodes at 7.10 tok/s.
-- Five new kinds run what is new in Qwen4 (29 kinds): HC_MIX and HC_POST run the mixer and the combine of its
-  four residual streams, QSA_SCORE and QSA_SELECT the indexer of its sparse attention, and PLE_GATE the gate of
-  its per-layer embeddings.
-- Its logits stay close to the CPU's: the mean KL divergence was 1.21 times the CPU's own floor on short prompts and
-  1.50 times on prompts of 5,758 and 12,156 tokens.
-- The Q8_0 files do not fit this card's 32 GiB. On the simulator of a card with 64 GiB it runs with a mean KL of
-  1.06 times the CPU's floor. The simulator gives the card's Q4_K_M logits bit for bit.
-- The seven other models of the table keep their rates (0.999 to 1.001 times Basis 1.8.0) and their text. Basis
-  1.9.0 runs on Core 1.2.1, 1.2.0, 1.1.0 and 1.0.0.
+- Qwen4 35B-A3B decodes at 13.01 tok/s, from 11.51 (x1.13), and prefills at 21.64 tok/s, from 20.91. After a
+  context of 16,384 tokens it decodes at 10.76 tok/s, from 7.10.
+- Gemma 4 26B-A4B decodes at 15.47 tok/s, from 14.85 (x1.04), and prefills at 41.31 tok/s, from 40.37.
+- The gain comes from the host and the firmware, on the same Core 1.2.1 image. The down projection of a MoE layer
+  also weights and sums the experts, and the expert selection is faster. In a Gated DeltaNet layer of Qwen4 the z
+  product streams under the convolution, and the gate chain runs under the qkvz product. The selection of the
+  sparse attention narrows its search with a sample of the scores and keeps the same KV blocks.
+- The results are bit for bit those of 1.9.0: the card gave the same Qwen4 logits on all 95 rows of short prompts
+  and all 62 rows of prompts of 5,758 and 12,156 tokens, and every model's chat text is unchanged.
+- The six other models keep their rates: 0.998 to 1.003 times Basis 1.9.0, and 1.001 and 1.002 times for Gemma 4
+  E4B and E2B in an interleaved rerun. A 1.10.0 host refuses a firmware image of 1.9 or older.
 
 **Tesseract Core 1.2.1** (2026-11-18), the RTL and the Alveo U200 image
 
@@ -87,27 +87,27 @@ All changes are in [CHANGELOG.md](CHANGELOG.md) (Basis) and [rtl/CHANGELOG.md](r
 ## Performance
 
 Decode and prefill rates on one Alveo U200 card, batch 1, in full mode, measured with the Tesseract Core 1.2.1
-image and Tesseract Basis 1.9.0. Prefill is 512 tokens at `-ub 512` and decode is 64 tokens, both from
+image and Tesseract Basis 1.10.0. Prefill is 512 tokens at `-ub 512` and decode is 64 tokens, both from
 `llama-bench`. The last column is the decode rate per watt of card board power.
 
 | Model | Quantization | Prefill tok/s | Decode tok/s | tok/s/W |
 | --- | --- | ---: | ---: | ---: |
-| Qwen4 35B-A3B | Q4_K_M | 20.91 | 11.51 | 0.232 |
+| Qwen4 35B-A3B | Q4_K_M | 21.64 | 13.01 | 0.244 |
 | Qwen3.8 27B | Q8_0 | 5.62 | 2.33 | 0.038 |
-| Qwen3.5 9B | Q8_0 | 18.65 | 7.28 | 0.121 |
-| Gemma 4 31B | Q4_K_M | 9.50 | 3.44 | 0.055 |
-| Gemma 4 26B-A4B | Q8_0 | 40.37 | 14.85 | 0.248 |
+| Qwen3.5 9B | Q8_0 | 18.65 | 7.28 | 0.122 |
+| Gemma 4 31B | Q4_K_M | 9.50 | 3.44 | 0.056 |
+| Gemma 4 26B-A4B | Q8_0 | 41.31 | 15.47 | 0.261 |
 | Gemma 4 12B | Q8_0 | 15.75 | 5.32 | 0.086 |
-| Gemma 4 E4B | Q8_0 | 66.65 | 12.87 | 0.212 |
-| Gemma 4 E2B | Q8_0 | 219.70 | 24.44 | 0.432 |
+| Gemma 4 E4B | Q8_0 | 66.63 | 12.84 | 0.214 |
+| Gemma 4 E2B | Q8_0 | 219.30 | 24.39 | 0.410 |
 
 With multi-token prediction the draft head proposes tokens and the device verifies them in one launch. The output is identical to plain greedy decoding.
 
 | Model | Quantization | Plain tok/s | MTP tok/s | Speedup |
 | --- | --- | ---: | ---: | ---: |
-| Qwen3.8 27B | Q4_K_M | 3.24 | 4.43 | 1.37x |
-| Qwen3.8 2B | Q4_K_M | 32.13 | 33.61 | 1.05x |
-| Gemma 4 26B-A4B | Q8_0 | 14.79 | 18.25 | 1.23x |
+| Qwen3.8 27B | Q4_K_M | 3.25 | 4.45 | 1.37x |
+| Qwen3.8 2B | Q4_K_M | 32.27 | 33.66 | 1.04x |
+| Gemma 4 26B-A4B | Q8_0 | 15.38 | 18.39 | 1.20x |
 
 The MTP conditions and the per-K cycles are in [docs/performance.md](docs/performance.md).
 

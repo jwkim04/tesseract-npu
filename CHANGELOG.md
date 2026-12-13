@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versioning i
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-13
+
+Basis ABI 1. Targets Tesseract Core capability 1.0. Faster decode of Qwen4 35B-A3B and of the MoE models, from the
+host and the firmware alone: every result is bit-identical to 1.9.0. The op list keeps its 29 kinds and every kind
+revision (kind table signature 0xd508); MUL_MAT_ID takes the FLAGS bit FOLD. A 1.10.0 host refuses an image of
+1.9.x or older when the device opens. It runs on Tesseract Core 1.2.1, 1.2.0, 1.1.0 and 1.0.0
+([rtl/CHANGELOG.md](rtl/CHANGELOG.md)).
+
 ### Added
 
 - MUL_MAT_ID FLAGS bit 0 (FOLD): for one token the down projection also multiplies the slots by the router's weights and adds them in
@@ -468,7 +476,8 @@ Basis ABI 1. Targets Tesseract Core capability 1.0.
 - ggml-tesseract refuses an image with an older Basis version than its own, sends only the kinds the booted image has, and names the capability and the Basis version in the device description.
 - Tools: `tsr-selftest --version`, `tsr-elf --version` and `tsr-elf kinds`. klcheck and numcheck record the versions of a device run.
 
-[Unreleased]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.9.0...HEAD
+[Unreleased]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.10.0...HEAD
+[1.10.0]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.9.0...basis-v1.10.0
 [1.9.0]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.8.0...basis-v1.9.0
 [1.8.0]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.7.0...basis-v1.8.0
 [1.7.0]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.6.0...basis-v1.7.0
