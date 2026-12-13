@@ -257,7 +257,7 @@ tsr_pivot_result run_search(const std::vector<tsr_pivot_unit> & units, const tsr
     std::vector<std::vector<uint32_t>> up(n);
     for (uint32_t u = 0; u < n; u++) up[u] = units[u].preds;
     // the units that lead (PV-25): u and its ancestors at or after the position of unit `before` go in front of it, in their relative order, when
-    // there are at most max_lead of them, `before` is not one of them (u needs no result of it) and the model's time does not rise
+    // there are at most max_lead of them, `before` is not one of them (u needs no result of it); the search's result with the leads is kept only when its model time is lower (search())
     for (uint32_t u = 0; u < n; u++) {
         const uint32_t b = leads ? units[u].before : NONE;
         if (b == NONE || b == u || b >= n) continue;
