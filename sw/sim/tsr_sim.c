@@ -990,6 +990,7 @@ uint32_t  tsr_sim_rv_run(const tsr_sim * sim) { return (sim->ctrl & TSR_CTRL_RV_
 uint32_t  tsr_sim_rv_boot(const tsr_sim * sim) { return sim->rv_boot; }
 uint64_t  tsr_sim_rv_boot_gen(const tsr_sim * sim) { return sim->rv_boot_gen; }
 double    tsr_sim_rv_ratio(const tsr_sim * sim) { return sim->rv_ratio; }
+double    tsr_sim_mem_rate(const tsr_sim * sim) { return sim->mem_rate; }
 tsr_vu_timing tsr_sim_vu_timing(const tsr_sim * sim) {
     tsr_vu_timing t = { sim->vu_front, sim->vu_exp, sim->vu_back, sim->vu_pipe };
     return t;

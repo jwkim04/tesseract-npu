@@ -56,8 +56,8 @@ pivot   Tesseract Pivot, the graph scheduler (docs/design/07-graph-scheduler.md;
         ggml-alloc replays the reserve graph's allocation by node index) and the knob off none. --expect moe | gdn | qsa checks the decode launch of the
         pass-on run (TSR_DEBUG=2's record listing): moe: in every layer the dense ffn_gate product is a MUL_MAT_BEGIN in front of the
         MOE_ROUTE and its MUL_MAT_END comes after the layer's MUL_MAT_ID records, the up product's END too; gdn: in every layer with a
-        GATED_DELTA_NET record the z product is a MUL_MAT_BEGIN in front of it with its MUL_MAT_END behind it; qsa: QSA_SCORE and QSA_SELECT
-        are adjacent records and no matrix product streams beneath the selection (PV-20: the projections come first in llama.cpp's graph).
+        GATED_DELTA_NET record the z product is a MUL_MAT_BEGIN in front of it with its MUL_MAT_END behind it; qsa: QSA_SCORE is in front of
+        QSA_SELECT, and a matrix product that streams beneath the selection has its BEGIN behind the score (PV-25).
 ops     test-backend-ops on the device for one op filter: every supported case must pass, at least
         --min-run cases must be supported (so that a supports_op regression cannot pass as "all
         unsupported"), and the unsupported cases are counted and listed (the full list in --list).
@@ -583,24 +583,22 @@ def check_plan(recs: list[tuple[int, str, str]], expect: str) -> list[str]:
         return (start[0] if start else -1, end[0] if end else len(recs))
 
     if expect == "qsa":
-        # PV-20: llama.cpp's graph puts the projections of a sparse-attention layer (wq, wk, wv) and their consumers in front of the indexer, and the
-        # pass only moves units to earlier places, so no matrix product streams under the selection: at every QSA_SELECT record no MUL_MAT_BEGIN
-        # is open, and the score is the record in front of it
+        # PV-20, PV-25: llama.cpp's graph puts the projections of a sparse-attention layer (wq, wk, wv) and their consumers in front of the indexer. The score
+        # leads the first projection and the selection runs under the streams of the products, when the model gains by it. The order must hold the one
+        # property that a product's stream under the selection needs: its BEGIN is behind the score (the MVM queue runs the score's ops first), and the
+        # score record stands in front of the selection
         score = [i for i, k, n in recs if k == "QSA_SCORE" and "(stores)" not in n]
         sel = [i for i, k, n in recs if k == "QSA_SELECT"]
         if not score or len(score) != len(sel):
             return [f"QSA_SCORE records {score}, QSA_SELECT records {sel}: one pair per sparse-attention layer was expected"]
         for s_i, e_i in zip(score, sel):
-            if not s_i < e_i or any(s_i < i < e_i for i, _, _ in recs):
-                fails.append(f"QSA_SCORE {s_i} and QSA_SELECT {e_i} are not adjacent records")
-            streams = []        # the matrix products with a BEGIN before the selection and their END after it
+            if not s_i < e_i:
+                fails.append(f"QSA_SCORE {s_i} is not in front of QSA_SELECT {e_i}")
             for i, k, n in recs:
                 if k == "MUL_MAT_BEGIN" and i < e_i:
                     ends = [j for j, k2, n2 in recs if k2 == "MUL_MAT_END" and n2 == n and j > i]
-                    if not ends or ends[0] > e_i:
-                        streams.append(n)
-            if streams:
-                fails.append(f"QSA_SELECT {e_i}: the matrix products {streams} stream beneath it (PV-20 says none does)")
+                    if (not ends or ends[0] > e_i) and i < s_i:
+                        fails.append(f"QSA_SELECT {e_i}: the matrix product {n} (BEGIN {i}) streams beneath it, in front of QSA_SCORE {s_i} (PV-25 puts the score first)")
         return fails
     layers = sorted({int(m.group(1)) for _, k, n in recs for m in [re.search(r"ffn_gate-(\d+)$", n)] if m and k == "MUL_MAT_BEGIN"}) \
         if expect == "moe" else sorted({int(m.group(1)) for _, k, n in recs for m in [re.search(r"(?:^| )z-(\d+)$", n)] if m})

@@ -20,10 +20,10 @@
 //      then the VU: MAX with 0 (rectifier), MULC by the head weight, MULCADD over the heads in order, RED MAX per line
 //      (the group maxima), ST of the score lines and of the maxima. Two score buffers alternate.
 // QSA_SELECT, per token row (a ring block each): the visible pools are those of the PDESC row; with nv <= K all are
-// kept; otherwise LD the score lines (a LINEAR row: those of its groups and their maxima; else all lines and the pool
-// lists), join, the RISC-V selects (a radix over the f32 bits in four passes of 256 buckets, reading only the groups
-// whose maximum can reach the K-th value, ties to the smaller pool), the VU builds the mask of a LINEAR row (SUBC tau,
-// MULC 2^127 twice, MIN with 0), join, the RISC-V corrects the edge words, the tail cells, the surplus ties and the NaN
+// kept; otherwise LD the score lines (a LINEAR row: those of its groups; else all lines and the pool lists), join, the RISC-V
+// selects (a LINEAR row of 512 pools or more by a sample and a band of the scores that holds the K-th largest, counted in one pass; every other
+// row, and a row whose band does not hold it, by a radix over the f32 bits in four passes of 256 buckets; ties to the smaller pool), the VU builds the mask of a LINEAR row
+// (SUBC tau, MULC 2^127 twice, MIN with 0), join, the RISC-V corrects the edge words, the tail cells, the surplus ties and the NaN
 // scores, ST of the row.
 // The numerics are those of sw/ctrl/ref/qsa_ref.cpp, which composes the same references. Neither kind has a fast path.
 #include "k_fast.hpp"
@@ -100,47 +100,29 @@ struct row_desc {
     uint32_t flags, p0, nv, a, nt, tail[3];
 };
 
-// What the radix reads: the pools of one row (or its group maxima).
+// What the selection reads: the pools of one row.
 struct scan_t {
     bool linear;
     spm sl;                  // score words: linear: the row's lines from ga; general: all lines of the row
-    uint32_t a, nv, ga, gb;  // linear: the first member cell, the visible pools, the first and last group of a member
-    spm gm;                  // the maxima words, group g at word g - gm_org (linear)
-    uint32_t gm_org;
+    uint32_t a, nv, ga;      // linear: the first member cell, the visible pools, the first group of a member
     spm pc;                  // general: pool cells, pool p0 + j at word pc_off + j
     uint32_t pc_off;
-    uint32_t tau_low;        // linear: a group is read iff its maximum is NaN or >= tau_low (0: every group)
 };
 
 TSR_HOT uint32_t pool_bits(const scan_t & s, uint32_t j) {
     if (s.linear) return spm_rd(s.sl, s.a + 4u * j - (s.ga << 4));
     return spm_rd(s.sl, spm_rd(s.pc, s.pc_off + j));
 }
-TSR_HOT bool group_read(const scan_t & s, uint32_t g) {
-    if (s.tau_low == 0u) return true;
-    const uint32_t m = spm_rd(s.gm, g - s.gm_org);
-    return is_nan(m) || m >= s.tau_low;
-}
-// f(j, bits) for every pool of the scan that is read (a linear scan skips the pools of the groups it does not read). The pool
-// words of a linear scan are four words apart in consecutive lines of the line-buffered window.
+// The score words of a linear row: pool j at word 4 j.
+TSR_HOT const volatile uint32_t * pool_words(const scan_t & s) { return spm_lb_ptr<uint32_t>(s.sl) + (s.a - (s.ga << 4)); }
+// f(j, bits) for every pool of the scan. The pool words of a linear scan are four words apart in consecutive lines of the line-buffered window.
 template <class F> TSR_HOT void for_pools(const scan_t & s, F && f) {
     if (!s.linear) {
         for (uint32_t j = 0; j < s.nv; ++j) f(j, pool_bits(s, j));
         return;
     }
-    const volatile uint32_t * const w0 = spm_lb_ptr<uint32_t>(s.sl) + (s.a - (s.ga << 4));
-    uint32_t j = 0;
-    while (j < s.nv) {
-        const uint32_t g = (s.a + 4u * j) >> 4;
-        const uint32_t jn = (((g + 1u) << 4) - s.a + 3u) >> 2;   // the first pool of the next group
-        if (!group_read(s, g)) {
-            j = jn;
-            continue;
-        }
-        const uint32_t je = jn < s.nv ? jn : s.nv;
-        const volatile uint32_t * p = w0 + 4u * j;
-        for (; j < je; ++j, p += 4) f(j, *p);
-    }
+    const volatile uint32_t * p = pool_words(s);
+    for (uint32_t j = 0; j < s.nv; ++j, p += 4) f(j, *p);
 }
 
 struct rx_t {
@@ -148,34 +130,25 @@ struct rx_t {
     bool all;               // at most `rank` candidates: every one is kept
 };
 
-// The rank-th largest value (1-based) among the pools (gm_mode: the group maxima) that are >= lo and not NaN (the bit
-// patterns of non-negative floats are monotone): four passes over the bits [30:23], [22:15], [14:7], [6:0] with a
-// 256-bucket histogram of the elements whose higher bits equal the chosen prefix. With at most `rank` candidates: all =
-// true. After the last pass tau is exact, take = the number of the elements equal to tau that are among the best `rank`,
-// n_eq the number of elements equal to tau. n_nan counts the NaN elements seen in the first pass.
-[[gnu::noinline]] void radix_kth(const scan_t & s, bool gm_mode, uint32_t rank, uint32_t lo, rx_t * o) {
+// The rank-th largest value (1-based) among the pools that are not NaN (the bit patterns of non-negative floats are monotone): four passes
+// over the bits [30:23], [22:15], [14:7], [6:0] with a 256-bucket histogram of the elements whose higher bits equal the chosen prefix. With at
+// most `rank` candidates: all = true. After the last pass tau is exact, take = the number of the elements equal to tau that are among the
+// best `rank`, n_eq the number of elements equal to tau. n_nan counts the NaN elements seen in the first pass. The select of any row that
+// the sample and band select does not take (SW-140).
+[[gnu::noinline]] void radix_kth(const scan_t & s, uint32_t rank, rx_t * o) {
     uint32_t hist[256];
-    uint32_t prefix = 0u, pmask = 0u, rem = rank, n_cand = 0u, n_nan = 0u, bk = 0u, above = 0u, n_ge = 0u;
-    scan_t sc = s;          // the scan of the passes: from the second pass on it also skips the groups below the prefix
-    auto scan = [&](auto && visit) {
-        if (gm_mode) {
-            for (uint32_t g = s.ga; g <= s.gb; ++g) visit(spm_rd(s.gm, g - s.gm_org));
-        } else {
-            for_pools(sc, [&](uint32_t, uint32_t b) { visit(b); });
-        }
-    };
+    uint32_t prefix = 0u, pmask = 0u, rem = rank, n_cand = 0u, n_nan = 0u, bk = 0u;
     o->all = false;
     for (uint32_t pass = 0; pass < 4u; ++pass) {
         const uint32_t shift = pass == 0u ? 23u : pass == 1u ? 15u : pass == 2u ? 7u : 0u;
         const uint32_t wm = pass == 3u ? 0x7Fu : 0xFFu;
         for (uint32_t i = 0; i <= wm; ++i) hist[i] = 0u;
         if (pass == 0u) {
-            scan([&](uint32_t b) {
+            for_pools(s, [&](uint32_t, uint32_t b) {
                 if (is_nan(b)) {
                     ++n_nan;
                     return;
                 }
-                if (b < lo) return;
                 ++hist[(b >> 23) & 0xFFu];
                 ++n_cand;
             });
@@ -188,29 +161,134 @@ struct rx_t {
                 return;
             }
         } else {
-            // An element of the bucket is >= the prefix (its low bits zero), so a group whose maximum is below the prefix
-            // holds none: it is not read (exact; the NaN groups are still read). The check of a group costs about a pool's
-            // read, so it is made when fewer than half of the candidates are >= the prefix (a group of four pools is then
-            // skipped with a chance of at least a sixteenth).
-            if (2u * n_ge < n_cand && prefix > sc.tau_low) sc.tau_low = prefix;
-            scan([&](uint32_t b) {
-                if (is_nan(b) || b < lo || ((b ^ prefix) & pmask) != 0u) return;
+            for_pools(s, [&](uint32_t, uint32_t b) {
+                if (is_nan(b) || ((b ^ prefix) & pmask) != 0u) return;
                 ++hist[(b >> shift) & wm];
             });
         }
-        const uint32_t rem0 = rem;
         for (bk = wm;; --bk) {
             if (hist[bk] >= rem || bk == 0u) break;
             rem -= hist[bk];
         }
-        above += rem0 - rem;          // the candidates in higher buckets than the chosen one, of all passes so far
-        n_ge = above + hist[bk];      // the candidates that are >= the prefix chosen so far
         prefix |= bk << shift;
         pmask |= wm << shift;
     }
     o->tau = prefix;
     o->take = rem;
     o->n_eq = hist[bk];
+}
+
+// ---- the sample and band select of a linear row (SW-140) ----
+// The key of a score is its bits shifted left once: the order of the bits [30:0] (the radix's order), a key above 0xFF000000 is a NaN.
+constexpr uint32_t KEY_INF = 0xFF000000u;
+constexpr uint32_t BAND_CAP = 1024u;
+// The sample and then the band, in DTCM: a store into the SPM ring block would invalidate the line buffer that the score reads go through
+// (CC §10.5) and cost a bridge access each.
+uint32_t g_band[BAND_CAP + 4u];
+
+// The rank-th largest key (0-based) of a[0 .. n), with the larger ones on its left and the smaller on its right: Wirth's selection, the pivot the
+// median of three. False when the partitions' work passes a budget (an order made against it).
+[[gnu::noinline]] bool nth_desc(uint32_t * a, int32_t n, int32_t k, uint32_t * out) {
+    int32_t l = 0, h = n - 1;
+    uint32_t budget = 12u * uint32_t(n) + 64u;
+    while (l < h) {
+        const uint32_t x = a[l], y = a[(l + h) >> 1], z = a[h];
+        const uint32_t pv = x > y ? (y > z ? y : (x > z ? z : x)) : (x > z ? x : (y > z ? z : y));
+        int32_t i = l, j = h;
+        do {
+            while (a[i] > pv) ++i;
+            while (a[j] < pv) --j;
+            if (i <= j) {
+                const uint32_t t = a[i];
+                a[i++] = a[j];
+                a[j--] = t;
+            }
+        } while (i <= j);
+        const uint32_t w = uint32_t(h - l) + 1u;
+        if (w > budget) return false;
+        budget -= w;
+        if (k <= j) h = j;
+        else if (k >= i) l = i;
+        else break;
+    }
+    *out = a[k];
+    return true;
+}
+
+uint32_t isqrt12(uint32_t v) {
+    uint32_t r = 0u;
+    for (uint32_t b = 1u << 12; b != 0u; b >>= 1)
+        if ((r | b) * (r | b) <= v) r |= b;
+    return r;
+}
+
+// The K-th largest key of the nv > K pools of a linear row from a sample: S keys at a fractional stride, sorted by rank; the K-th key lies between
+// the sample's keys at the ranks r -+ m with m three standard deviations of a hypergeometric count (and 1) from r = K S / nv. One pass counts the
+// keys above the upper bound (and the NaN scores) and keeps the keys of the band in DTCM; the K-th largest is then the (K - count)-th largest of the
+// band. The result is exact whenever the counts say the band holds it (count < K <= count + band): the sample only chooses the bounds. False
+// (the radix runs) when it does not, when no more than K pools have a score (the radix keeps them all), when the band does not fit, when the selection's budget runs out, and for a row of fewer than 512 pools or a K above 32,767.
+[[gnu::noinline]] bool band_select(const scan_t & s, uint32_t K, rx_t * o) {
+    const uint32_t nv = s.nv;
+    if (nv < 512u || K >= 32768u) return false;
+    const volatile uint32_t * const w0 = pool_words(s);
+    uint32_t * const b = g_band;
+    const uint32_t S = nv < 2048u ? 128u : nv < 5000u ? 256u : nv < 20000u ? 512u : 1024u;
+    const uint32_t step = (nv << 11) / S;
+    uint32_t pos = step >> 1;
+    for (uint32_t i = 0; i < S; ++i, pos += step) {
+        const uint32_t x = w0[(pos >> 11) << 2] << 1;
+        b[i] = x > KEY_INF ? 0u : x;
+    }
+    const uint32_t p16 = (K << 16) / nv;
+    const uint32_t m = ((3u * isqrt12(S * ((p16 * (65536u - p16)) >> 16)) + 255u) >> 8) + 1u;
+    const int32_t r = int32_t((p16 * S) >> 16), k1 = r - int32_t(m), k2 = r + int32_t(m), n_s = int32_t(S);
+    uint32_t hi = KEY_INF, lo = 0u;
+    if (k1 >= 0 && !nth_desc(b, n_s, k1, &hi)) return false;
+    const int32_t base = k1 >= 0 ? k1 + 1 : 0;
+    if (k2 < n_s && !nth_desc(b + base, n_s - base, k2 - base, &lo)) return false;
+    uint32_t above = 0u, n_nan = 0u;
+    uint32_t * q = b;
+    uint32_t * const qe = b + BAND_CAP;
+    // A key below the band is the common one: its test is the only branch it takes. A line of four pools is one turn of the loop, and the room is
+    // checked once for the line (the array has four words more than the band holds).
+    auto visit = [&](uint32_t bits) {
+        const uint32_t x = bits << 1;
+        if (__builtin_expect(x >= lo, 0)) {
+            if (x > hi) {
+                if (x > KEY_INF) ++n_nan;
+                else ++above;
+            } else {
+                *q++ = x;
+            }
+        }
+    };
+    const volatile uint32_t * p = w0;
+    uint32_t j = 0;
+    for (; j + 4u <= nv; j += 4u, p += 16) {
+        visit(p[0]);
+        visit(p[4]);
+        visit(p[8]);
+        visit(p[12]);
+        if (q > qe) return false;
+    }
+    for (; j < nv; ++j, p += 4) visit(*p);
+    if (q > qe) return false;
+    const uint32_t nb = uint32_t(q - b);
+    if (nv - n_nan <= K) return false;       // a row that keeps every non-NaN pool is the radix's (all): the result is the same there
+    if (above >= K || above + nb < K) return false;
+    uint32_t t;
+    if (!nth_desc(b, int32_t(nb), int32_t(K - above - 1u), &t)) return false;
+    uint32_t gt = 0u, eq = 0u;
+    for (uint32_t i = 0; i < nb; ++i) {
+        gt += b[i] > t;
+        eq += b[i] == t;
+    }
+    o->all = false;
+    o->tau = t >> 1;
+    o->take = K - above - gt;
+    o->n_eq = eq;
+    o->n_nan = n_nan;
+    return true;
 }
 
 [[gnu::noinline]] ticket qsa_select_run(const volatile uint32_t * a, uint32_t n_args, uint32_t kflags, deps d,
@@ -257,8 +335,7 @@ struct rx_t {
         deps rd{};
         const spm blk = alloc_g(ring, f.total, &rd);
         if (!valid(blk)) return ctx.fail(opl::RET_SCRATCH);
-        const spm MB = blk + f.mask, SB = blk + f.score, GB = blk + f.gm, ZB = blk + f.zero, PI = blk + f.pidx,
-                  PC = blk + f.pcell;
+        const spm MB = blk + f.mask, SB = blk + f.score, ZB = blk + f.zero, PI = blk + f.pidx, PC = blk + f.pcell;
         const dram sr = score_d + t * w[ql::SCORE_STRIDE];
         const deps ldd = mmk::first_deps(dd, rd);
         const bool big = nv > K;
@@ -272,10 +349,7 @@ struct rx_t {
         ticket v = push_g(vop_s(VOP_FUNC_SETC, MB, MB, S_A, 16u * lm), rd, pf);
         // the data the row reads
         if (linear) {
-            if (big) {
-                ld = push_g(LD(SB, sr + ga, gb - ga + 1u), ldd, pf);
-                ld = push_g(LD(GB, sr + lm + (ga >> 4), (gb >> 4) - (ga >> 4) + 1u), deps{}, pf);
-            }
+            if (big) ld = push_g(LD(SB, sr + ga, gb - ga + 1u), ldd, pf);
         } else if (nv != 0u) {
             ld = push_g(LD(PI, pidx_d + (r.p0 >> 2), ((r.p0 + nv + 3u) >> 2) - (r.p0 >> 2)), ldd, pf);
             if (big) {
@@ -289,12 +363,8 @@ struct rx_t {
         s.a = a0;
         s.nv = nv;
         s.ga = ga;
-        s.gb = gb;
-        s.gm = GB;
-        s.gm_org = (ga >> 4) << 4;
         s.pc = PC;
         s.pc_off = r.p0 & 15u;
-        s.tau_low = 0u;
         if (!ld.none()) join(ld);
         if (!linear) {
             // the cells of the pool lists, every visible pool, before anything is selected or written (as the reference does):
@@ -307,22 +377,8 @@ struct rx_t {
         }
         uint32_t tau = 0u, take = ALL, n_eq = 0u, n_nan = 0u;
         if (big) {
-            if (linear) {
-                // the bound of the groups to read (SW-126): the K-th largest maximum when every pool lies in one group, the
-                // 2K-th when a pool may span two
-                rx_t g;
-                radix_kth(s, true, (a0 & 3u) == 0u ? K : 2u * K, 0u, &g);
-                if (!g.all) s.tau_low = g.tau;
-            }
             rx_t o;
-            for (;;) {
-                radix_kth(s, false, K, s.tau_low, &o);
-                if (s.tau_low != 0u && o.all) {     // fewer than K + 1 pools reach the bound: read every group
-                    s.tau_low = 0u;
-                    continue;
-                }
-                break;
-            }
+            if (!(linear && band_select(s, K, &o))) radix_kth(s, K, &o);
             tau = o.tau;
             take = o.take;
             n_eq = o.n_eq;

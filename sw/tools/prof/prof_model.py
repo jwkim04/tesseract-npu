@@ -479,7 +479,9 @@ def build_model(card, sim=None, launch=None, expect_cycles=None, ref_toks=None, 
     out["per_token"] = series
     lg = collections.OrderedDict()
     for kk, e in enumerate(log):
-        pl = run.plans[e["plan"]]
+        pl = run.plans.get(e["plan"])
+        if pl is None:      # a launch outside a dumped plan (plan 0: a staged chunk of a prefill)
+            continue
         g = lg.setdefault((e["plan"], e["list"]), {"plan": e["plan"], "list": e["list"], "launches": [], "cycles": [], "hits": 0, "n_ops": e["n_ops"],
                                                     "end": pl.lists[e["list"]]["end"], "tokens": pl.nodes[0]["ne"][1] if pl.nodes else 0,
                                                     "nodes": len(pl.nodes), "decode": kk in dec})

@@ -155,12 +155,15 @@ def check_ops(what, two, one, every_op_on_two):
 
 def dual_checks(a, plain, plain_summ):
     """The ideal follows the weight streams of the core. The plain simulator has one stream. The card image's simulator (TSR_SIM_CARD=k4dual,
-    CAPS bit 16, T_MAX 4) has two for an MVM of T <= T_MAX / 2, and one with TSR_MVM_DUAL=0, which changes the cycles and nothing else."""
+    CAPS bit 16, T_MAX 4) has two for an MVM of T <= T_MAX / 2, and one with TSR_MVM_DUAL=0, which changes the cycles and nothing else. The
+    checks are those of the streams alone: the memory is not bound (TSR_SIM_MEM_RATE=64; k4dual alone sets the card's rate, SW-141), so the fall
+    of an op's cycles on two streams is the fall of its ideal."""
     meta, _ = load_dump(plain)
     check(meta.get("mvm_dual") == 0 and not meta["caps"] & CAPS_MVM_DUAL, "plain simulator: CAPS bit 16 clear, meta.json mvm_dual 0")
     check_ideal("plain simulator", plain, False)
     dumps, texts = {}, {}
-    for dual, tag, card in ((True, "two streams", {"TSR_SIM_CARD": "k4dual"}), (False, "TSR_MVM_DUAL=0", {"TSR_SIM_CARD": "k4dual", "TSR_MVM_DUAL": "0"})):
+    for dual, tag, card in ((True, "two streams", {"TSR_SIM_CARD": "k4dual", "TSR_SIM_MEM_RATE": "64"}),
+                            (False, "TSR_MVM_DUAL=0", {"TSR_SIM_CARD": "k4dual", "TSR_SIM_MEM_RATE": "64", "TSR_MVM_DUAL": "0"})):
         dumps[dual] = fresh_dir(os.path.join(a.out_dir, "dual" if dual else "single"))
         rc, texts[dual], _ = run_llama(a.build_dir, a.model, dumps[dual], True, a.fw, card)
         meta, _ = load_dump(dumps[dual])
@@ -253,6 +256,38 @@ def sim_only_checks(a, dump, summ):
           "report --card (with --sim): the card labels and keys as before")
     p = subprocess.run([sys.executable, os.path.join(HERE, "prof_report.py"), "report", "--out", os.path.join(a.out_dir, "report_none")], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     check(p.returncode == 2 and b"--sim" in p.stderr, "report without --card and --sim exits 2 and names the options")
+
+
+def plan0_checks(a, dump, summ):
+    """A launch outside a dumped plan (plan 0 with list -1: a staged chunk of a prefill) is skipped in the table of launch groups: the report
+    of a dump whose first launch is such a launch has the same decode summary and one launch group fewer."""
+    d2 = os.path.join(a.out_dir, "dump_plan0")
+    shutil.rmtree(d2, ignore_errors=True)
+    shutil.copytree(dump, d2)
+    path = os.path.join(d2, "launches.jsonl")
+    rows = [json.loads(l) for l in open(path) if l.strip()]
+    plan0 = [p for p in plan_files(d2) if p.endswith("plan_0.json")]
+    check(rows[0]["plan"] != 0 and not plan0, "plan0: the first launch has a plan (%d) and no plan_0.json is dumped" % rows[0]["plan"])
+    rows[0]["plan"], rows[0]["list"] = 0, -1
+    with open(path, "w") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+    out = os.path.join(a.out_dir, "report_plan0")
+    p = subprocess.run([sys.executable, os.path.join(HERE, "prof_report.py"), "report", "--sim", d2, "--model-name", "tiny", "--out", out],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600)
+    check(p.returncode == 0, "prof_report.py report of a dump with a launch of plan 0 exits 0")
+    if p.returncode != 0:
+        print(p.stdout.decode(), p.stderr.decode())
+        return
+    def page(path):
+        html = open(os.path.join(path, "report.html")).read()
+        return json.loads(re.search(r'<script type="application/json" id="data">(.*?)</script>', html, re.S).group(1).replace("<\\/", "</"))
+    s0 = json.load(open(os.path.join(out, "summary.json")))
+    base = json.load(open(os.path.join(a.out_dir, "report_simonly", "summary.json")))
+    check(s0["summary"]["cycles"] == base["summary"]["cycles"], "plan0: the decode launch's cycles are those of the whole dump's report")
+    g0, g1 = page(out)["launch_groups"], page(os.path.join(a.out_dir, "report_simonly"))["launch_groups"]
+    check(len(g0) <= len(g1) and all(0 not in g["launches"] for g in g0) and all(g["plan"] != 0 for g in g0),
+          "plan0: no launch group is made of the launch outside a plan (%d groups, %d with the plan)" % (len(g0), len(g1)))
 
 
 def main():
@@ -358,6 +393,7 @@ def main():
     sl = [e for e in xs if e["args"].get("kind") in ("MUL_MAT", "MUL_MAT_BEGIN") and "ideal_cycles" in e["args"]]
     check(len(sl) > 0 and all("efficiency" in e["args"] for e in sl if e["args"].get("cycles")), "Perfetto: MVM slices carry the ideal cycles and the efficiency")
     sim_only_checks(a, dump, summ)
+    plan0_checks(a, dump, summ)
     dual_checks(a, dump, summ)
     if FAILS:
         print("%d check(s) failed" % len(FAILS))

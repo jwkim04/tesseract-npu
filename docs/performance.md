@@ -60,6 +60,7 @@ Complete lists are in [getting-started.md](getting-started.md) and [prof-dbg.md]
 | `TSR_PIVOT=0` | Tesseract Pivot off, the nodes keep llama.cpp's order, for an A/B comparison ([design/07-graph-scheduler.md](design/07-graph-scheduler.md)) |
 | `TSR_PIVOT_GATE=0` | Pivot leaves the gate chain of a Gated DeltaNet layer where llama.cpp puts it, for an A/B comparison ([design/07-graph-scheduler.md](design/07-graph-scheduler.md) PV-22) |
 | `TSR_QKVZ_SPLIT=0`, `TSR_QKVZ_SPLIT=2` | the merged qkvz weight of a Gated DeltaNet layer whole, or in two blocks with the z product not deferred, for an A/B comparison of its layout (SW-130) |
+| `TSR_PIVOT_LEAD=0` | the indexer of a sparse-attention layer keeps llama.cpp's order, Tesseract Pivot otherwise on, for an A/B comparison (PV-25) |
 
 Full mode and matmul mode are defined in [design/README.md](design/README.md).
 

@@ -11,7 +11,8 @@
 // every earlier DMA op; every other op of the record is a dependency of some VU op the last ST waits for).
 //
 // HC_MIX, per tile of nt tokens in one ring block (plan_hc.hpp hc_mix_layout), n = n_embd, hc streams, L = n / 16, hl = hc L:
-//   LD x (nt rows of hl lines; one LD when dense), LD the norm weight (hc rows of L lines); SOP.MOVI s2 = 1/n, s3 = eps, s4 = S_DOWN, s5 = S_PRE,
+//   LD x (nt rows of hl lines; one LD when dense), LD the norm weight (hc rows of L lines; the first RED.SUMSQ waits for the load of x alone, the first
+//   VOP.MULCB for the weight's, SW-142); SOP.MOVI s2 = 1/n, s3 = eps, s4 = S_DOWN, s5 = S_PRE,
 //   s6 = +0 (each only when the launch's s-register shadow does not hold it); per token RED.SUMSQ (post RMS, rows = hc, one factor per stream into
 //   its own line) and VOP.MULCB in place (the RMS_NORM kind's ops with a weight of period hc: xn = FM(FM(x, c_r), w_r));
 //   QACT(xn, K = hc n), MVM W_DOWN (N_DOWN rows) -> y, VOP.MULC y by S_DOWN (the MUL_MAT_SCALE epilogue's FM(dot, s)); ST the line of the inject
@@ -251,11 +252,11 @@ namespace hm = opl::hcmix;
             vt = pvop({VOP_FUNC_SIGMOID, NOC, 0u, gate, gate, 0u, 0u, n, nt * hc, L, L, 0u}, deps{ld}, pf);
         } else {
             const uint32_t wn = B.line + q.w, v = B.line + q.v, qa1 = B.line + q.qa1, y = B.line + q.y, qa2 = B.line + q.qa2;
-            load_rows(spm{xn}, xh, w[hm::X_STRIDE], hl, t0, nt, first_of(t0 == 0u, d, rd), pf);
+            const ticket lx = load_rows(spm{xn}, xh, w[hm::X_STRIDE], hl, t0, nt, first_of(t0 == 0u, d, rd), pf);
             const ticket ld = pld(spm{wn}, nh, hl, deps{}, pf);
-            for (uint32_t i = 0; i < nt; ++i) {                    // the grouped RMS norm: RED.SUMSQ, then VOP.MULCB in place
-                pred(RED_KIND_SUMSQ, RED_POST_RMS, v + i, xn + i * hl, n, hc, L, i == 0u ? deps{ld} : deps{}, pf);
-                vt = pvop({VOP_FUNC_MULCB, VEC, 0u, xn + i * hl, xn + i * hl, wn, v + i, n, hc, L, L, L}, deps{}, pf);
+            for (uint32_t i = 0; i < nt; ++i) {                    // the grouped RMS norm: RED.SUMSQ (on x), then VOP.MULCB in place (on w)
+                pred(RED_KIND_SUMSQ, RED_POST_RMS, v + i, xn + i * hl, n, hc, L, i == 0u ? deps{lx} : deps{}, pf);
+                vt = pvop({VOP_FUNC_MULCB, VEC, 0u, xn + i * hl, xn + i * hl, wn, v + i, n, hc, L, L, L}, i == 0u ? deps{ld} : deps{}, pf);
             }
             const ticket q1 = push_g(QACT(qa_for(wd), spm{qa1}, spm{xn}, K, nt, hl), deps{vt}, pf);
             const ticket m1 = push_g(MVM(spm{y}, spm{qa1}, wd, n_down, K, nt, q.y_lines), deps{q1}, pf);

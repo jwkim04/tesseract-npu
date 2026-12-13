@@ -237,6 +237,7 @@ uint32_t tsr_sim_rv_boot(const tsr_sim * sim);
 uint64_t tsr_sim_rv_boot_gen(const tsr_sim * sim);
 void     tsr_sim_rv_set_state(tsr_sim * sim, uint32_t status_bits);
 double   tsr_sim_rv_ratio(const tsr_sim * sim);
+double   tsr_sim_mem_rate(const tsr_sim * sim);   // the memory rate bound of the MVM cycle model, weight beats per cycle and channel (0: unbounded)
 // The VU's physical lanes (front, EXP, back) and register stages on each side of the lane array (VU §7.10): the cycle
 // model's rates and latencies (tsr_vu.c, tsr_at.c). Default 16 / 16 / 8 and 0.
 typedef struct tsr_vu_timing { uint32_t front, exp, back, pipe; } tsr_vu_timing;

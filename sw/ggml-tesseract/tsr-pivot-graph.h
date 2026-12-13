@@ -61,6 +61,9 @@ struct tsr_pivot_dev {
     // then costs a state copy in the steady state, not the replay record (set only with the replay cell on, TSR_GDN_CELL not 0). Pivot
     // reads no data, so this is all it knows of the form.
     bool     gdn_snap = false;
+    // The score of a sparse-attention layer leads its projections and the selection is hoisted under their streams (PV-25); false (the knob
+    // TSR_PIVOT_LEAD=0): the indexer keeps llama.cpp's order, behind the projections.
+    bool     qsa_lead = true;
 };
 
 // The device facts of a core that has num_ch DDR channels and reads caps in its identification register CAPS.
@@ -100,8 +103,8 @@ namespace tsr_pivot_costs {
     // state's lines at one line a cycle (cyc_ldst, cyc_st in sw/sim/tsr_sim.c); a state of S_v x S_v x H_v f32 is S_v^2 H_v / 16 lines
     constexpr int64_t SLOT_COPY_PER_LINE = 2;
     // BLOCK: QSA_SELECT, the selection of the K best pools on the control core. The cycles of the simulator's RV model for one row of K = 512
-    // over 1,024 visible pools (SW-126: 207,694); the real time follows the context, which a cost may not (PV-8)
-    constexpr int64_t QSA_SELECT_BODY = 207000;
+    // over 1,024 visible pools with the sample and band select (SW-140: 76,240); the real time follows the context, which a cost may not (PV-8)
+    constexpr int64_t QSA_SELECT_BODY = 76000;
     // ATTN-like: QSA_SCORE, ATTQK of the query rows over the pooled keys and the scores on the VU (about 5,000 VU cycles a layer at 4,096 cells)
     constexpr int64_t QSA_SCORE_FRONT = 500;
     constexpr int64_t QSA_SCORE_MVM   = 5000;
@@ -192,6 +195,11 @@ struct tsr_pivot_report {
     std::vector<uint32_t>         unit_order;
     std::vector<int>              node_order;
 };
+
+// PV-25: the plumbing nodes (VIEW, PERMUTE, RESHAPE) through which the attention of a sparse-attention layer reads q, k and v are put right before the
+// attention, in front of which llama.cpp does not expand them (it puts them before the first node of the mask's chain). tsr_pivot_optimize calls this
+// first (with dev.qsa_lead), so that the graph it analyses and remembers is the one with the plumbing in place. Idempotent.
+void tsr_pivot_sink_attention_views(ggml_cgraph * cg);
 
 // The hook's body: analyze, search, permute cg->nodes in place, validate the nodes and put the original order back if the
 // validator refuses. Fills *rep when it is not null. Does nothing (and reports ran = false) for a graph without a compute node.

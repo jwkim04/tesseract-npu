@@ -98,6 +98,7 @@ units_t relabel(const units_t & units, const order_t & order) {
     for (size_t k = 0; k < order.size(); k++) {
         out[k] = units[order[k]];
         for (uint32_t & p : out[k].preds) p = pos[p];
+        if (out[k].before != TSR_PIVOT_NONE) out[k].before = pos[out[k].before];
     }
     return out;
 }
@@ -379,6 +380,102 @@ void test_movable_glue_sunk_reads_glue() {
     CHECK(n_cases == 72);
 }
 
+// A unit that leads (PV-25) goes, with its ancestors, in front of the unit `before` before the search. The score of a sparse-attention
+// layer: 0 n; 1 mq and 2 mk, the projections; 3 uq and 4 uk read them; 5 ix, the indexer's own product; 6 sc, the score (an ATTN unit,
+// its MVM work behind the projections' in the queue) leads in front of mq; 7 sel, the selection, a movable BLOCK unit; 8 fa reads uq, uk
+// and sel. With the score ahead of the products, the selection is hoisted behind their BEGINs and runs while they stream.
+units_t graph_lead() {
+    units_t u;
+    u.push_back(glue(1500, {}));                          // 0 n
+    u.push_back(mm(20000, {0}));                          // 1 mq
+    u.push_back(mm(8000, {0}));                           // 2 mk
+    u.push_back(glue(300, {1}));                          // 3 uq
+    u.push_back(glue(300, {2}));                          // 4 uk
+    u.push_back(mm(1000, {0}));                           // 5 ix
+    u.push_back(attn(500, 5000, 300, {5}));               // 6 sc
+    u.push_back(block(60000, {6}));                       // 7 sel
+    u.push_back(attn(500, 6000, 300, {3, 4, 7}));         // 8 fa
+    return u;
+}
+
+void test_lead() {
+    units_t u = graph_lead();
+    // without the lead the search hoists the indexer's product and no more: the score stays behind the products, the selection behind their
+    // consumers, with the mark or without
+    const order_t base = {0, 1, 2, 3, 5, 4, 6, 7, 8};
+    expect_order("no lead, no mark", u, base);
+    u[7].movable = true;
+    expect_order("no lead, a movable selection", u, base);
+    u[6].before = 1;
+    tsr_pivot_result r = tsr_pivot_run(u);
+    CHECK(r.ok && tsr_pivot_valid(u, r.order));
+    CHECK(r.cycles_after == tsr_pivot_eval(u, r.order) && r.cycles_before == tsr_pivot_eval(u, identity(9)));
+    auto pos = [&](uint32_t x) { return (size_t) (std::find(r.order.begin(), r.order.end(), x) - r.order.begin()); };
+    CHECK(pos(5) < pos(6) && pos(6) < pos(1));              // the score and the indexer's product in front of the first projection
+    CHECK(pos(2) < pos(7) && pos(1) < pos(7));              // the selection behind the products' BEGINs ...
+    CHECK(pos(7) < pos(3) && pos(7) < pos(4));              // ... and in front of their consumers
+    CHECK(r.cycles_after < r.cycles_before);
+    const order_t want = {0, 5, 6, 1, 2, 7, 3, 4, 8};
+    if (r.order != want) fprintf(stderr, "lead: got %s, want %s\n", str(r.order).c_str(), str(want).c_str());
+    CHECK(r.order == want);
+    CHECK(!r.moves.empty() && r.moves.front().unit == 6 && r.moves.front().to == 1 && r.moves.front().moved == 2 && r.moves.front().gain >= 0);
+    // a second run on the result moves nothing (the order is a fixed point)
+    const units_t u2 = relabel(u, r.order);
+    tsr_pivot_result r2 = tsr_pivot_run(u2);
+    CHECK(r2.ok && r2.order == identity(9) && r2.moves.empty());       // `before` is then behind the unit: the pin holds the order
+    // the lead is not taken when the unit it must pass is one of its ancestors
+    units_t a = graph_lead();
+    a[7].movable = true;
+    a[6].before = 5;
+    CHECK(tsr_pivot_run(a).order == base);
+    // ... and for a unit that is an ancestor of the one that leads, with a unit between them that is not: the unit would be carried in front of
+    // that unit, a reorder that no lead asks for
+    units_t d;
+    d.push_back(glue(1500, {}));                          // 0
+    d.push_back(mm(20000, {0}));                          // 1 b: an ancestor of 3
+    d.push_back(glue(8000, {0}));                         // 2 x: not
+    d.push_back(attn(500, 5000, 300, {1}));               // 3 u leads in front of 1
+    d.push_back(glue(300, {2, 3}));                       // 4
+    d[3].before = 1;
+    tsr_pivot_result rd = tsr_pivot_run(d);
+    CHECK(rd.ok && tsr_pivot_valid(d, rd.order));
+    d[3].before = TSR_PIVOT_NONE;
+    CHECK(rd.order == tsr_pivot_run(d).order);
+    // ... when too many units would move (max_lead)
+    units_t m = graph_lead();
+    m[7].movable = true;
+    m[6].before = 1;
+    tsr_pivot_params P;
+    P.max_lead = 1;
+    CHECK(tsr_pivot_run(m, P).order == base);
+    // ... and when the search without it ends lower: the indexer's own product is long and the consumer of mq is on the chain, so the lead (the
+    // product and the score ahead of mq) delays mq and the plain search's result is kept
+    units_t w = graph_lead();
+    w[5] = mm(60000, {0});
+    w[3] = glue(90000, {1});
+    w[7].movable = true;
+    tsr_pivot_result rn = tsr_pivot_run(w);
+    w[6].before = 1;
+    tsr_pivot_result rw = tsr_pivot_run(w);
+    CHECK(rw.ok && rw.order == rn.order && rw.cycles_after == rn.cycles_after && rw.moves.size() == rn.moves.size());
+    CHECK(rw.order == (order_t{ 0, 1, 2, 5, 3, 4, 6, 7, 8 }));
+    // ... and when both searches end with the same model time: the search without the lead is kept (PV-25). The unit 2 leads in front of 1 here
+    // without a change of the time (glue only), so the two orders differ and cost the same
+    units_t t;
+    t.push_back(glue(1000, {}));
+    t.push_back(glue(2000, {0}));
+    t.push_back(glue(3000, {0}));
+    CHECK(tsr_pivot_eval(t, order_t{ 0, 2, 1 }) == tsr_pivot_eval(t, identity(3)));
+    tsr_pivot_result rt = tsr_pivot_run(t);
+    t[2].before = 1;
+    tsr_pivot_result rl = tsr_pivot_run(t);
+    CHECK(rt.ok && rl.ok && rt.order == identity(3) && rl.order == rt.order && rl.cycles_after == rt.cycles_after && rl.moves.empty());
+    // a lead target that is not before the unit is ignored
+    units_t z = graph_lead();
+    z[6].before = 7;
+    CHECK(tsr_pivot_run(z).order == base);
+}
+
 void test_nothing() {
     // a dependent chain: every unit reads the one before
     units_t u;
@@ -657,6 +754,7 @@ int main() {
     test_movable();
     test_movable_glue_sunk();
     test_movable_glue_sunk_reads_glue();
+    test_lead();
     test_siblings();
     test_later_window();
     test_nothing();
