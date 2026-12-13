@@ -1214,7 +1214,7 @@ requires `clamp_min × n <= k`), and a NaN passes it.
 SW-63 Tie rule and NaN. The selection is the order of the VU TOPK (VU §6.8): the DAZ'd value under the total
 order (-inf < … < +inf < NaN), larger first, equal values by the smaller index; every NaN is the canonical NaN,
 ranks first, and ties by the smaller index. The firmware insertion loop (`select_topk`) is checked against
-`tsr_ref_topk` (`fw_kernels_moe_host`). ggml's CPU sorts the indices with `std::sort`, so equal values come out
+`tsr_ref_topk` (`fw_kernels_moe_host`); its scan is SW-135. ggml's CPU sorts the indices with `std::sort`, so equal values come out
 in an unspecified order and NaN breaks the strict weak ordering; the device's order is the defined one.
 
 SW-62 MUL_MAT_ID (0x1F, 17 words `DST, DST_STRIDE, X, X_SLOT_STRIDE, X_TOK_STRIDE, IDS, IDS_STRIDE (bytes), W_OFF,
@@ -1259,7 +1259,7 @@ later. The pending table needs no dep: only the RISC-V touches it, after the joi
 depend only on the record, the ids and the ring (§4.7).
 
 Joins. Both kinds wait inside the op stream, which the executor contract forbids to other kinds
-(`tsr/exec.hpp`): MOE_ROUTE twice per tile of 64 tokens, MUL_MAT_ID once per chunk of ids. The wait is on the
+(`tsr/exec.hpp`): MOE_ROUTE twice per tile of 64 tokens, MUL_MAT_ID once per chunk of ids (a single-token record that hits the launch's cache of the numbers, SW-137, joins on its scale table and weights only, after its first MVMs are queued). The wait is on the
 handler's own ops; records already pushed keep running and only the issue of later records stops. A grouped
 MUL_MAT_ID joins with a tile held: its MVM is queued and runs during the join.
 
@@ -1273,6 +1273,45 @@ graph_compute naming the node: a graph other than llama.cpp's `build_moe_ffn` is
 without MOE_ROUTE leaves the router chain on the CPU; without MUL_MAT_ID the experts stay on the CPU.
 The scale chain is the form of the graphs that llama.cpp builds when the per-expert scale is not an operand of the
 MUL_MAT_ID; the pinned llama.cpp passes it as src[3] (SW-110), and the chain remains in the builder for synthetic graphs.
+
+SW-135 The scan of the selection. `select_topk` fills a table of the k largest keys (descending, a key behind equal keys) from
+the first k words, then scans the rest in three stages that give the table the plain insertion scan gave. While the k-th key is
+below 2^31 (a negative number is among the k largest; a softmax never gives that) the scan is the plain one. Otherwise the k-th
+key `kmin` has bit 31 set, and a word whose raw bits are not above `kmin - 2^31` has a key that is not above `kmin`: a positive
+finite or zero word has the key `bits | 2^31`, a subnormal the key 2^31 of zero, and under the NaN key every positive NaN too. One
+unsigned compare of the raw bits so rejects the word; a word above the threshold computes its key (a positive finite normal number by
+one OR) and may still be rejected. A word enters only with a key above `kmin` and goes behind equal keys, and `kmin` only grows, so
+the table and the order of equal keys by index are those of the plain scan. The values are read again from the words at the end.
+Tests: `fw_kernels_moe_host` (rows of random words, special words, positive words of every exponent, ties at the threshold, softmax-like rows;
+tsr_ref_topk) and `fw_kernels_moe_rv`; `test_fw_moe_rv IMAGE perf` prints the core cycles of the routing record.
+
+SW-136 MUL_MAT_ID FOLD. The down projection of one token can fold the multiplication by the router's weights and the sum of
+the slots into its record, which replaces `ffn_moe_weighted` (a MUL by `[1, k, T]`), the views of its rows and the k - 1 ADDs of
+`build_moe_ffn`. FLAGS bit 0 (`opl::mmid::FLAG_FOLD`; T = 1, N_USED >= 2, a VU) changes two words: DST is one row of N elements and
+DST_STRIDE is the handle of the weights, k packed f32 of the token (what MOE_ROUTE writes). The handler LDs the weights line behind
+the ids and reads the weights with the RISC-V after the join of the ids. After the MVM and the scale of slot j it pushes
+`SOP.MOVI s12 = w_j` and one VOP: for slot 0 `MULC` (y_0 = FM(y_0, w_0)), for the others `MULCADD` with y_0 as d and b (y_0 =
+FA(FM(y_j, w_j), y_0)). The VOP of slot j runs under the MVM of slot j + 1, and one ST after the last slot writes the sum.
+FA is commutative, so the sum is ((e_0 + e_1) + e_2) ..., the order of the ADD chain, with e_j = FM(y_j, w_j) as the MUL kind's
+broadcast computes it (`tsr_fmul`, VU §6): the bits of the unfused records. The reference is the unfused sequence
+(`mul_mat_id_ref`). The builder takes the group by structure (`tsr_moe_fold_match`: a MUL_MAT_ID read only by the MUL, the MUL read
+only by its views, each view by one ADD of the chain) when the MUL_MAT_ID has one token and the image has the kind; the MUL and
+the ADDs have no record, the last ADD's tensor is the record's DST. The nodes of the group must follow each other with nothing else
+between them: the record writes the last ADD's tensor where the MUL_MAT_ID is, and ggml-alloc gave that tensor its place at the last
+ADD. The record reads its inputs before its one ST, so a DST over a dead input is safe. Tests: `fw_kernels_moe_rv` (the `fold` suite against the references: scale table, any weights, ids and
+weights from a MOE_ROUTE), `fw_kernels_moe_rv_errors`, `ggml_tesseract_moe_fold` (the same graphs with the fold off and on, bit
+for byte). The knob `TSR_MOE_FOLD=0` turns the group off.
+
+SW-137 The launch's cache of the expert numbers. The gate-up, the up and the down projection of a layer read the same ids tensor. The
+first single-token MUL_MAT_ID record of a launch LDs the ids, joins and keeps the numbers and the handle (file-static words of `k_moe.cpp`, valid while the launch's context holds N_USED for them); every
+MOE_ROUTE record clears that word. A single-token record with the same handle and N_USED and no MOE_ROUTE record between skips the LD and the
+join: it pushes its first MVMs from the cached numbers, and the scale table and the router weights (LDs it pushed first) are joined
+after the first slots' MVMs are queued, so the MVM unit does not wait for the control core. Inside a launch only MOE_ROUTE writes
+ids (the allocator reuses the ids tensor from layer to layer, and each layer's router writes it again); a host write, a snapshot
+restore, a replay of a Gated DeltaNet layer and the fallback of the snapshot slots are other launches, which start with no cache. The
+pushes depend only on the record and the ids, never on the data of a hit (§4.7). Tests: `fw_kernels_moe_rv` (the `idscache`
+suite: records that hit, with the FOLD and the scale table; a second MOE_ROUTE that writes the same ids and weights tensors with
+other logits; host ids shared by records of another N_USED).
 
 SW-65 Matmul and full modes. Matmul mode (`TSR_KINDS=m6,+MUL_MAT_ID`; klcheck and numcheck `--phase m6` set it): the device
 runs the matrix products (the router MUL_MAT, both MUL_MAT_IDs per layer); llama.cpp's own CPU ops do the
@@ -2501,6 +2540,9 @@ cut into several launches by the 256-line preload area, and a FLASH_ATTN of more
 | SW-129 | The matchers of the builder and of the indexer region answer "where is this node", "who reads this tensor (through views)" and "which node uses this one first" from an index of the graph while a `tsr_graph_scope` lives on the thread (`tsr-graph-index.{h,cpp}`): a hash of the nodes and the readers of every tensor in node order, built once. Without a scope they scan the graph. The answers are the same. The fusion pass and Tesseract Pivot's analysis hold a scope; the nodes of the graph do not change while it lives | Each match scanned the whole graph several times: the 160 hyper-connection matches of a Qwen4 decode graph and its 10 indexer regions took most of the time of the fusion pass and of Pivot's analysis, quadratic in the node count. A scope keeps the matchers' code and their answers, and costs one pass over the nodes. `test_graph_index` compares every matcher on Gemma, Qwen, hyper-connection, indexer and replay graphs with and without a scope |
 | SW-130 | The merged qkvz weight of a Gated DeltaNet layer (`blk.N.attn_qkv_gate.weight`, rows `[qkv \| z]`) is stored at upload in two blocks, the qkv rows and the z rows, each symmetric-allocated over the channels (the first block's rows are the channels of the layer's `ssm_conv1d`; `split_rows` of the weight record), and a `MUL_MAT` of it is two records, one per block, each writing its rows of every token's row of y (the rule of SW-88). Both blocks are deferred (`MUL_MAT_BEGIN`, SW-92), so the builder emits the END of the qkv block in front of its first reader and the END of the z block in front of the first reader of z, behind the recurrence. `TSR_QKVZ_SPLIT=1` (the default) does this, `2` lowers the z block as a plain `MUL_MAT`, `0` keeps the weight whole; a z block of fewer than `TSR_QKVZ_SPLIT_MIN_KIB` KiB (1,024 by default) is not split | The weight rows of a product stream only on the channels that hold them (R = ⌈N / C⌉ rows per channel). In one tensor of 12,288 rows the z rows lie on two channels, so a product of the qkv rows alone takes as long as the whole tensor, and z cannot run as a product of its own. Two blocks give each product all four channels, and the z product's stream then runs under the convolution and the recurrence. The z stream shares channel 0 with the recurrence's state traffic, which the simulator does not model; the knob lets a card run compare the layouts. A small z block hides less than the second record costs the control core, so a small model keeps the weight whole. A row of y does not depend on the other rows, so the bits are those of the whole weight |
 | SW-131 | A SSM_CONV channel tile of at least 384 lines loads tap k and state row k as a pair and the op of tap k depends on the last LD it reads (the state row `k + T - 1`, or the token row `k + T - d_conv`), not on the last LD of the tile; a smaller tile loads the taps, the state rows and the token rows in turn, and its first op waits for the last LD | The first products and sums run while the later taps and rows load. The pairs do not pay in a small tile, where the per-tap dependencies cost more than the overlap gains (the tile of 48 lines of the tiny Qwen3.5 model); every model of a real size has a tile of 384 lines or more. The ops, their operands and their order are those of before |
+| SW-135 | The selection's scan has a raw-bits fast reject against the k-th key and one insertion function | The scan was most of the time of a routing record because every word computed its key and the insertion loop moved three arrays. A raw compare rejects most words at two instructions, the key is computed only above the threshold, and the table holds keys and indices; the order of equal keys is that of the plain scan by construction (SW-135 text) |
+| SW-136 | MUL_MAT_ID FOLD: the weights and the sum of the slots in the down record for one token | The MUL by the weights and the k - 1 ADD records were serial records after the last MVM; the VU does the work under the next MVM, and FA and FM are the ops the records use, so the bits are unchanged. The flag reuses DST_STRIDE (unused at T = 1 in this form) so the record keeps its 17 words and no kind or ABI changes |
+| SW-137 | The ids of a launch's single-token MUL_MAT_ID records are read once per MOE_ROUTE epoch | Three records per layer join on the same ids, each waiting for a DMA before the MVM unit gets its first address. The launch's context is the one place that every launch starts empty, so a host write between launches, a replay, a snapshot restore and a fallback need no rule; only MOE_ROUTE writes ids inside a launch, and each record of it is an epoch |
 
 ---
 

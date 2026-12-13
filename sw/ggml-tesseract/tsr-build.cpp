@@ -1395,7 +1395,7 @@ static bool tsr_moe_probe(const tsr_build_env & env, const ggml_tensor * node, b
 }
 
 bool tsr_lower_mul_mat_id(const tsr_build_env & env, bool probe, const ggml_tensor * node, const tsr_moe_scale * sc,
-                          const tsr_moe_w * w, tsr_rec * r, std::string * why) {
+                          const tsr_moe_w * w, tsr_rec * r, std::string * why, const tsr_moe_fold * fold, const ggml_cgraph * cg) {
     namespace m = opl::mmid;
     *r = tsr_rec();
     const ggml_tensor * W = node->src[0];
@@ -1452,6 +1452,21 @@ bool tsr_lower_mul_mat_id(const tsr_build_env & env, bool probe, const ggml_tens
     if (IDS->nb[0] != 4 || IDS->nb[1] % 4 != 0 || (T > 1 && (uint64_t) IDS->nb[1] < 4 * (uint64_t) NU)) {
         return tsr_fail(why, "MUL_MAT_ID: ids '%s' are not rows of %lld contiguous I32", IDS->name, (long long) NU);
     }
+    // FOLD: the sum goes to the last ADD's tensor, the weights are read from the MUL's src[1]
+    const ggml_tensor * out = node;
+    uint32_t wth = 0;
+    if (fold != nullptr) {
+        if (cg == nullptr || fold->adds.empty() || sc != nullptr) {
+            return tsr_fail(why, "MUL_MAT_ID fold: no group");
+        }
+        out = cg->nodes[fold->adds.back()];
+        if (T != 1 || NU < 2 || out->type != GGML_TYPE_F32 || out->view_src != nullptr || out->ne[0] != N || out->ne[1] != 1 || out->ne[2] != 1 ||
+            out->ne[3] != 1 || out->nb[0] != 4 || fold->weights == nullptr || fold->weights->type != GGML_TYPE_F32 ||
+            fold->weights->ne[0] != 1 || fold->weights->ne[1] != NU || fold->weights->ne[2] != 1 || !ggml_is_contiguous(fold->weights) ||
+            (fold->weights->view_src != nullptr && fold->weights->view_offs % TSR_LINE_BYTES != 0)) {
+            return tsr_fail(why, "MUL_MAT_ID fold: one token, at least two slots, an F32 sum row of N and F32 weights of the slots in one line group");
+        }
+    }
     // dst: the node's own tensor, contiguous rows of whole lines
     if (node->view_src != nullptr || node->nb[0] != 4 || (uint64_t) node->nb[1] != 4 * (uint64_t) N ||
         (uint64_t) node->nb[2] != 4 * (uint64_t) N * (uint64_t) NU || (N * 4) % TSR_LINE_BYTES != 0) {
@@ -1460,7 +1475,7 @@ bool tsr_lower_mul_mat_id(const tsr_build_env & env, bool probe, const ggml_tens
     }
     uint32_t xh = 0, ih = 0, dh = 0, sh = opl::HANDLE_NONE;
     if (!tsr_addr(env, probe, X, "x", &xh, why) || !tsr_addr(env, probe, IDS, "ids", &ih, why) ||
-        !tsr_addr(env, probe, node, "result", &dh, why)) {
+        !tsr_addr(env, probe, out, "result", &dh, why) || (fold != nullptr && !tsr_addr(env, probe, fold->weights, "router weights", &wth, why))) {
         return false;
     }
     if (SC != nullptr) {
@@ -1497,11 +1512,11 @@ bool tsr_lower_mul_mat_id(const tsr_build_env & env, bool probe, const ggml_tens
     r->kind = opl::K_MUL_MAT_ID;
     r->n_args = m::NARGS;
     const uint32_t yl = (uint32_t) (N / 16);
-    const opl::mul_mat_id_args a{ dh, yl, xh, shared ? 0u : (uint32_t) (X->nb[1] / TSR_LINE_BYTES),
+    const opl::mul_mat_id_args a{ dh, fold != nullptr ? wth : yl, xh, shared ? 0u : (uint32_t) (X->nb[1] / TSR_LINE_BYTES),
                                   T > 1 ? (uint32_t) (X->nb[2] / TSR_LINE_BYTES) : (shared ? xl : (uint32_t) NU * (uint32_t) (X->nb[1] / TSR_LINE_BYTES)),
                                   ih, (uint32_t) IDS->nb[1], w != nullptr ? w->w_off : 0u, w != nullptr ? w->exp_stride : 1u,
                                   w != nullptr ? w->fmt : tsr_dev_fmt_for_type(W->type), (uint32_t) N, (uint32_t) K, (uint32_t) T,
-                                  (uint32_t) NU, (uint32_t) NE, sh, 0u };
+                                  (uint32_t) NU, (uint32_t) NE, sh, fold != nullptr ? opl::mmid::FLAG_FOLD : 0u };
     opl::put_args(a, r->args);
     return tsr_plan_ok(env, *r, why);
 }
@@ -3997,6 +4012,87 @@ bool tsr_moe_scale_match(const ggml_cgraph * cg, int i, tsr_moe_scale * out) {
     return true;
 }
 
+// The fold group of the MUL_MAT_ID i (tsr-build.h), by structure: mmid -> MUL(mmid, weights [1, k, T]) -> k views of its rows -> the ADD chain
+// ((v_0 + v_1) + v_2) ... of llama.cpp's build_moe_ffn. The nodes follow each other in llama.cpp's order, so the search for the views and the
+// adds is bounded (the analysis of a graph stays linear in its nodes, PV-21). The MUL and every ADD but the last have no other reader.
+bool tsr_moe_fold_match(const ggml_cgraph * cg, int i, tsr_moe_fold * out) {
+    static const bool on = [] { const char * e = getenv("TSR_MOE_FOLD"); return e == nullptr || *e != '0'; }();   // read once: the knob that measures the fold (SW-136)
+    if (!on) return false;
+    const int n = cg->n_nodes;
+    const ggml_tensor * mm = cg->nodes[i];
+    if (mm->op != GGML_OP_MUL_MAT_ID || mm->type != GGML_TYPE_F32 || mm->ne[3] != 1 || mm->ne[1] < 2 || mm->ne[1] > opl::mmid::MAX_USED ||
+        !ggml_node_has_n_uses(cg, i, 1)) {
+        return false;
+    }
+    const int nu = (int) mm->ne[1];
+    const int mi = i + 1 < n ? tsr_find_after(cg, i, GGML_OP_MUL, 0, mm) : -1;
+    if (mi < 0 || mi > i + 4) return false;
+    const ggml_tensor * mul = cg->nodes[mi];
+    const ggml_tensor * w = mul->src[1];
+    if (w == nullptr || w->type != GGML_TYPE_F32 || w->op == GGML_OP_GET_ROWS || mul->type != GGML_TYPE_F32 || !ggml_are_same_shape(mul, mm) ||
+        w->ne[0] != 1 || w->ne[1] != nu || w->ne[2] != mm->ne[2] || w->ne[3] != 1 || ggml_node_get_use_count(cg, mi) != nu || (mul->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    // the weights are computed before the MUL_MAT_ID (the router group comes first in the graph)
+    const int wi = tsr_index_of(cg, tsr_strip(w));
+    if (wi >= 0 && wi >= i) return false;
+    // the views of the rows of the MUL's result and the chain of adds over them
+    std::vector<const ggml_tensor *> view((size_t) nu, nullptr);
+    int found = 0;
+    for (int j = mi + 1; j < n && j <= mi + 3 * nu + 8 && found < nu; ++j) {
+        const ggml_tensor * v = cg->nodes[j];
+        if (v->op != GGML_OP_VIEW || v->src[0] != mul || v->view_src != mul || mm->nb[1] == 0 || v->view_offs % mm->nb[1] != 0) continue;
+        const size_t k = v->view_offs / mm->nb[1];
+        if (k >= (size_t) nu || view[k] != nullptr || v->ne[0] != mm->ne[0] || v->ne[1] != mm->ne[2] || v->type != GGML_TYPE_F32 ||
+            ggml_node_get_use_count(cg, j) != 1 || (v->flags & GGML_TENSOR_FLAG_OUTPUT)) return false;   // (ggml_node_has_n_uses refuses every view)
+        view[k] = v;
+        ++found;
+    }
+    if (found != nu) return false;
+    tsr_moe_fold g;
+    g.mmid = i;
+    g.mul = mi;
+    g.weights = w;
+    const ggml_tensor * acc = view[0];
+    int at = mi;
+    for (int k = 1; k < nu; ++k) {
+        int a = -1;
+        for (int j = at + 1; j < n && j <= at + 2 * nu + 8 && a < 0; ++j) {
+            const ggml_tensor * q = cg->nodes[j];
+            if (q->op == GGML_OP_ADD && q->src[0] == acc && q->src[1] == view[(size_t) k]) a = j;
+        }
+        if (a < 0 || cg->nodes[a]->type != GGML_TYPE_F32 || (k + 1 < nu && !ggml_node_has_n_uses(cg, a, 1))) return false;
+        g.adds.push_back(a);
+        acc = cg->nodes[a];
+        at = a;
+    }
+    // nothing else lies in the span: the record writes the last ADD's tensor where the MUL_MAT_ID is, and ggml-alloc gave that tensor its place
+    // at the last ADD, so a node between them could read a tensor that the sum then overwrites (the MUL_MAT_ID, the MUL, the views and the ADDs)
+    if (g.adds.back() - i + 1 != 2 * nu + 1) return false;
+    *out = g;
+    return true;
+}
+
+// SW-136: the down MUL_MAT_ID i of one token takes the MUL by the router's weights and the ADD chain over its slots (tsr_moe_fold_match), when
+// the image has the kind and every member is a node of this graph that no other group has taken.
+static void tsr_moe_fold_take(const tsr_build_env & env, const ggml_cgraph * cg, int i, tsr_fusion * f) {
+    const ggml_tensor * sm = cg->nodes[i];
+    if (sm->op != GGML_OP_MUL_MAT_ID || (sm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || sm->ne[2] != 1 || sm->src[4] != nullptr || f->into[i] >= 0 ||
+        !tsr_kind_in_image(env.kinds, opl::K_MUL_MAT_ID)) {
+        return;
+    }
+    tsr_moe_fold g;
+    if (!tsr_moe_fold_match(cg, i, &g) || g.mmid != i) return;
+    bool flagged = (cg->nodes[g.mul]->flags & GGML_TENSOR_FLAG_COMPUTE) && f->into[g.mul] < 0;
+    for (int a : g.adds) flagged = flagged && (cg->nodes[a]->flags & GGML_TENSOR_FLAG_COMPUTE) && f->into[a] < 0;
+    if (!flagged) return;
+    f->fold_of[i] = (int32_t) f->folds.size();
+    f->folds.push_back(g);
+    f->into[g.mul] = i;
+    for (int a : g.adds) f->into[a] = i;
+    f->n_pairs++;
+}
+
 // Pass 3 for the MoE chains (tsr-build.h): the routing group of every SOFT_MAX and the scale group of every MUL_MAT_ID that
 // matches llama.cpp's build_moe_ffn node for node (tsr_moe_route_match, tsr_moe_scale_match), when the image has the kinds.
 static void tsr_moe_groups(const tsr_build_env & env, const ggml_cgraph * cg, tsr_fusion * f) {
@@ -4004,6 +4100,7 @@ static void tsr_moe_groups(const tsr_build_env & env, const ggml_cgraph * cg, ts
     for (int i = 0; i < n; ++i) {
         const ggml_tensor * sm = cg->nodes[i];
         if ((sm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
+        tsr_moe_fold_take(env, cg, i, f);
         if (sm->op == GGML_OP_SOFT_MAX && tsr_moe_softmax_ok(env, sm, nullptr)) {
             tsr_moe_route g;
             if (!tsr_moe_route_match(cg, i, &g)) continue;
@@ -4637,6 +4734,7 @@ tsr_fusion tsr_build_fusion(const tsr_build_env & env, const ggml_cgraph * cg) {
     f.cap_tail.assign(n, -1);
     f.route_of.assign(n, -1);
     f.scale_of.assign(n, -1);
+    f.fold_of.assign(n, -1);
     tsr_moe_groups(env, cg, &f);
     f.conv_concat.assign(n, -1);
     f.conv_cpy.assign(n, -1);

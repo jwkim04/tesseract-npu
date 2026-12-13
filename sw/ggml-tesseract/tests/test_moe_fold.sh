@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# test_moe_fold.sh KLCHECK TINYDIR OUT — ctest ggml_tesseract_moe_fold (docs/design/06-software-verification.md SW-136): the tiny MoE
+# models on the simulator in full mode (M7 settings), generated with the MUL_MAT_ID fold off (TSR_MOE_FOLD=0, the records of the
+# unfused chain) and on; every logits row must be bit-identical, and the fold's debug line must show that the group was taken.
+set -eu
+KL=$1
+D=$2
+OUT=$3
+rm -rf "$OUT"
+mkdir -p "$OUT"
+export TSR_DEVICE=sim TSR_SIM_RACE=fatal TSR_SIM_TMAX=4 TSR_SIM_THREADS=4 LLAMA_ATTN_ROT_DISABLE=1
+for m in gemma4-tiny-moe-q8_0 qwen3moe-tiny-q8_0 qwen3moe-tiny-q4_k qwen4-tiny-q8_0 qwen4-tiny-2pool-q8_0; do
+    TSR_MOE_FOLD=0 "$KL" run -m "$D/$m.gguf" --device sim --phase m7 --n-prompts 3 -n 12 --out "$OUT/$m.off.klc"
+    TSR_MOE_FOLD=1 TSR_DEBUG=1 "$KL" run -m "$D/$m.gguf" --device sim --phase m7 --n-prompts 3 -n 12 --out "$OUT/$m.on.klc" \
+        > "$OUT/$m.on.log" 2>&1
+    grep -q "MUL_MAT_ID .* + fold" "$OUT/$m.on.log" || { echo "$m: no MUL_MAT_ID took the fold"; exit 1; }
+    "$KL" compare --ref "$OUT/$m.off.klc" --dev "$OUT/$m.on.klc" --expect-identical
+    # the recorded tokens decoded in verification windows of up to 4 tokens (the batches of speculative decoding): the fold is for one
+    # token, so these records are the unfused ones, and the order is the same Pivot order
+    TSR_MOE_FOLD=0 "$KL" run -m "$D/$m.gguf" --device sim --phase m7 --tokens "$OUT/$m.off.klc" --verify-k 3 --out "$OUT/$m.voff.klc"
+    TSR_MOE_FOLD=1 "$KL" run -m "$D/$m.gguf" --device sim --phase m7 --tokens "$OUT/$m.off.klc" --verify-k 3 --out "$OUT/$m.von.klc"
+    "$KL" compare --ref "$OUT/$m.voff.klc" --dev "$OUT/$m.von.klc" --expect-identical
+done

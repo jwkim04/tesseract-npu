@@ -4124,19 +4124,30 @@ static void tsr_lower_mul_mat_id_node(tsr_device * d, tsr_segment & seg, tsr_gct
     const tsr_moe_w mw = { w.fmt, (uint32_t) (w.w_off / TSR_BEAT_BYTES), (uint32_t) (w.exp_ch_bytes / TSR_BEAT_BYTES), w.n_exp };
     const int si = g.fusion.scale_of[i];
     const tsr_moe_scale * sc = si >= 0 ? &g.fusion.scales[(size_t) si] : nullptr;
+    const int fi = g.fusion.fold_of[i];                     // SW-136: the weights and the sum of the slots in the record
+    const tsr_moe_fold * fold = fi >= 0 ? &g.fusion.folds[(size_t) fi] : nullptr;
     tsr_rec r;
     std::string why;
-    if (!tsr_lower_mul_mat_id(g.env, false, node, sc, &mw, &r, &why)) {
+    if (!tsr_lower_mul_mat_id(g.env, false, node, sc, &mw, &r, &why, fold, cgraph)) {
         const ggml_tensor * h = tsr_hosted_operand(d, node, nullptr);
         GGML_ABORT("tesseract: MUL_MAT_ID '%s' reached graph_compute but cannot run on the device: %s%s%s", node->name, why.c_str(),
                    h != nullptr ? "; in host memory: " : "", h != nullptr ? h->name : "");
     }
     seg.w_offs.push_back(w.w_off);
-    tsr_seg_add_rec(d, seg, r, node->name, tsr_written_buf(d, node), false);
+    const ggml_tensor * written = fold != nullptr ? cgraph->nodes[fold->adds.back()] : node;
+    tsr_seg_add_rec(d, seg, r, fold != nullptr ? std::string(node->name) + " + " + written->name : std::string(node->name), tsr_written_buf(d, written), false);
+    if (fold != nullptr) {                                  // the MUL by the weights and the ADD chain run in the record
+        absorbed[(size_t) fold->mul] = 1;
+        host_of[(size_t) fold->mul] = i;
+        for (int a : fold->adds) {
+            absorbed[(size_t) a] = 1;
+            host_of[(size_t) a] = i;
+        }
+    }
     TSR_DBG(1, "MUL_MAT_ID  %-24s %-6s N=%lld K=%lld experts=%u used=%lld T=%lld W_OFF=0x%09" PRIx64 " stride=%u beats%s\n", node->name,
             ggml_type_name(node->src[0]->type), (long long) node->src[0]->ne[1], (long long) node->src[0]->ne[0], w.n_exp,
             (long long) node->src[2]->ne[0], (long long) node->src[2]->ne[1], w.w_off, mw.exp_stride,
-            r.args[tsr::opl::mmid::SCALE] != tsr::opl::HANDLE_NONE ? " + scale" : "");
+            r.args[tsr::opl::mmid::SCALE] != tsr::opl::HANDLE_NONE ? (fold != nullptr ? " + scale + fold" : " + scale") : (fold != nullptr ? " + fold" : ""));
     if (sc == nullptr) {
         return;
     }

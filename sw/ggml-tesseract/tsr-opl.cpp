@@ -354,12 +354,20 @@ void tsr_opl_builder::kind_ranges(uint32_t kind, const uint32_t * a, uint64_t au
             if (a[m::SCALE] != opl::HANDLE_NONE) {
                 rd.push_back(tsr_rows_of(a[m::SCALE], 1, 0, tsr_f32_lines(a[m::N_EXPERT])));
             }
+            const bool fold = (a[m::FLAGS] & m::FLAG_FOLD) != 0u;
+            if (fold) {                                    // FOLD: DST_STRIDE is the handle of the router's weights
+                rd.push_back(tsr_rows_of(a[m::DST_STRIDE], 1, 0, tsr_f32_lines(nu)));
+            }
             if (tsr::plan::fmt_valid(fmt) && K > 0 && K % tsr::plan::fmt_block(fmt) == 0 && N > 0 && num_ch_ > 0) {
                 const uint64_t lo = (uint64_t) a[m::W_OFF] * TSR_BEAT_BYTES;
                 const uint64_t bytes = (uint64_t) a[m::EXP_STRIDE] * TSR_BEAT_BYTES * a[m::N_EXPERT];
                 for (uint32_t c = 0; c < num_ch_; ++c) {
                     rd.push_back(tsr_rows_range(c, lo, 1, bytes, 0));
                 }
+            }
+            if (fold) {                                    // the sum of the slots: one row
+                wr.push_back(tsr_rows_of(a[m::DST], 1, 0, yl));
+                return;
             }
             wr.push_back(tsr_rows_of(a[m::DST], (uint32_t) std::min<uint64_t>((uint64_t) T * nu, UINT32_MAX), a[m::DST_STRIDE], yl));
             return;

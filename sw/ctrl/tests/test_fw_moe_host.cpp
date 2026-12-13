@@ -728,10 +728,12 @@ void test_select() {
     long rows = 0;
     for (uint32_t n = 1; n <= 70; ++n)
         for (uint32_t k = 1; k <= (n < 16u ? n : 16u); ++k)
-            for (int mode = 0; mode < 3; ++mode) {
+            for (int mode = 0; mode < 5; ++mode) {
                 std::vector<uint32_t> x(n);
                 for (uint32_t i = 0; i < n; ++i)
-                    x[i] = mode == 0 ? rng_u32(&r) : mode == 1 ? specials[rng_below(&r, 16)] : f2u(float(rng_below(&r, 4)) * 0.25f);
+                    x[i] = mode == 0 ? rng_u32(&r) : mode == 1 ? specials[rng_below(&r, 16)] : mode == 2 ? f2u(float(rng_below(&r, 4)) * 0.25f)
+                         : mode == 3 ? (rng_u32(&r) & 0x7FFFFFFFu) >> (rng_below(&r, 3u) * 8u)          // positive words of every exponent, many subnormals and zeros
+                                     : ((rng_below(&r, 4u) == 0u ? 0x00000000u : 0x3C000000u) + rng_below(&r, 3u));   // the same few positive words and zeros: ties at the threshold
                 uint32_t ids[16], vals[16], d[32];
                 tsr::host_moe_select_topk(x.data(), n, k, ids, vals);
                 tsr_ref_topk(k, 1, n, d, 0, x.data(), 0);
@@ -744,7 +746,11 @@ void test_select() {
     for (int it = 0; it < 4000; ++it) {                 // the production size: 128 experts, 8 used, and 512 / 16
         const uint32_t n = it % 2 ? 128u : 512u, k = it % 2 ? 8u : 16u;
         std::vector<uint32_t> x(n);
-        for (uint32_t i = 0; i < n; ++i) x[i] = (it % 5 == 0) ? specials[rng_below(&r, 16)] : (it % 5 == 1) ? f2u(float(rng_below(&r, 3))) : rng_u32(&r);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t sm = it % 7 == 5 ? f2u(expf(float(rng_below(&r, 4000)) * 0.004f - 8.0f) * 0.001f) : 0u;   // a softmax-like row: positive, a spread of magnitudes
+            x[i] = (it % 7 == 0) ? specials[rng_below(&r, 16)] : (it % 7 == 1) ? f2u(float(rng_below(&r, 3))) : (it % 7 == 5) ? sm
+                 : (it % 7 == 6) ? (rng_u32(&r) & 0x7FFFFFFFu) >> (rng_below(&r, 3u) * 8u) : rng_u32(&r);
+        }
         uint32_t ids[16], vals[16], d[32];
         tsr::host_moe_select_topk(x.data(), n, k, ids, vals);
         tsr_ref_topk(k, 1, n, d, 0, x.data(), 0);

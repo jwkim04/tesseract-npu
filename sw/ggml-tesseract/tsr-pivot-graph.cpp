@@ -395,6 +395,19 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
             break;
         }
         case GGML_OP_MUL_MAT_ID: {
+            // SW-136: the down MUL_MAT_ID with the weights and the sum of the slots is one unit, whether or not the builder takes the group
+            // (it takes it for one token): the MUL and the ADDs are the record's work, and the views between them have no work
+            tsr_moe_fold fo;
+            if (tsr_moe_fold_match(cg, i, &fo)) {
+                int hi = fo.mul;
+                absorbed[fo.mul] = 1;
+                for (int a : fo.adds) {
+                    absorbed[a] = 1;
+                    hi = std::max(hi, a);
+                }
+                spans.push_back({ i, hi });
+                break;
+            }
             tsr_moe_scale sc;
             if (!tsr_moe_scale_match(cg, i, &sc)) break;
             int lo = i, hi = i;

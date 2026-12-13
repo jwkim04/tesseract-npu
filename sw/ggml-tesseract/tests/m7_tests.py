@@ -615,9 +615,16 @@ def check_plan(recs: list[tuple[int, str, str]], expect: str) -> list[str]:
             up_b, up_e = named("MUL_MAT_BEGIN", f"ffn_up-{il}"), named("MUL_MAT_END", f"ffn_up-{il}")
             if not (route and mmid and gate_b and gate_e and up_b and up_e):
                 fails.append(f"layer {il}: records missing (MOE_ROUTE {route}, MUL_MAT_ID {mmid}, gate {gate_b}/{gate_e}, up {up_b}/{up_e})")
-            elif not (gate_b[0] < route[0] and gate_e[0] > max(mmid) and up_e[0] > max(mmid)):
+            elif not (gate_b[0] < route[0] and gate_e[0] > min(mmid) and up_e[0] > min(mmid)):
                 fails.append(f"layer {il}: ffn_gate BEGIN {gate_b[0]} / END {gate_e[0]}, ffn_up BEGIN {up_b[0]} / END {up_e[0]}, "
-                             f"MOE_ROUTE {route[0]}, MUL_MAT_ID up to {max(mmid)}: the gate's BEGIN has to be in front of MOE_ROUTE and the ENDs behind the experts")
+                             f"MOE_ROUTE {route[0]}, MUL_MAT_ID {min(mmid)} to {max(mmid)}: the gate's BEGIN has to be in front of MOE_ROUTE and the ENDs behind the first expert product")
+            else:
+                # PV-24: the dense product after the GLU (the down projection) streams under the experts' down product: its BEGIN comes between
+                # the first and the last MUL_MAT_ID and its END behind the last (the fold of the expert sum leaves no glue behind the experts to hide it)
+                under = [i for i, k, n in recs if k == "MUL_MAT_BEGIN" and min(mmid) < i < max(mmid)
+                         and any(j > max(mmid) and j < hi and k2 == "MUL_MAT_END" and n2 == n for j, k2, n2 in recs)]
+                if not under:
+                    fails.append(f"layer {il}: no dense product streams between the first MUL_MAT_ID {min(mmid)} and the last {max(mmid)} (a MUL_MAT_BEGIN there with its END behind the last)")
         else:
             gdn = [i for i, k, n in recs if k == "GATED_DELTA_NET" and lo < i < hi]
             zb, ze = named("MUL_MAT_BEGIN", f"z-{il}"), named("MUL_MAT_END", f"z-{il}")

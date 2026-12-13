@@ -1136,6 +1136,30 @@ static void test_kind_ranges() {
     const uint32_t en[1] = { 0x10000u };
     b.kind_ranges(opl::K_MUL_MAT_END, en, 0, rd, wr);
     CHECK(rd.empty() && wr.empty());
+    // MUL_MAT_ID with FOLD (SW-136): DST_STRIDE is the handle of the router's weights, so the record reads one line of them (4 * N_USED
+    // bytes) and writes exactly one row of N elements at DST; without FOLD it writes T * N_USED rows and reads no weights
+    {
+        namespace mi = opl::mmid;
+        const uint32_t NU = 8, NE = 64, N = 96, K = 256;
+        const uint32_t X = tsr_dram_handle(1, 0x10000), I = tsr_dram_handle(1, 0x20000), WT = tsr_dram_handle(1, 0x30000),
+                       Y = tsr_dram_handle(2, 0x40000);
+        uint32_t f[mi::NARGS] = {};
+        f[mi::DST] = Y; f[mi::DST_STRIDE] = WT; f[mi::X] = X; f[mi::X_SLOT_STRIDE] = 0; f[mi::X_TOK_STRIDE] = 0; f[mi::IDS] = I;
+        f[mi::IDS_STRIDE] = 0; f[mi::W_OFF] = 0; f[mi::EXP_STRIDE] = 1; f[mi::FMT] = TSR_FMT_Q8_0; f[mi::N] = N; f[mi::K] = K; f[mi::T] = 1;
+        f[mi::N_USED] = NU; f[mi::N_EXPERT] = NE; f[mi::SCALE] = opl::HANDLE_NONE; f[mi::FLAGS] = mi::FLAG_FOLD;
+        std::vector<tsr_dram_range> fr, fw;
+        b.kind_ranges(opl::K_MUL_MAT_ID, f, 0, fr, fw);
+        CHECK(fw.size() == 1 && fw[0].ch == 2 && fw[0].lo == 0x40000ull && fw[0].hi == 0x40000ull + 64ull * ((N * 4 + 63) / 64));
+        size_t n_wts = 0;
+        for (const tsr_dram_range & r : fr) n_wts += (r.ch == 1 && r.lo == 0x30000ull && r.hi == 0x30000ull + 64ull);
+        CHECK(n_wts == 1);
+        f[mi::FLAGS] = 0;
+        f[mi::DST_STRIDE] = 7;                                  // a plain record: DST_STRIDE is a stride in lines, not a handle
+        std::vector<tsr_dram_range> pr, pw;
+        b.kind_ranges(opl::K_MUL_MAT_ID, f, 0, pr, pw);
+        CHECK(pw.size() == 1 && pr.size() + 1 == fr.size());
+        for (const tsr_dram_range & r : pr) CHECK(!(r.ch == 1 && r.lo == 0x30000ull));
+    }
 }
 
 static void test_builder_preload() {
@@ -2106,6 +2130,85 @@ static void test_supports_refusals() {
         tb->data = fake_at(0x300000);
         CHECK(tb->src[4] == sb);
         refused(tb, "scale for x");
+    }
+    {
+        // MUL_MAT_ID fold (SW-136): the MUL by the router's weights, the views of its rows and the ADD chain of build_moe_ffn
+        const int64_t K = 64, N = 64, NE = 8, NU = 3;
+        auto build = [&](gctx & c, int order, bool extra_reader, ggml_tensor ** mm_out, ggml_tensor ** last_out, ggml_tensor ** w_out) {
+            ggml_tensor * W = ggml_new_tensor_3d(c.ctx, GGML_TYPE_Q8_0, K, N, NE);
+            W->data = fake_at(0x1000000);
+            ggml_tensor * x = c.f32(K, NU, 0x100000, "x");
+            ggml_tensor * ids = ggml_new_tensor_2d(c.ctx, GGML_TYPE_I32, NU, 1);
+            ids->data = fake_at(0x200000);
+            ggml_tensor * wts = c.f32(1, NU, 0x500000, "weights");
+            ggml_tensor * mm = ggml_mul_mat_id(c.ctx, W, x, ids);
+            mm->data = fake_at(0x300000);
+            ggml_tensor * ex = ggml_mul(c.ctx, mm, wts);
+            ex->data = fake_at(0x310000);
+            ggml_cgraph * cg = ggml_new_graph(c.ctx);
+            ggml_build_forward_expand(cg, ex);
+            ggml_tensor * v[NU];
+            for (int i = 0; i < NU; ++i) {
+                v[i] = ggml_view_2d(c.ctx, ex, N, 1, ex->nb[2], i * ex->nb[1]);
+                ggml_build_forward_expand(cg, v[i]);
+            }
+            ggml_tensor * acc;
+            if (order == 2) ggml_build_forward_expand(cg, ggml_scale(c.ctx, x, 2.0f));   // a node of its own between the views and the adds
+            if (order == 0 || order == 2) {                    // ((v0 + v1) + v2): the slot order
+                acc = ggml_add(c.ctx, v[0], v[1]);
+                ggml_build_forward_expand(cg, acc);
+                acc = ggml_add(c.ctx, acc, v[2]);
+            } else {                                           // ((v0 + v2) + v1): not the slot order
+                acc = ggml_add(c.ctx, v[0], v[2]);
+                ggml_build_forward_expand(cg, acc);
+                acc = ggml_add(c.ctx, acc, v[1]);
+            }
+            acc->data = fake_at(0x600000);
+            ggml_build_forward_expand(cg, acc);
+            if (extra_reader) ggml_build_forward_expand(cg, ggml_scale(c.ctx, ex, 2.0f));
+            *mm_out = mm;
+            *last_out = acc;
+            *w_out = wts;
+            return cg;
+        };
+        {
+            gctx c;
+            ggml_tensor *mm, *last, *w;
+            ggml_cgraph * cg = build(c, 0, false, &mm, &last, &w);
+            const int im = node_index(cg, mm);
+            tsr_moe_fold fo;
+            CHECK(tsr_moe_fold_match(cg, im, &fo) && fo.mmid == im && fo.adds.size() == (size_t) NU - 1 && fo.weights == w);
+            CHECK(fo.mul >= 0 && ggml_graph_node(cg, fo.mul)->op == GGML_OP_MUL && ggml_graph_node(cg, fo.adds.back()) == last);
+            const tsr_moe_w mw = { TSR_FMT_Q8_0, 0x1000u, 0x10u, (uint32_t) NE };
+            tsr_rec r;
+            std::string why2;
+            CHECK(tsr_lower_mul_mat_id(env, false, mm, nullptr, &mw, &r, &why2, &fo, cg));
+            CHECK(r.kind == tsr::opl::K_MUL_MAT_ID && r.args[tsr::opl::mmid::FLAGS] == tsr::opl::mmid::FLAG_FOLD &&
+                  r.args[tsr::opl::mmid::DST] == tsr_dram_handle(1, 0x600000) && r.args[tsr::opl::mmid::DST_STRIDE] == tsr_dram_handle(1, 0x500000) &&
+                  r.args[tsr::opl::mmid::T] == 1u && r.args[tsr::opl::mmid::N_USED] == (uint32_t) NU);
+            CHECK(tsr_lower_mul_mat_id(env, false, mm, nullptr, &mw, &r, &why2) && r.args[tsr::opl::mmid::FLAGS] == 0u);   // the plain record
+        }
+        {
+            gctx c;                                            // the adds in another order than the slots': no group
+            ggml_tensor *mm, *last, *w;
+            ggml_cgraph * cg = build(c, 1, false, &mm, &last, &w);
+            tsr_moe_fold fo;
+            CHECK(!tsr_moe_fold_match(cg, node_index(cg, mm), &fo));
+        }
+        {
+            gctx c;                                            // another node between the MUL_MAT_ID and the sum: no group (the sum would overwrite what it reads)
+            ggml_tensor *mm, *last, *w;
+            ggml_cgraph * cg = build(c, 2, false, &mm, &last, &w);
+            tsr_moe_fold fo;
+            CHECK(!tsr_moe_fold_match(cg, node_index(cg, mm), &fo));
+        }
+        {
+            gctx c;                                            // the MUL's result has another reader: no group
+            ggml_tensor *mm, *last, *w;
+            ggml_cgraph * cg = build(c, 0, true, &mm, &last, &w);
+            tsr_moe_fold fo;
+            CHECK(!tsr_moe_fold_match(cg, node_index(cg, mm), &fo));
+        }
     }
     {
         // ROPE: op param 3 (ggml_rope_set_truncate(false)) only changes the YaRN correction dims, which ext_factor = 0 never

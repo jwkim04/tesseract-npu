@@ -36,7 +36,7 @@
 // block lines (group x lines of a row), aux[1] = head block lines, aux[2] = xs (as per token), aux[3] = group.
 // kind_plan, per token: scratch_lines = token block + head block, row_lines, tile_rows = 1, n_tiles = T,
 // aux[0] = token block lines, aux[1] = head block lines, aux[2] = xs, aux[3] = 0.
-// BAD_RECORD: a wrong n_args; FLAGS != 0; an MVM shape mm_plan refuses (fmt, K, N); k = 0 or > 16;
+// BAD_RECORD: a wrong n_args; an unknown FLAGS bit; FOLD with T > 1, k = 1 or no VU; an MVM shape mm_plan refuses (fmt, K, N); k = 0 or > 16;
 // n_expert = 0 or > 4096; T = 0; EXP_STRIDE = 0 with more than one expert; a slot stride that is neither
 // 0 nor at least x_lines; a token stride below the rows of a token; dst stride below y_lines; an ids
 // stride that is not a multiple of 4 or is below 4 k (T > 1); a SCALE table without a VU (l.caps) or
@@ -158,8 +158,11 @@ namespace plan {
 TSR_PLAN_HOT constexpr bool mmid_checks(const uint32_t * args, uint32_t n_args, const plan_limits & l, kind_plan * out,
                                         mmid_geom * g) {
     namespace m = opl::mmid;
-    if (n_args != m::NARGS || args[m::FLAGS] != 0u) return plan_fail(out, opl::RET_BAD_RECORD);
+    if (n_args != m::NARGS || (args[m::FLAGS] & ~m::FLAGS_KNOWN) != 0u) return plan_fail(out, opl::RET_BAD_RECORD);
     const uint32_t k = args[m::N_USED], ne = args[m::N_EXPERT], T = args[m::T];
+    const bool fold = (args[m::FLAGS] & m::FLAG_FOLD) != 0u;
+    if (fold && (T != 1u || k < 2u || (l.caps & plan::CAPS_VU) == 0u || args[m::DST_STRIDE] == opl::HANDLE_NONE))
+        return plan_fail(out, opl::RET_BAD_RECORD);
     if (k == 0u || k > m::MAX_USED || ne == 0u || ne > m::MAX_EXPERTS || T == 0u ||
         (ne > 1u && args[m::EXP_STRIDE] == 0u))
         return plan_fail(out, opl::RET_BAD_RECORD);
@@ -170,7 +173,7 @@ TSR_PLAN_HOT constexpr bool mmid_checks(const uint32_t * args, uint32_t n_args, 
     if (st != opl::RET_OK) return plan_fail(out, st == opl::RET_SCRATCH ? opl::RET_SCRATCH : opl::RET_BAD_RECORD);
     if ((args[m::X_SLOT_STRIDE] != 0u && args[m::X_SLOT_STRIDE] < g->tl.x_lines) ||
         (T > 1u && args[m::X_TOK_STRIDE] < (args[m::X_SLOT_STRIDE] == 0u ? g->tl.x_lines : k * args[m::X_SLOT_STRIDE])) ||
-        (k * T > 1u && args[m::DST_STRIDE] < g->tl.y_lines) || (args[m::IDS_STRIDE] & 3u) != 0u ||
+        (k * T > 1u && !fold && args[m::DST_STRIDE] < g->tl.y_lines) || (args[m::IDS_STRIDE] & 3u) != 0u ||
         (T > 1u && args[m::IDS_STRIDE] < 4u * k))
         return plan_fail(out, opl::RET_BAD_RECORD);
     return true;

@@ -81,6 +81,10 @@ struct kind_ctx {
     // one_lines = 0: none (every record then takes the ring). Set once per launch like `pl`.
     spm one;
     uint32_t one_lines;
+    // SW-137: the number of expert numbers of the last single-token MUL_MAT_ID that this launch kept (k_moe.cpp holds the numbers and the
+    // ids handle in file-static words, valid only while this is not 0); each MOE_ROUTE record sets it to 0, because it writes the ids; a
+    // launch starts with 0. One word, so a launch of a dense model zeroes as few words as possible.
+    uint32_t ids_n;
 
     // --- helpers of the kind handlers -------------------------------------------------------
     // A failing handler's exit: ctx.ret = code (opl::RET_BAD_RECORD / RET_SCRATCH), no ticket.

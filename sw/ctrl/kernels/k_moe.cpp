@@ -43,6 +43,9 @@
 //     are read once per tile and not once per pair (SW-62, SW-66). See mmid_grouped.
 // The outputs do not depend on the path: the dot product, the QACT and the scale of a row do not depend on the
 // other rows of a tile or on the number of weight streams.
+// FOLD (SW-136, T = 1): the record also multiplies the slots by the router's weights and sums them in slot order, one ST of the sum.
+// The ids of a single-token record are kept (g_ids_e, SW-137) and reused by the next record of the launch that reads the same ids,
+// until a MOE_ROUTE record of the launch writes them again.
 #include "k_mulmat.hpp"
 #include "tsr/plan_moe.hpp"
 
@@ -58,6 +61,9 @@ namespace mr = opl::moer;
 namespace mi = opl::mmid;
 
 constexpr uint32_t S_SCALE = 14u;   // the s register of the per-expert scale
+constexpr uint32_t S_WEIGHT = 12u;  // FOLD: the s register of the slot's router weight
+uint32_t g_ids_e[mi::MAX_USED];     // SW-137: the expert numbers that kind_ctx::ids_n counts and the handle of their tensor (valid only while
+uint32_t g_ids_h;                   // the launch's ids_n is not 0: a launch starts with 0, MOE_ROUTE sets 0)
 
 // ---------------------------------------------------------------------------------------------
 // The selection (integer only, SW-63). Same order as tsr_ref_topk (VU §6.8): x^ = DAZ(x) with every
@@ -77,29 +83,83 @@ constexpr uint32_t sel_key(uint32_t v) {
     return (v & 0x80000000u) != 0u ? ~v : (v | 0x80000000u);
 }
 
-// The k largest of the n words at p (SPM, k <= 16): ids[j] and the values x^ in selection order.
-[[gnu::noinline]] void select_topk(const volatile uint32_t * p, uint32_t n, uint32_t k, uint32_t * ids, uint32_t * vals) {
-    uint32_t sk[mr::MAX_USED], si[mr::MAX_USED], sv[mr::MAX_USED];
-    uint32_t cnt = 0u, kmin = 0u;
-    for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t v = sel_value(p[i]);
-        const uint32_t key = sel_key(v);
-        if (cnt == k && key <= kmin) continue;
-        uint32_t pos = cnt < k ? cnt++ : k - 1u;
-        while (pos > 0u && key > sk[pos - 1u]) {
-            sk[pos] = sk[pos - 1u];
-            si[pos] = si[pos - 1u];
-            sv[pos] = sv[pos - 1u];
-            --pos;
-        }
-        sk[pos] = key;
-        si[pos] = i;
-        sv[pos] = v;
-        if (cnt == k) kmin = sk[k - 1u];
+// Inserts (key, index i) into the descending keys sk[0 .. k) (the last of them is dropped when the table is full:
+// `cnt` is the number of entries before the call, and the table holds at most k). A key goes behind equal keys, so a
+// tie keeps the smaller index in front. Returns the new number of entries.
+[[gnu::noinline]] uint32_t topk_insert(uint32_t * sk, uint32_t * si, uint32_t cnt, uint32_t k, uint32_t key, uint32_t i) {
+    uint32_t pos = cnt < k ? cnt++ : k - 1u;
+    while (pos > 0u && key > sk[pos - 1u]) {
+        sk[pos] = sk[pos - 1u];
+        si[pos] = si[pos - 1u];
+        --pos;
     }
+    sk[pos] = key;
+    si[pos] = i;
+    return cnt;
+}
+
+// The word b at index idx against the full table (k entries) whose k-th key is kmin: enters when its key is above kmin,
+// behind equal keys. Returns the k-th key after it. A positive finite normal number (the softmax's words) has the key
+// bits | 2^31; every other word goes through sel_value and sel_key.
+[[gnu::noinline]] uint32_t topk_take(uint32_t * sk, uint32_t * si, uint32_t k, uint32_t b, uint32_t idx, uint32_t kmin) {
+    const uint32_t key = b - 0x00800000u < 0x7F000000u ? (b | 0x80000000u) : sel_key(sel_value(b));
+    if (key <= kmin) return kmin;
+    uint32_t pos = k - 1u;
+    while (pos > 0u && key > sk[pos - 1u]) {
+        sk[pos] = sk[pos - 1u];
+        si[pos] = si[pos - 1u];
+        --pos;
+    }
+    sk[pos] = key;
+    si[pos] = idx;
+    return sk[k - 1u];
+}
+
+// The k largest of the n words at p (SPM, k <= 16): ids[j] and the values x^ in selection order.
+//
+// The scan has three stages, and every one of them gives the table the original insertion scan gave (SW-63):
+//   1. the first k words fill the table;
+//   2. while the k-th key is below 2^31 (a negative number is among the k largest, which a softmax never gives) the
+//      scan is the plain one: a word whose key is not above the k-th key is skipped;
+//   3. otherwise the k-th key kmin is a number's key (bit 31 set), and a word whose raw bits are not above
+//      thr = kmin - 2^31 has a key that is not above kmin: a positive finite or zero word (key = bits | 2^31), a
+//      subnormal (key 2^31), and for kmin = the NaN key (thr = 0x7FFFFFFF) every positive NaN too. A word of bit 31
+//      set is above thr. So one unsigned compare of the raw bits rejects the word, and only a word above thr computes
+//      its key, which can still be rejected (a negative word, a subnormal, a negative NaN under kmin = the NaN key).
+// A word enters only with a key above kmin and goes behind equal keys, and kmin only grows: so the table, and the
+// order of equal keys by index, is the original scan's. The values are read again from the words at the end.
+[[gnu::noinline]] void select_topk(const volatile uint32_t * p, uint32_t n, uint32_t k, uint32_t * ids, uint32_t * vals) {
+    uint32_t sk[mr::MAX_USED], si[mr::MAX_USED];
+    uint32_t cnt = 0u, i = 0u;
+    for (; i < n && cnt < k; ++i) cnt = topk_insert(sk, si, cnt, k, sel_key(sel_value(p[i])), i);
+    uint32_t kmin = sk[k - 1u];
+    for (; i < n && kmin < 0x80000000u; ++i) {
+        const uint32_t key = sel_key(sel_value(p[i]));
+        if (key <= kmin) continue;
+        topk_insert(sk, si, cnt, k, key, i);
+        kmin = sk[k - 1u];
+    }
+    uint32_t thr = kmin - 0x80000000u;
+    // one word of the fast scan: a raw compare, the key only above the threshold (the table is full)
+#define TSR_TOPK_STEP(j)                                                       \
+    {                                                                          \
+        const uint32_t b = p[i + (j)];                                         \
+        if (b > thr) {                                                         \
+            kmin = topk_take(sk, si, k, b, i + (j), kmin);                     \
+            thr = kmin - 0x80000000u;                                          \
+        }                                                                      \
+    }
+    for (; i + 4u <= n; i += 4u) {
+        TSR_TOPK_STEP(0)
+        TSR_TOPK_STEP(1)
+        TSR_TOPK_STEP(2)
+        TSR_TOPK_STEP(3)
+    }
+    for (; i < n; ++i) TSR_TOPK_STEP(0)
+#undef TSR_TOPK_STEP
     for (uint32_t j = 0; j < k; ++j) {
         ids[j] = si[j];
-        vals[j] = sv[j];
+        vals[j] = sel_value(p[si[j]]);
     }
 }
 
@@ -147,6 +207,7 @@ TSR_HOT op vop_vec(uint32_t func, spm d, spm a, spm c, uint32_t m, uint32_t rows
     spm_ring & ring = *ctx.ring;
     ticket last{};
     bool first = true;
+    ctx.ids_n = 0u;                                        // the ids tensor gets new numbers (SW-137)
     for (uint32_t t0 = 0; t0 < T; t0 += mr::TILE_TOKENS) {
         const uint32_t tr = T - t0 < mr::TILE_TOKENS ? T - t0 : mr::TILE_TOKENS;
         const uint32_t pk_lines = plan::vu_lines(tr * k);
@@ -207,8 +268,11 @@ TSR_HOT op vop_vec(uint32_t func, spm d, spm a, spm c, uint32_t m, uint32_t rows
 // ---------------------------------------------------------------------------------------------
 struct mmid_op {
     dram dst, x, ids, scale;
+    dram wts;                          // FOLD: the router's weights (k packed f32 of the token)
     uint32_t dst_stride, x_slot_stride, x_tok_stride, ids_stride, w_off, exp_stride, fmt, N, K, T, nu, ne;
-    bool shared, has_scale;
+    bool shared, has_scale, fold, lazy;
+    spm wspm, tbl;                     // the weights line and the scale table (FOLD, a scale table)
+    ticket ldx;                        // lazy: the LD behind which both are in the SPM (joined after the first MVMs are pushed)
     plan::mmid_geom g;
     uint32_t pf;
 };
@@ -220,27 +284,64 @@ TSR_HOT uint32_t expert_off(const mmid_op & m, uint32_t e) {
     return e < m.ne && o < 0xFFFF'FFFFull ? uint32_t(o) : 0xFFFF'FFFFu;
 }
 
+// The scale of one y row after its MVM: SOP.MOVI of the expert's scale and VOP.MULC on the row. Returns the VOP.
+[[gnu::noinline]] ticket mmid_scale_row(const mmid_op & m, kind_ctx & ctx, spm y, ticket mv, uint32_t scale_bits) {
+    kf::sreg_movi(kf::chk_t{}, ctx, S_SCALE, scale_bits, m.pf);
+    vop_f f{};
+    f.cmode = 1u;
+    f.func = VOP_FUNC_MULC;
+    f.si = S_SCALE;
+    f.d = y.line;
+    f.a = y.line;
+    f.m = m.N;
+    f.rows = 1u;
+    return kf::push_g(VOP(f), deps{mv}, m.pf);
+}
+
 // The pushes of one (token, slot) after its MVM: the scale and the ST. Returns the ST.
 ticket mmid_finish(const mmid_op & m, kind_ctx & ctx, spm y, uint32_t row, ticket mv, uint32_t scale_bits) {
     ticket t = mv;
-    if (m.has_scale) {
-        kf::sreg_movi(kf::chk_t{}, ctx, S_SCALE, scale_bits, m.pf);
-        vop_f f{};
-        f.cmode = 1u;
-        f.func = VOP_FUNC_MULC;
-        f.si = S_SCALE;
-        f.d = y.line;
-        f.a = y.line;
-        f.m = m.N;
-        f.rows = 1u;
-        t = kf::push_g(VOP(f), deps{mv}, m.pf);
-    }
+    if (m.has_scale) t = mmid_scale_row(m, ctx, y, mv, scale_bits);
     return kf::push_g(ST(y, m.dst + row * m.dst_stride, m.g.tl.y_lines), deps{t}, m.pf);
 }
 
+// FOLD (SW-136): the slot's result into the token's sum. After the MVM and the scale of slot j, y_j = FM(y_j, w_j) and the
+// sum s = FA(FM(y_j, w_j), s) is formed in place in y_0 (VOP.MULCADD, s the b operand; FA is commutative, so this is the
+// slot-order sum ((e_0 + e_1) + e_2) ... of build_moe_ffn's ADD chain), under the MVM of the next slot. Slot 0 only
+// multiplies (VOP.MULC). wbits: the weight of the slot (bits). Returns the last VOP.
+[[gnu::noinline]] ticket mmid_fold_slot(const mmid_op & m, kind_ctx & ctx, spm y0, uint32_t j, ticket mv, uint32_t scale_bits, uint32_t wbits) {
+    ticket t = mv;
+    const spm y = y0 + j * m.g.tl.y_lines;
+    if (m.has_scale) t = mmid_scale_row(m, ctx, y, mv, scale_bits);
+    kf::sreg_movi(kf::chk_t{}, ctx, S_WEIGHT, wbits, m.pf);
+    vop_f f{};
+    f.cmode = 1u;
+    f.si = S_WEIGHT;
+    f.m = m.N;
+    f.rows = 1u;
+    f.d = y0.line;
+    f.func = j == 0u ? VOP_FUNC_MULC : VOP_FUNC_MULCADD;
+    f.a = y.line;                                       // slot 0: y_0 in place
+    f.b = j == 0u ? 0u : y0.line;
+    return kf::push_g(VOP(f), deps{t}, m.pf);
+}
+
+// The scale bits and the router weights of the slots, from the SPM (the table and the weights line are there).
+[[gnu::noinline]] void mmid_read_words(const mmid_op & m, const uint32_t * e, uint32_t * sb, uint32_t * wb) {
+    for (uint32_t j = 0; j < m.nu; ++j) sb[j] = 0u;
+    if (m.fold) {
+        const volatile uint32_t * wp = spm_lb_ptr<uint32_t>(m.wspm);
+        for (uint32_t j = 0; j < m.nu; ++j) wb[j] = wp[j];
+    }
+    if (m.has_scale) {
+        const volatile uint32_t * tp = spm_lb_ptr<uint32_t>(m.tbl);
+        for (uint32_t j = 0; j < m.nu; ++j) sb[j] = e[j] < m.ne ? tp[e[j]] : 0u;
+    }
+}
+
 // One token's pipeline (header comment); e[j] / sb[j]: the slots' expert numbers and scale bits.
-ticket mmid_token(const mmid_op & m, kind_ctx & ctx, uint32_t t, const uint32_t * e, const uint32_t * sb, deps first_in,
-                  bool * ok) {
+ticket mmid_token(const mmid_op & m, kind_ctx & ctx, uint32_t t, const uint32_t * e, uint32_t * sb, uint32_t * wb,
+                  deps first_in, bool * ok) {
     spm_ring & ring = *ctx.ring;
     const plan::mm_tiling & tl = m.g.tl;
     deps rd;
@@ -265,10 +366,17 @@ ticket mmid_token(const mmid_op & m, kind_ctx & ctx, uint32_t t, const uint32_t 
                                m.K, 1u, tl.y_lines, false), deps{qt}, m.pf);
     };
     front(0u, f);
+    ticket vt{};
     for (uint32_t j = 0; j < m.nu; ++j) {
         if (j + 1u < m.nu) front(j + 1u, deps{});
-        last = mmid_finish(m, ctx, Y + j * tl.y_lines, t * m.nu + j, mv[j], sb[j]);
+        if (j == 0u && m.lazy) {                           // the ids came from the launch's cache: the first MVMs are queued, now the weights / scales
+            join(m.ldx);
+            mmid_read_words(m, e, sb, wb);
+        }
+        if (m.fold) vt = mmid_fold_slot(m, ctx, Y, j, mv[j], sb[j], wb[j]);
+        else last = mmid_finish(m, ctx, Y + j * tl.y_lines, t * m.nu + j, mv[j], sb[j]);
     }
+    if (m.fold) last = kf::push_g(ST(Y, m.dst, tl.y_lines), deps{vt}, m.pf);   // FOLD: one ST of the sum, after the last slot
     ring.release(blk, last);
     return last;
 }
@@ -504,6 +612,8 @@ ticket grp_back(const mmid_op & m, kind_ctx & ctx, const gtile & g) {
     m.ne = w[mi::N_EXPERT];
     m.shared = m.x_slot_stride == 0u;
     m.has_scale = w[mi::SCALE] != opl::HANDLE_NONE;
+    m.fold = (w[mi::FLAGS] & mi::FLAG_FOLD) != 0u;
+    if (m.fold) m.wts = from_handle(w[mi::DST_STRIDE]);    // the planner has checked T = 1 for a FOLD record
     m.pf = ctx.push_flags;
     if (plan::mmid_geometry(ctx.mml, m.fmt, m.N, m.K, m.nu, m.shared, m.ne, m.has_scale, &m.g) != opl::RET_OK ||
         m.g.head_lines > ctx.one_lines)
@@ -515,9 +625,26 @@ ticket grp_back(const mmid_op & m, kind_ctx & ctx, const gtile & g) {
     // The head block is the executor's one-tile block: the ids chunk (ID_CHUNK_LINES) and the scale table.
     const spm idspm = ctx.one, tbl = ctx.one + plan::ID_CHUNK_LINES;
     deps first = mmk::first_deps(d, deps{});
-    if (m.has_scale) {
-        kf::push_g(LD(tbl, m.scale, plan::vu_lines(m.ne)), first, m.pf);
+    const spm wspm = idspm + (plan::ID_CHUNK_LINES - 1u);   // FOLD: the weights line, behind the ids (T = 1: at most two lines of ids)
+    m.wspm = wspm;
+    m.tbl = tbl;
+    if (m.fold) {
+        m.ldx = kf::push_g(LD(wspm, m.wts, 1u), first, m.pf);   // the DMA queue's order puts it before the ids LD the handler joins
         first = deps{};
+    }
+    if (m.has_scale) {
+        m.ldx = kf::push_g(LD(tbl, m.scale, plan::vu_lines(m.ne)), first, m.pf);
+        first = deps{};
+    }
+    if (m.T == 1u && ctx.ids_n == m.nu && g_ids_h == w[mi::IDS]) {
+        // SW-137: the numbers are the ones of the last single-token record of this launch (no MOE_ROUTE record since): no LD, no join
+        // before the first MVMs; the scale table and the weights are joined after them
+        uint32_t sb[mi::MAX_USED], wb[mi::MAX_USED];
+        m.lazy = m.fold || m.has_scale;
+        if (!m.lazy) mmid_read_words(m, g_ids_e, sb, wb);       // nothing to read: zero scale bits
+        bool ok = true;
+        const ticket t1 = mmid_token(m, ctx, 0u, g_ids_e, sb, wb, first, &ok);
+        return ok ? t1 : ctx.fail(opl::RET_SCRATCH);
     }
     ticket last{};
     for (uint32_t c0 = 0; c0 < m.T;) {
@@ -532,16 +659,17 @@ ticket grp_back(const mmid_op & m, kind_ctx & ctx, const gtile & g) {
         first = deps{};
         join(ldi);
         for (uint32_t t = c0; t < c0 + tc; ++t) {
-            uint32_t e[mi::MAX_USED], sb[mi::MAX_USED];
+            uint32_t e[mi::MAX_USED], sb[mi::MAX_USED], wb[mi::MAX_USED];
             const volatile uint32_t * ip = spm_lb_ptr<uint32_t>(idspm, off0 + (t - c0) * m.ids_stride);
             for (uint32_t j = 0; j < m.nu; ++j) e[j] = ip[j];
-            for (uint32_t j = 0; j < m.nu; ++j) sb[j] = 0u;
-            if (m.has_scale) {
-                const volatile uint32_t * tp = spm_lb_ptr<uint32_t>(tbl);
-                for (uint32_t j = 0; j < m.nu; ++j) sb[j] = e[j] < m.ne ? tp[e[j]] : 0u;
+            mmid_read_words(m, e, sb, wb);
+            if (m.T == 1u) {                               // SW-137: the next single-token record of the launch with these ids reuses them
+                g_ids_h = w[mi::IDS];
+                ctx.ids_n = m.nu;
+                for (uint32_t j = 0; j < m.nu; ++j) g_ids_e[j] = e[j];
             }
             bool ok = true;
-            last = mmid_token(m, ctx, t, e, sb, deps{}, &ok);
+            last = mmid_token(m, ctx, t, e, sb, wb, deps{}, &ok);
             if (!ok) return ctx.fail(opl::RET_SCRATCH);
         }
         c0 += tc;
