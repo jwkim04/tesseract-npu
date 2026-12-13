@@ -15,7 +15,7 @@
 //                 token rows, S_v 16 / 32 / 64, in-place state, a small SPM; records with Inf / NaN / zero / subnormal
 //                 words among the state, q, k, v, g and beta;
 //       gdn_tok   the token block pipeline of the fused path (gdn_kinds.cpp gdn_run_tok, SW-70): every kind of group
-//                 (T = 1 with a ring of state tiles over sequences, T > 1 with resident tiles, groups of Gs heads below H_v
+//                 (T = 1 with two state tiles over sequences, T > 1 with resident tiles, groups of Gs heads below H_v
 //                 down to one head, a last group of one head), head strides above L, H_v not a multiple of 16, S_v
 //                 64 / 128 / 256, in-place and separate state, the records that fall back to the head by head
 //                 pipeline (the block does not fit the budget), chains of T = 1 records that pass the state on (the
@@ -225,10 +225,7 @@ int gdn(suite & s, uint32_t sv, uint32_t hk, uint32_t hv, uint32_t T, uint32_t n
         CHECK(planned, "%s (%s): the record does not plan (status 0x%x)", s.name, what, kp.status);
         if (o.gs >= 0) {
             const uint32_t want = tsr::plan::gdn::use_fused(s.cfg.caps, sv) ? uint32_t(o.gs) : 0u;
-            // T = 1: the ring of state tiles is min(8, the heads of the record), at least 2, when its block fits the budget (SW-132)
-            const uint32_t Lw = sv / 16u, SLw = sv * Lw, tbw = 3u * ((hv + 15u) / 16u) + 2u * (hk + o.gs) * Lw, heads = ns * hv,
-                           ring = heads < 8u ? heads : 8u, rt1 = ring > 2u && ring * SLw + 2u * tbw <= tsr::plan::plan_limits_of(dc).budget ? ring : 2u;
-            CHECK(planned && kp.aux[3] == want && (want == 0u ? kp.aux[2] == 0u : kp.aux[2] == (T > 1u ? want : rt1)),
+            CHECK(planned && kp.aux[3] == want && (want == 0u ? kp.aux[2] == 0u : kp.aux[2] == (T > 1u ? want : 2u)),
                   "%s (%s): the plan has Gs %u and R %u, expected Gs %u", s.name, what, kp.aux[3], kp.aux[2], want);
         }
     }
@@ -572,7 +569,7 @@ suite suite_gdn_tok() {
     s.seed = 0x6D03;
     gdn_opts o;
     o.gs = 12;
-    gdn(s, 64, 4, 12, 1, 3, o, "T = 1, three sequences, H_v = 3 H_k (a ring of state tiles over the sequences)");
+    gdn(s, 64, 4, 12, 1, 3, o, "T = 1, three sequences, H_v = 3 H_k (two state tiles over the sequences)");
     o.gs = 1;
     gdn(s, 64, 1, 1, 1, 3, o, "T = 1, one head, three sequences (the next head is the next sequence's)");
     o.gs = 1;

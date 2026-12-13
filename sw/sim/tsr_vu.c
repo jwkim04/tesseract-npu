@@ -75,7 +75,6 @@
 #include "tsr_ref_vu.h"
 #include "tsr_ref_gdn.h"
 
-#include <stdlib.h>
 #include <string.h>
 
 // SW-80: latencies at P = 0 (the U200 image); every stage of the lane pipe adds 2 (VU_X).
@@ -680,30 +679,12 @@ static void ex_gdn(tsr_sim * sim, const uint32_t w[8]) {
 // Equal to the RTL within 2 cycles at the K4 lanes (2,914 for 128 x 128, 8 lanes), within 1.5 % at the U200 lanes
 // (1,898 against 1,917). Heads that follow each other with independent tiles overlap the next setup under the rows of
 // the previous head in the RTL (VU §7.12.8); that gain is not modeled, as for the other ops (VU §7.9).
-// TSR_SIM_GDN_OVERLAP=1 (off by default: it moves the simulated cycles of every Gated DeltaNet model): an op that starts when the VU
-// finishes a GDN op of another tile costs the rows only, (rows + 1) L(m) R (2,064 cycles for 128 x 128 at 8 lanes: the marginal cost of an
-// independent op directly behind a GDN op in the RTL bench, VU §7.12.8). An op after anything else, or after a gap, is the dependent figure.
 static uint64_t cyc_gdn(const tsr_sim * sim, const uint32_t w[8]) {
-    static int overlap = -1;
-    if (overlap < 0) {
-        const char * e = getenv("TSR_SIM_GDN_OVERLAP");
-        overlap = e != NULL && e[0] != '\0' && e[0] != '0';
-    }
     gdn_dec g;
     gdn_decode(w, &g);
     const uint64_t R = vu_rates_of(sim).front;
-    uint64_t c = (uint64_t)(g.rows + 1u) * lines_of(g.m) * R + ((uint64_t)g.rows * (23u - 2u * R) + 15u) / 16u +
-                 (9u * (uint64_t)g.m) / 2u + VU_GDN_BASE;
-    // the model's memory of the last GDN op (one simulator at a time: a second one starts from nothing)
-    static const tsr_sim * last_sim;
-    static uint64_t last_end;
-    static uint32_t last_d;
-    const uint64_t now = tsr_sim_now(sim);
-    if (last_sim != sim) { last_sim = sim; last_end = 0; }
-    if (overlap && last_end != 0u && now >= last_end && now - last_end <= 2u && last_d != g.d) c = (uint64_t)(g.rows + 1u) * lines_of(g.m) * R;
-    last_end = now + c;
-    last_d = g.d;
-    return c;
+    return (uint64_t)(g.rows + 1u) * lines_of(g.m) * R + ((uint64_t)g.rows * (23u - 2u * R) + 15u) / 16u +
+           (9u * (uint64_t)g.m) / 2u + VU_GDN_BASE;
 }
 
 // ---------------------------------------------------------------------------

@@ -1016,6 +1016,35 @@ static void test_moves_qwen4(int64_t T) {
     CHECK(tsr_pivot_check_order(orig, rep.graph, rep.node_order));
 }
 
+// PV-22 and PV-23 are limited to a recurrence whose g and beta come from one product (Qwen4): a Gated DeltaNet layer with a product each
+// (Qwen3.5, Qwen3.8) has no movable unit and no floating view, so its analysis and its node order do not depend on the rules. The Qwen4
+// layer, with the merged product, has both.
+static void test_gate_rule_limited(int64_t T) {
+    qwen_graph qg;
+    build_qwen(qg, 3, T);
+    tsr_pivot_graph pg;
+    CHECK(tsr_pivot_analyze(qg.g.gf, card_dev(), &pg));
+    for (size_t u = 0; u < pg.units.size(); ++u) CHECK(!pg.units[u].movable || pg.units[u].cls == TSR_PIVOT_BLOCK);
+    for (const qwen_gdn_nodes & n : qg.L) {
+        for (const ggml_tensor * t : { n.alpha, n.beta }) CHECK(!pg.units[(size_t) unit_of(pg, nodes_of(qg.g.gf), t)].movable);
+    }
+    CHECK(pg.floating.empty() && pg.pull_off.empty() && pg.pull_nodes.empty());
+    std::vector<uint32_t> id(pg.units.size());
+    for (size_t u = 0; u < id.size(); ++u) id[u] = (uint32_t) u;
+    std::vector<int> want;
+    for (uint32_t u : id) want.insert(want.end(), pg.unit_nodes[u].begin(), pg.unit_nodes[u].end());
+    CHECK(tsr_pivot_node_order(pg, id) == want);
+    // the same analysis with a merged gate product (Qwen4) has floating views and movable gate units
+    qwen4_graph q4;
+    build_qwen4(q4, 3, T);
+    tsr_pivot_graph pg4;
+    CHECK(tsr_pivot_analyze(q4.g.gf, card_dev(), &pg4));
+    CHECK(!pg4.floating.empty());
+    size_t movable = 0;
+    for (const auto & x : pg4.units) movable += x.movable && x.cls == TSR_PIVOT_GLUE ? 1 : 0;
+    CHECK(movable >= 2 * q4.L.size());
+}
+
 // The replay layer (SW-112, PV-17, PV-18): the gathers of the pending rows are one unit that stands for the replay record, movable,
 // behind the nodes that clear and move the state's cell and ahead of the recurrence; the search can put it under the streaming of a
 // product. Its cost is record A over n_pend tokens, or with snapshot slots (dev.gdn_snap) the copy of one state; the units, the
@@ -2347,9 +2376,35 @@ static void test_memo_hit_cost() {
     CHECK(best < 5000000);
 }
 
+// TSR_PIVOT_GATE=0 (the ctest ggml_tesseract_pivot_graph_gate0 sets it; the knob is read once): the Qwen4 layer's analysis is the one of a
+// layer with a product each: no movable gate unit and no floating view.
+static void test_gate_rule_off(int64_t T) {
+    qwen4_graph q4;
+    build_qwen4(q4, 3, T);
+    const std::vector<ggml_tensor *> orig = nodes_of(q4.g.gf);
+    tsr_pivot_graph pg;
+    CHECK(tsr_pivot_analyze(q4.g.gf, card_dev(), &pg));
+    CHECK(pg.floating.empty() && pg.pull_off.empty() && pg.pull_nodes.empty());
+    for (const auto & x : pg.units) CHECK(!(x.movable && x.cls == TSR_PIVOT_GLUE));
+    tsr_pivot_report rep;
+    tsr_pivot_optimize(q4.g.gf, card_dev(), tsr_pivot_params(), &rep);
+    CHECK(rep.ran && !rep.refused);
+    CHECK(tsr_pivot_check_order(orig, rep.graph, rep.node_order));
+}
+
 int main(int argc, char ** argv) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-v") == 0) g_verbose = true;
+        if (strcmp(argv[i], "gate0") == 0) {
+            test_gate_rule_off(1);
+            test_gate_rule_off(2);
+            if (g_fail != 0) {
+                fprintf(stderr, "test-tsr-pivot-graph gate0: %d check(s) failed\n", g_fail);
+                return 1;
+            }
+            printf("test-tsr-pivot-graph gate0: ok\n");
+            return 0;
+        }
     }
     test_unit_shapes();
     test_ple_group();
@@ -2361,6 +2416,8 @@ int main(int argc, char ** argv) {
     test_moves_qwen(64);
     test_moves_qwen4(1);
     test_moves_qwen4(2);
+    test_gate_rule_limited(1);
+    test_gate_rule_limited(4);
     test_qsa_layer(1);
     test_qsa_layer(4);
     test_hc_mix_unit();

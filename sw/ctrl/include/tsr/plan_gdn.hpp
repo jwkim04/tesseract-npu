@@ -42,8 +42,8 @@
 // group of Gs heads load together, one token block per (sequence, token) step, Lg = ceil(H_v / 16): g, beta and alpha
 // (Lg lines each), the k and q rows of the H_k key heads (L lines each), the v and o rows of the group's heads (L
 // lines each): tok_lines = 3 Lg + 2 (H_k + Gs) L. Two token blocks alternate. The state tiles are R tiles of S_v L
-// lines. With T = 1 R = min(8, the heads of the record) (at least 2; 2 when the ring does not fit the budget) and Gs = H_v
-// (one group per sequence): the heads of the sequences, in order, use the tiles in turn. With T > 1 R = Gs, one tile per head of a group, which stay in the SPM for all T tokens (tokens
+// lines. With T = 1 R = 2 and Gs = H_v (one group per sequence): the heads of the sequences, in order, use the two
+// tiles in turn. With T > 1 R = Gs, one tile per head of a group, which stay in the SPM for all T tokens (tokens
 // outer, heads inner); Gs is the largest value at most H_v whose block fits the budget. The block is
 // R S_v L + 2 tok_lines(Gs) lines: the whole budget may be used (the record's ring block is released when its last
 // ST is done). A fused record whose block does not fit (T = 1 with Gs = H_v; T > 1 not even with Gs = 1) takes the
@@ -80,7 +80,6 @@ constexpr bool use_fused(uint32_t caps, uint32_t s_v) {
 // The token block pipeline of the fused path: lines of one token block of a group of gs heads (Lg lines of g, beta
 // and alpha each; the k and q rows of hk key heads, the v and o rows of gs heads, L lines per row).
 constexpr uint32_t TOK_BLOCKS = 2u;
-constexpr uint32_t RING_TILES = 8u;            // the state tiles of a one-token record (the firmware's batch of heads is 4)
 constexpr uint32_t tok_lines(uint32_t Lg, uint32_t hk, uint32_t gs, uint32_t L) { return 3u * Lg + 2u * (hk + gs) * L; }
 
 }  // namespace gdn
@@ -173,17 +172,7 @@ TSR_PLAN_HOT constexpr bool plan_gated_delta_net(const uint32_t * a, uint32_t n_
             if (gs > hv) gs = hv;
             R = gs;
         }
-        const uint32_t tb = plan::gdn::tok_lines(Lg, hk, gs, L);
-        uint32_t blk = R * SL + 2u * tb;
-        if (T == 1u) {
-            // The ring of the state tiles: up to RING_TILES, as many as there are heads in the record, when that block fits the budget
-            // (else the two tiles of the plain pipeline)
-            const uint32_t heads = ns * hv, ring = heads < plan::gdn::RING_TILES ? heads : plan::gdn::RING_TILES;
-            if (ring > R && ring * SL + 2u * tb <= l.budget) {
-                R = ring;
-                blk = R * SL + 2u * tb;
-            }
-        }
+        const uint32_t tb = plan::gdn::tok_lines(Lg, hk, gs, L), blk = R * SL + 2u * tb;
         if (gs != 0u && blk <= l.budget) {
             out->status = opl::RET_OK;
             out->scratch_lines = blk;
@@ -238,12 +227,12 @@ constexpr kind_plan probe(uint32_t caps, uint32_t budget, uint32_t sv, uint32_t 
 constexpr uint32_t FUSED = CAPS_VU | CAPS_ATT | CAPS_GDN, COMPOSED = CAPS_VU | CAPS_ATT;
 }  // namespace gdn_check
 }  // namespace plan
-// The 27B (S_v 128, H_k 16, H_v 48) on the U200 budget: a decode token is one group of 48 heads over a ring of eight state tiles, a
+// The 27B (S_v 128, H_k 16, H_v 48) on the U200 budget: a decode token is one group of 48 heads over two state tiles, a
 // batch keeps the 48 tiles; the token block is 3 · 3 + 2 (16 + 48) 8 lines.
-static_assert(plan::gdn_check::probe(plan::gdn_check::FUSED, 60144u, 128u, 16u, 48u, 1u, 1u).aux[2] == 8u &&
+static_assert(plan::gdn_check::probe(plan::gdn_check::FUSED, 60144u, 128u, 16u, 48u, 1u, 1u).aux[2] == 2u &&
                   plan::gdn_check::probe(plan::gdn_check::FUSED, 60144u, 128u, 16u, 48u, 1u, 1u).aux[3] == 48u &&
                   plan::gdn_check::probe(plan::gdn_check::FUSED, 60144u, 128u, 16u, 48u, 1u, 1u).aux[1] == 9u + 1024u &&
-                  plan::gdn_check::probe(plan::gdn_check::FUSED, 60144u, 128u, 16u, 48u, 1u, 1u).scratch_lines == 8u * 1024u + 2u * 1033u &&
+                  plan::gdn_check::probe(plan::gdn_check::FUSED, 60144u, 128u, 16u, 48u, 1u, 1u).scratch_lines == 2u * 1024u + 2u * 1033u &&
                   plan::gdn_check::probe(plan::gdn_check::FUSED, 60144u, 128u, 16u, 48u, 78u, 1u).aux[2] == 48u &&
                   plan::gdn_check::probe(plan::gdn_check::FUSED, 60144u, 128u, 16u, 48u, 78u, 1u).aux[3] == 48u &&
                   plan::gdn_check::probe(plan::gdn_check::FUSED, 60144u, 128u, 16u, 48u, 78u, 1u).scratch_lines == 48u * 1024u + 2u * 1033u,
@@ -265,11 +254,5 @@ static_assert(plan::gdn_check::probe(plan::gdn_check::FUSED, 9300u, 128u, 16u, 4
                   plan::gdn_check::probe(plan::gdn_check::FUSED, 3376u, 128u, 2u, 4u, 1u, 1u).aux[2] == 2u &&
                   plan::gdn_check::probe(plan::gdn_check::FUSED, 3376u, 128u, 16u, 48u, 1u, 1u).status == opl::RET_SCRATCH,
               "plan_gdn.hpp: groups on a small budget, the head by head pipeline when the block does not fit");
-
-// The ring of a one-token record is eight tiles, or the heads of the record when it has fewer (at least two).
-static_assert(plan::gdn_check::probe(plan::gdn_check::FUSED, 60144u, 128u, 2u, 4u, 1u, 1u).aux[2] == 4u &&
-                  plan::gdn_check::probe(plan::gdn_check::FUSED, 60144u, 128u, 2u, 4u, 1u, 3u).aux[2] == 8u &&
-                  plan::gdn_check::probe(plan::gdn_check::FUSED, 60144u, 128u, 1u, 1u, 1u, 1u).aux[2] == 2u,
-              "plan_gdn.hpp: the ring of state tiles of a one-token record");
 
 }  // namespace tsr

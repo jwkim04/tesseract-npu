@@ -62,9 +62,6 @@ the rest, and the weight phase is `max_c ceil(rows_c / 2) * ROW_BEATS`. `TSR_SIM
 channel delivers at most `r` weight beats per cycle, so its weight phase is at least `beats_c / r` (unset: unbounded,
 which is the ideal memory of the first formula). Attention ops and `T > T_MAX / 2` keep one stream. Results never depend
 on any of it. `TSR_SIM_CARD=k4dual` (`sw/transport`) is the card configuration with the dual weight stream.
-`TSR_SIM_GDN_OVERLAP=1` lets a `GDN` op that starts when the VU finishes a `GDN` op of another tile cost its rows only,
-`(rows + 1) L(m) R` cycles (2,064 for 128 x 128 at 8 lanes, the marginal cost of an independent op behind a `GDN` op in
-the RTL bench), in place of the dependent figure (unset: the dependent figure for every op; results do not change).
 
 ## QACT cycle model and the scale pipeline
 

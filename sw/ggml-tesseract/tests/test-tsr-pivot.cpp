@@ -350,6 +350,35 @@ void test_movable_glue_sunk() {
     expect_order("a gate chain that reads B stays behind it", u, {0, 1, 3, 2, 4, 5, 6});
 }
 
+// PV-22: the small product reads a glue unit that is part of the moved set (the norm or the mix in front of the beta / alpha product). The
+// second candidate would put the products of the moved set first, so the product ahead of the glue it reads: that candidate is refused,
+// and the result is a valid order for every cost setting (the first version returned an order that put the product in front of its pred).
+void test_movable_glue_sunk_reads_glue() {
+    int n_cases = 0;
+    for (int64_t pre : { 100, 500, 1000, 2000, 4000, 8000 })
+        for (int64_t big : { 10000, 40000, 80000 })
+            for (int64_t h : { 500, 2000, 4000, 8000 }) {
+                units_t u;
+                u.push_back(glue(1500, {}));          // 0 n
+                u.push_back(mm(big, {0}));            // 1 B: the big product
+                u.push_back(glue(3000, {1}));         // 2 c: the glue of the convolution
+                u.push_back(glue(pre, {0}));          // 3 pre: a glue unit that the small product reads
+                u.push_back(mm(800, {3}));            // 4 ba: the small product
+                u.push_back(glue(h, {4}));            // 5 h1
+                u.push_back(glue(h, {5}));            // 6 h2: movable
+                u.push_back(block(9000, {2, 6}));     // 7 g
+                u[6].movable = true;
+                const tsr_pivot_result r = tsr_pivot_run(u, tsr_pivot_params());
+                std::string why;
+                const bool ok = tsr_pivot_valid(u, r.order, &why);
+                if (!ok) fprintf(stderr, "pre %lld big %lld h %lld: invalid order: %s\n", (long long) pre, (long long) big, (long long) h, why.c_str());
+                CHECK(ok);
+                CHECK(tsr_pivot_eval(u, r.order) <= tsr_pivot_eval(u, identity(8)));
+                ++n_cases;
+            }
+    CHECK(n_cases == 72);
+}
+
 void test_nothing() {
     // a dependent chain: every unit reads the one before
     units_t u;
@@ -627,6 +656,7 @@ int main() {
     test_block();
     test_movable();
     test_movable_glue_sunk();
+    test_movable_glue_sunk_reads_glue();
     test_siblings();
     test_later_window();
     test_nothing();

@@ -154,12 +154,21 @@ private:
 // PV-22: the moved set A of a movable glue unit (the unit and its ancestors), when it holds matrix products and glue, and the unit B[0]
 // that it passes has MVM work: the second candidate puts the products of A first, then B[0], then the glue of A, then the rest of B. The
 // glue then runs under the stream of B[0], and the products of A (small ones, the beta / alpha product) have gone through the MVM unit
-// before it. The units of A keep their relative order inside each part, and no unit of B is a pred of a unit of A, so the order is valid.
+// before it. The units of A keep their relative order inside each part. No unit of B is a pred of a unit of A, and B[0] precedes every unit
+// of A in the order, so B[0] reads none of them. A product of A that reads a glue unit of A would come in front of it: the candidate is
+// refused then. If a product reads a glue unit through other products, the last of them reads it directly, so the direct preds are enough.
 bool sunk_split(const std::vector<uint32_t> & A, const std::vector<uint32_t> & B, const std::vector<tsr_pivot_unit> & units) {
     if (B.empty() || !has_mvm(units[B[0]])) return false;
     bool mvm = false, glue = false;
     for (uint32_t a : A) (has_mvm(units[a]) ? mvm : glue) = true;
-    return mvm && glue;
+    if (!mvm || !glue) return false;
+    for (uint32_t a : A) {
+        if (!has_mvm(units[a])) continue;
+        for (uint32_t p : units[a].preds)
+            for (uint32_t q : A)
+                if (q == p && !has_mvm(units[q])) return false;
+    }
+    return true;
 }
 
 void sunk_order(const std::vector<uint32_t> & A, const std::vector<uint32_t> & B, const std::vector<tsr_pivot_unit> & units,

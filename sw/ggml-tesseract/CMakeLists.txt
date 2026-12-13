@@ -60,6 +60,9 @@ if (TARGET ggml-base)
     target_compile_options(test-tsr-pivot-graph PRIVATE ${TSR_FP_FLAGS} -Wall -Wextra)
     set_target_properties(test-tsr-pivot-graph PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
     add_test(NAME ggml_tesseract_pivot_graph COMMAND test-tsr-pivot-graph)
+    # TSR_PIVOT_GATE=0: the gate rules of a Gated DeltaNet layer with a merged beta / alpha product (PV-22, PV-23) are off
+    add_test(NAME ggml_tesseract_pivot_graph_gate0 COMMAND test-tsr-pivot-graph gate0)
+    set_tests_properties(ggml_tesseract_pivot_graph_gate0 PROPERTIES ENVIRONMENT "TSR_PIVOT_GATE=0")
 endif()
 
 # The meaning of the replay node (SW-112): ggml_gated_delta_net_ext on the CPU backend against the plain recurrence run over the pending
@@ -299,6 +302,17 @@ if (TARGET ggml AND TARGET ggml-tesseract)
     set_tests_properties(ggml_tesseract_qwen4_repeat PROPERTIES ENVIRONMENT "TSR_SIM_RACE=fatal")
     add_test(NAME ggml_tesseract_qwen4_conv COMMAND test-tsr-qwen4 conv)
     set_tests_properties(ggml_tesseract_qwen4_conv PROPERTIES TIMEOUT 600 ENVIRONMENT "TSR_SIM_RACE=fatal")
+    # SW-130: the merged qkvz weight of a Gated DeltaNet layer, stored in two blocks of rows (the debug log says so; the default and TSR_QKVZ_SPLIT=2),
+    # is read back as the bytes that went in, and so is the whole weight with TSR_QKVZ_SPLIT=0
+    # (the z block of the test is small: TSR_QKVZ_SPLIT_MIN_KIB=0 splits it; by default a small z block stays whole)
+    add_test(NAME ggml_tesseract_qwen4_qkvz
+             COMMAND sh -c "TSR_DEBUG=1 $<TARGET_FILE:test-tsr-qwen4> qkvz > qkvz.log 2>&1; rc=$?; cat qkvz.log; test $rc -eq 0 && grep -q 'in blocks of 512 and 256 rows' qkvz.log")
+    set_tests_properties(ggml_tesseract_qwen4_qkvz PROPERTIES TIMEOUT 600 ENVIRONMENT "TSR_QKVZ_SPLIT_MIN_KIB=0;TSR_SIM_RACE=fatal")
+    add_test(NAME ggml_tesseract_qwen4_qkvz_whole COMMAND test-tsr-qwen4 qkvz)
+    set_tests_properties(ggml_tesseract_qwen4_qkvz_whole PROPERTIES TIMEOUT 600 ENVIRONMENT "TSR_QKVZ_SPLIT=0;TSR_QKVZ_SPLIT_MIN_KIB=0;TSR_SIM_RACE=fatal")
+    add_test(NAME ggml_tesseract_qwen4_qkvz_small
+             COMMAND sh -c "TSR_DEBUG=1 $<TARGET_FILE:test-tsr-qwen4> qkvz > qkvz_small.log 2>&1; rc=$?; cat qkvz_small.log; test $rc -eq 0 && ! grep -q 'in blocks of' qkvz_small.log")
+    set_tests_properties(ggml_tesseract_qwen4_qkvz_small PROPERTIES TIMEOUT 600 ENVIRONMENT "TSR_SIM_RACE=fatal")
     add_test(NAME ggml_tesseract_qwen4_ple COMMAND test-tsr-qwen4 ple)
     set_tests_properties(ggml_tesseract_qwen4_ple PROPERTIES TIMEOUT 600 ENVIRONMENT "TSR_SIM_RACE=fatal")
     add_test(NAME ggml_tesseract_qwen4_ple_tmax4 COMMAND test-tsr-qwen4 ple)

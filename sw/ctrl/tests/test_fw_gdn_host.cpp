@@ -4,7 +4,7 @@
 //
 //   1. the plans (tsr/plan_gdn.hpp): the pipeline and its Gs, R and block on a grid of limits against a recomputation,
 //      a device without CAPS_GDN and S_v 16 / 32 plan as before, every record that planned still plans;
-//   2. the exact push sequence of a small record with one token (a ring of state tiles) and of a small record with two tokens
+//   2. the exact push sequence of a small record with one token (two state tiles) and of a small record with two tokens
 //      (resident state tiles): the ops, their dependencies, their order and the SPM lines and DRAM beats they name;
 //   3. random records through the kernel (ASan + UBSan, the race detector fatal): every head and token runs one GDN op,
 //      every state is loaded once and stored once, the result rows are stored once, a tile is loaded again only after
@@ -83,11 +83,7 @@ want_t model(const rec_t & r, uint32_t budget, uint32_t caps) {
     auto tbl = [&](uint32_t gs) { return uint32_t(3ull * Lg + 2ull * (uint64_t(r.hk) + gs) * L); };
     auto blk = [&](uint32_t R, uint32_t gs) { return uint64_t(R) * SL + 2ull * tbl(gs); };
     if (r.T == 1u) {
-        if (blk(2u, r.hv) <= budget) {
-            // the ring of state tiles: min(8, the heads of the record) when its block fits (SW-132), else the two tiles
-            const uint32_t heads = r.ns * r.hv, ring = heads < 8u ? heads : 8u, R = ring > 2u && blk(ring, r.hv) <= budget ? ring : 2u;
-            w = {true, R, r.hv, uint32_t(blk(R, r.hv)), tbl(r.hv)};
-        }
+        if (blk(2u, r.hv) <= budget) w = {true, 2u, r.hv, uint32_t(blk(2u, r.hv)), tbl(r.hv)};
     } else {
         uint32_t gs = 0;
         for (uint32_t c = 1; c <= r.hv; ++c)
@@ -139,8 +135,8 @@ void test_plans() {
         const pl::plan_limits l = limits(65536u, CAPS_F);
         tsr::kind_plan k{};
         const std::vector<uint32_t> a27 = make_record({128u, 16u, 48u, 1u, 1u});
-        CHECK(tsr::plan_gated_delta_net(a27.data(), g::NARGS, l, &k) && k.aux[2] == 8u && k.aux[3] == 48u && k.aux[1] == 3u * 3u + 2u * 64u * 8u &&
-                  k.scratch_lines == 8u * 1024u + 2u * k.aux[1],
+        CHECK(tsr::plan_gated_delta_net(a27.data(), g::NARGS, l, &k) && k.aux[2] == 2u && k.aux[3] == 48u && k.aux[1] == 3u * 3u + 2u * 64u * 8u &&
+                  k.scratch_lines == 2u * 1024u + 2u * k.aux[1],
               "27B decode: R %u Gs %u block %u", k.aux[2], k.aux[3], k.scratch_lines);
         const std::vector<uint32_t> p27 = make_record({128u, 16u, 48u, 78u, 1u});
         CHECK(tsr::plan_gated_delta_net(p27.data(), g::NARGS, l, &k) && k.aux[2] == 48u && k.aux[3] == 48u &&
@@ -296,88 +292,55 @@ struct seq_t {
     void st(int ch, long beat, long spm, long lines, int d0 = -1, int d1 = -1) { v.push_back({'S', d0, d1, {ch, beat, spm, lines}}); }
     void vop(long func, long m, long rows, long d, long a, int d0 = -1) { v.push_back({'V', d0, -1, {func, m, rows, d, a}}); }
     void sop(long sub, long sd, long val, int d0 = -1) { v.push_back({'P', d0, -1, {sub, sd, val}}); }
-    void gdn(long d, long k, long q, long vv, long o, int d0 = -1, int d1 = -1, long sa = 15, long sb = 14) {
-        v.push_back({'G', d0, d1, {sa, sb, d, d, k, q, vv, o, 64, 64}});
+    void gdn(long d, long k, long q, long vv, long o, int d0 = -1, int d1 = -1) {
+        v.push_back({'G', d0, d1, {15, 14, d, d, k, q, vv, o, 64, 64}});
     }
     int next() const { return int(v.size()); }
 };
 constexpr long S_ALPHA = 15, S_BETA = 14, S_SCALE = 13;
 
-// S_v 64 (L = 4, a state tile of 256 lines), H_k 2, H_v 4 (Lg 1), one sequence, dense rows. T = 1: a ring of four state tiles (the heads
-// of the record: lines 0, 256, 512 and 768), then two token blocks of 3 + 2 (2 + 4) 4 = 51 lines at 1024 and 1075; the first has g 1024,
-// beta 1025, alpha 1026, k 1027, q 1035, v 1043, o 1059. The alpha and the beta of head 0 go into s0 and s1 and its GDN op runs; those of
-// heads 1 .. 3 go into s0 .. s5, then their three GDN ops run back to back (SW-132).
+// S_v 64 (L = 4, a state tile of 256 lines), H_k 2, H_v 4 (Lg 1), one sequence, dense rows. T = 1: two state tiles
+// (lines 0 and 256), then two token blocks of 3 + 2 (2 + 4) 4 = 51 lines at 512 and 563; the first has g 512,
+// beta 513, alpha 514, k 515, q 523, v 531, o 547.
 void test_sequence_t1() {
     const rec_t r{64u, 2u, 4u, 1u, 1u};
     run_out o;
     run_record(r, 4u << 20, &o);
-    CHECK(o.ret == 0u && o.err == 0u && o.R == 4u && o.gs == 4u, "T = 1: ret 0x%x, error %u, R %u, Gs %u", o.ret, o.err, o.R, o.gs);
+    CHECK(o.ret == 0u && o.err == 0u && o.R == 2u && o.gs == 4u, "T = 1: ret 0x%x, error %u, R %u, Gs %u", o.ret, o.err, o.R, o.gs);
     seq_t s;
     s.sop(tsr::SOP_SUB_MOVI, S_SCALE, SCALE_BITS);                               // 0 the scale
-    s.ld(3, G_BEAT, 1024, 1);                                                     // 1 g
-    s.ld(0, BETA_BEAT, 1025, 1);                                                  // 2 beta
-    s.ld(1, K_BEAT, 1027, 8);                                                     // 3 k rows (both key heads)
-    s.ld(0, Q_BEAT, 1035, 8);                                                     // 4 q rows
-    s.ld(2, V_BEAT, 1043, 16);                                                    // 5 v rows (the four heads)
-    for (int h = 0; h < 4; ++h) s.ld(3, SIN_BEAT + 256 * h, 256 * h, 256);        // 6 .. 9 the states of the four heads, one tile each
-    s.vop(tsr::VOP_FUNC_EXP, 4, 1, 1026, 1024, 1);                                // 10 alpha = exp(g)
-    const long kq[4] = {0, 4, 0, 4};                                              // the key head of value head h is h mod 2
-    // the first batch is head 0 alone (s0, s1), the second heads 1 .. 3 (s0 .. s5): 11 .. 28 are SOP.LDS and GDN ops and the states' STs
-    s.sop(tsr::SOP_SUB_LDS, 0, 16 * 1026 + 0);                                    // 11
-    s.sop(tsr::SOP_SUB_LDS, 1, 16 * 1025 + 0, 2);                                 // 12
-    s.gdn(0, 1027, 1035, 1043, 1059, 6, -1, 0, 1);                                // 13
-    s.st(2, SOUT_BEAT, 0, 256, 13);                                               // 14 the tile is not loaded again: no head follows
-    for (int h = 1; h < 4; ++h) {                                                 // 15 .. 20
-        s.sop(tsr::SOP_SUB_LDS, 2 * (h - 1), 16 * 1026 + h);
-        s.sop(tsr::SOP_SUB_LDS, 2 * (h - 1) + 1, 16 * 1025 + h);
-    }
-    for (int h = 1; h < 4; ++h) {                                                 // 21 .. 26
-        s.gdn(256 * h, 1027 + kq[h], 1035 + kq[h], 1043 + 4 * h, 1059 + 4 * h, 6 + h, -1, 2 * (h - 1), 2 * (h - 1) + 1);
-        s.st(2, SOUT_BEAT + 256 * h, 256 * h, 256, s.next() - 1);
-    }
-    s.vop(tsr::VOP_FUNC_MULC, 256, 1, 1059, 1059, -1);                            // 27 the scale over the four rows of o
-    s.st(1, DST_BEAT, 1059, 16, 27);                                              // 28 the result rows of the token
+    s.ld(3, G_BEAT, 512, 1);                                                      // 1 g
+    s.ld(0, BETA_BEAT, 513, 1);                                                   // 2 beta
+    s.ld(1, K_BEAT, 515, 8);                                                      // 3 k rows (both key heads)
+    s.ld(0, Q_BEAT, 523, 8);                                                      // 4 q rows
+    s.ld(2, V_BEAT, 531, 16);                                                     // 5 v rows (the four heads)
+    s.ld(3, SIN_BEAT, 0, 256);                                                    // 6 state of head 0
+    s.ld(3, SIN_BEAT + 256, 256, 256);                                            // 7 state of head 1
+    s.vop(tsr::VOP_FUNC_EXP, 4, 1, 514, 512, 1);                                  // 8 alpha = exp(g)
+    s.sop(tsr::SOP_SUB_LDS, S_ALPHA, 16 * 514 + 0);                               // 9 head 0
+    s.sop(tsr::SOP_SUB_LDS, S_BETA, 16 * 513 + 0, 2);                             // 10
+    s.gdn(0, 515, 523, 531, 547, 6);                                              // 11 after the state LD (which follows the rows)
+    s.st(2, SOUT_BEAT, 0, 256, 11);                                               // 12 the state
+    s.ld(3, SIN_BEAT + 512, 0, 256);                                              // 13 state of head 2, into the tile just stored
+    s.sop(tsr::SOP_SUB_LDS, S_ALPHA, 16 * 514 + 1);                               // 14 head 1
+    s.sop(tsr::SOP_SUB_LDS, S_BETA, 16 * 513 + 1);                                // 15
+    s.gdn(256, 519, 527, 535, 551, 7);                                            // 16 k and q row 1, v and o row 1
+    s.st(2, SOUT_BEAT + 256, 256, 256, 16);                                       // 17
+    s.ld(3, SIN_BEAT + 768, 256, 256);                                            // 18 state of head 3
+    s.sop(tsr::SOP_SUB_LDS, S_ALPHA, 16 * 514 + 2);                               // 19 head 2
+    s.sop(tsr::SOP_SUB_LDS, S_BETA, 16 * 513 + 2);                                // 20
+    s.gdn(0, 515, 523, 539, 555, 13);                                             // 21 k and q row 0 again (2 key heads for 4 value heads)
+    s.st(2, SOUT_BEAT + 512, 0, 256, 21);                                         // 22
+    s.sop(tsr::SOP_SUB_LDS, S_ALPHA, 16 * 514 + 3);                               // 23 head 3
+    s.sop(tsr::SOP_SUB_LDS, S_BETA, 16 * 513 + 3);                                // 24
+    s.gdn(256, 519, 527, 543, 559, 18);                                           // 25
+    s.st(2, SOUT_BEAT + 768, 256, 256, 25);                                       // 26
+    s.vop(tsr::VOP_FUNC_MULC, 256, 1, 547, 547, -1);                              // 27 the scale over the four rows of o
+    s.st(1, DST_BEAT, 547, 16, 27);                                               // 28 the result rows of the token
     check_sequence("T = 1, four heads", o, s.v);
     CHECK(!o.pushes.empty() && o.ret_ticket == o.pushes.back().ticket && opchar(o.pushes.back().w[0]) == 'S',
           "T = 1: the returned ticket is the last ST's");
     printf("  push sequence of a record of four heads and one token: %zu pushes\n", o.pushes.size());
-}
-
-// Ten heads, one token: a ring of eight tiles; batches of one head, four, four and one. The ring: the state of head x + 8 loads into the tile of head x
-// after its ST; the registers of a batch are s0 .. s7 (head i of a batch: s(2 i), s(2 i + 1); s13 is the scale).
-void test_sequence_ring() {
-    const rec_t r{64u, 2u, 10u, 1u, 1u};
-    run_out o;
-    run_record(r, 4u << 20, &o);
-    CHECK(o.ret == 0u && o.err == 0u && o.R == 8u && o.gs == 10u, "ring: ret 0x%x, error %u, R %u, Gs %u", o.ret, o.err, o.R, o.gs);
-    // the batches have one, four, four and one heads: every batch's registers start at s0
-    std::vector<std::pair<long, long>> gdn_regs;      // (sa, sb) of the GDN ops in push order
-    std::vector<long> lds_regs;                       // the destination registers of the SOP.LDS in push order
-    for (const pev & p : o.pushes) {
-        if ((p.w[0] & 0xFFu) == tsr::OP_GDN) gdn_regs.push_back({long((p.w[0] >> 16) & 0xFu), long((p.w[0] >> 20) & 0xFu)});
-        if ((p.w[0] & 0xFFu) == tsr::OP_SOP && ((p.w[0] >> 8) & 0xFu) == tsr::SOP_SUB_LDS) lds_regs.push_back(long(p.w[1] & 0xFu));
-    }
-    const long want_regs[8] = {0, 1, 2, 3, 4, 5, 6, 7};
-    CHECK(gdn_regs.size() == 10u && lds_regs.size() == 20u, "ring: %zu GDN ops, %zu SOP.LDS", gdn_regs.size(), lds_regs.size());
-    for (size_t h = 0; h < gdn_regs.size() && h < 10u; ++h) {
-        const size_t i = h == 0u ? 0u : h < 5u ? h - 1u : h < 9u ? h - 5u : 0u;
-        CHECK(gdn_regs[h].first == want_regs[2 * i] && gdn_regs[h].second == want_regs[2 * i + 1], "ring: head %zu uses s%ld and s%ld", h,
-              gdn_regs[h].first, gdn_regs[h].second);
-    }
-    // the SOP.LDS of a batch come before its GDN ops, and no SOP.LDS between two GDN ops of a batch
-    std::vector<char> kinds;
-    for (const pev & p : o.pushes) {
-        if ((p.w[0] & 0xFFu) == tsr::OP_GDN) kinds.push_back('G');
-        if ((p.w[0] & 0xFFu) == tsr::OP_SOP && ((p.w[0] >> 8) & 0xFu) == tsr::SOP_SUB_LDS) kinds.push_back('P');
-    }
-    const std::string want_kinds = std::string(2, 'P') + 'G' + std::string(8, 'P') + std::string(4, 'G') + std::string(8, 'P') + std::string(4, 'G') + std::string(2, 'P') + 'G';
-    CHECK(std::string(kinds.begin(), kinds.end()) == want_kinds, "ring: the order of SOP.LDS and GDN ops is %s", std::string(kinds.begin(), kinds.end()).c_str());
-    // the state of head x + 8 loads into the tile of head x (tile x mod 8, in lines of 256) after its ST
-    std::map<long, long> tile_of;                     // state beat -> SPM line
-    for (const pev & p : o.pushes) {
-        if ((p.w[0] & 0xFFu) == tsr::OP_LD && ((p.w[0] >> tsr::LD_CH_LSB) & 0xFu) == 3u && p.w[2] >= SIN_BEAT) tile_of[long(p.w[2] - SIN_BEAT) / 256] = long(p.w[1]) - long(o.ring_line);
-    }
-    for (long x = 0; x < 10; ++x) CHECK(tile_of.count(x) != 0 && tile_of[x] == 256 * (x % 8), "ring: head %ld in tile line %ld", x, tile_of[x]);
 }
 
 // The same shape with T = 2: four resident state tiles (lines 0, 256, 512, 768), then two token blocks of 51 lines at
@@ -402,34 +365,39 @@ void test_sequence_t2() {
     s.ld(0, Q_BEAT + 8, 1086, 8);                                                 // 11
     s.ld(2, V_BEAT + 16, 1094, 16);                                               // 12
     s.vop(tsr::VOP_FUNC_EXP, 4, 1, 1026, 1024, 1);                                // 13 alpha of step 0
-    s.sop(tsr::SOP_SUB_LDS, 0, 16 * 1026 + 0);                                    // 14 head 0 alone: its alpha and beta into s0 and s1
-    s.sop(tsr::SOP_SUB_LDS, 1, 16 * 1025 + 0, 2);                                 // 15
-    s.gdn(0, 1027, 1035, 1043, 1059, 6, -1, 0, 1);                                // 16
+    s.sop(tsr::SOP_SUB_LDS, S_ALPHA, 16 * 1026 + 0);                              // 14 head 0
+    s.sop(tsr::SOP_SUB_LDS, S_BETA, 16 * 1025 + 0, 2);                            // 15
+    s.gdn(0, 1027, 1035, 1043, 1059, 6);                                          // 16
     s.ld(3, SIN_BEAT + 512, 512, 256);                                            // 17 state of head 2 (head 0 + 2, in its own tile)
-    for (int h = 1; h < 4; ++h) {                                                 // 18 .. 23 heads 1 .. 3 into s0 .. s5
-        s.sop(tsr::SOP_SUB_LDS, 2 * (h - 1), 16 * 1026 + h);
-        s.sop(tsr::SOP_SUB_LDS, 2 * (h - 1) + 1, 16 * 1025 + h);
-    }
-    s.gdn(256, 1031, 1039, 1047, 1063, 7, -1, 0, 1);                              // 24
-    s.ld(3, SIN_BEAT + 768, 768, 256);                                            // 25 state of head 3
-    s.gdn(512, 1027, 1035, 1051, 1067, 17, -1, 2, 3);                             // 26
-    s.gdn(768, 1031, 1039, 1055, 1071, 25, -1, 4, 5);                             // 27
+    s.sop(tsr::SOP_SUB_LDS, S_ALPHA, 16 * 1026 + 1);                              // 18 head 1
+    s.sop(tsr::SOP_SUB_LDS, S_BETA, 16 * 1025 + 1);                               // 19
+    s.gdn(256, 1031, 1039, 1047, 1063, 7);                                        // 20
+    s.ld(3, SIN_BEAT + 768, 768, 256);                                            // 21 state of head 3
+    s.sop(tsr::SOP_SUB_LDS, S_ALPHA, 16 * 1026 + 2);                              // 22 head 2
+    s.sop(tsr::SOP_SUB_LDS, S_BETA, 16 * 1025 + 2);                               // 23
+    s.gdn(512, 1027, 1035, 1051, 1067, 17);                                       // 24
+    s.sop(tsr::SOP_SUB_LDS, S_ALPHA, 16 * 1026 + 3);                              // 25 head 3
+    s.sop(tsr::SOP_SUB_LDS, S_BETA, 16 * 1025 + 3);                               // 26
+    s.gdn(768, 1031, 1039, 1055, 1071, 21);                                       // 27
     s.vop(tsr::VOP_FUNC_MULC, 256, 1, 1059, 1059);                                // 28
     s.st(1, DST_BEAT, 1059, 16, 28);                                              // 29 result rows of token 0
     s.vop(tsr::VOP_FUNC_EXP, 4, 1, 1077, 1075, 8);                                // 30 alpha of step 1
-    s.sop(tsr::SOP_SUB_LDS, 0, 16 * 1077 + 0);                                    // 31 head 0 alone
-    s.sop(tsr::SOP_SUB_LDS, 1, 16 * 1076 + 0, 9);                                 // 32
-    s.gdn(0, 1078, 1086, 1094, 1110, 12, -1, 0, 1);                               // 33 the last LD of the block's rows
+    s.sop(tsr::SOP_SUB_LDS, S_ALPHA, 16 * 1077 + 0);                              // 31 head 0
+    s.sop(tsr::SOP_SUB_LDS, S_BETA, 16 * 1076 + 0, 9);                            // 32
+    s.gdn(0, 1078, 1086, 1094, 1110, 12);                                         // 33 the last LD of the block's rows
     s.st(2, SOUT_BEAT, 0, 256, 33);                                               // 34 the state: the last token
-    for (int h = 1; h < 4; ++h) {                                                 // 35 .. 40
-        s.sop(tsr::SOP_SUB_LDS, 2 * (h - 1), 16 * 1077 + h);
-        s.sop(tsr::SOP_SUB_LDS, 2 * (h - 1) + 1, 16 * 1076 + h);
-    }
-    const long k1[4] = {1078, 1082, 1078, 1082};
-    for (int h = 1; h < 4; ++h) {                                                 // 41 .. 46 no dependency: the first head's covers it
-        s.gdn(256 * h, k1[h], k1[h] + 8, 1094 + 4 * h, 1110 + 4 * h, -1, -1, 2 * (h - 1), 2 * (h - 1) + 1);
-        s.st(2, SOUT_BEAT + 256 * h, 256 * h, 256, s.next() - 1);
-    }
+    s.sop(tsr::SOP_SUB_LDS, S_ALPHA, 16 * 1077 + 1);                              // 35 head 1
+    s.sop(tsr::SOP_SUB_LDS, S_BETA, 16 * 1076 + 1);                               // 36
+    s.gdn(256, 1082, 1090, 1098, 1114);                                           // 37 no dependency: the first head's covers it
+    s.st(2, SOUT_BEAT + 256, 256, 256, 37);                                       // 38
+    s.sop(tsr::SOP_SUB_LDS, S_ALPHA, 16 * 1077 + 2);                              // 39 head 2
+    s.sop(tsr::SOP_SUB_LDS, S_BETA, 16 * 1076 + 2);                               // 40
+    s.gdn(512, 1078, 1086, 1102, 1118);                                           // 41
+    s.st(2, SOUT_BEAT + 512, 512, 256, 41);                                       // 42
+    s.sop(tsr::SOP_SUB_LDS, S_ALPHA, 16 * 1077 + 3);                              // 43 head 3
+    s.sop(tsr::SOP_SUB_LDS, S_BETA, 16 * 1076 + 3);                               // 44
+    s.gdn(768, 1082, 1090, 1106, 1122);                                           // 45
+    s.st(2, SOUT_BEAT + 768, 768, 256, 45);                                       // 46
     s.vop(tsr::VOP_FUNC_MULC, 256, 1, 1110, 1110);                                // 47
     s.st(1, DST_BEAT + 16, 1110, 16, 47);                                         // 48 result rows of token 1
     check_sequence("T = 2, four heads", o, s.v);
@@ -531,7 +499,7 @@ void test_random() {
         CHECK(o.ret == 0u && o.err == 0u, "%s: ret 0x%x, error %u", what, o.ret, o.err);
         if (o.R != 0u) {
             ++n_tok;
-            CHECK(o.gs >= 1u && o.gs <= r.hv && (r.T == 1u ? o.R == 2u || o.R == std::min(8u, r.ns * r.hv) : o.R == o.gs), "%s: R %u Gs %u", what, o.R, o.gs);
+            CHECK(o.gs >= 1u && o.gs <= r.hv && (r.T == 1u ? o.R == 2u : o.R == o.gs), "%s: R %u Gs %u", what, o.R, o.gs);
         } else {
             ++n_old;
         }
@@ -612,7 +580,6 @@ int main() {
     test_plans();
     test_sequence_t1();
     test_sequence_t2();
-    test_sequence_ring();
     test_random();
     test_replay_alias();
     return test_finish("fw_gdn_host");

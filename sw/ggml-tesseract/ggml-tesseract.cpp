@@ -1191,7 +1191,8 @@ static uint32_t tsr_head_parts(const tsr_device * d, uint32_t fmt, uint32_t N, u
 // SW-130: the knob TSR_QKVZ_SPLIT, read once: 1 (the default) stores the merged qkvz weight of a Gated DeltaNet layer in two blocks (the
 // qkv rows and the z rows, each symmetric over the channels) and lowers them as two records, the z block deferred to its first
 // reader; 2 stores the same two blocks and lowers the z block as a plain MUL_MAT (a comparison of the layout alone); 0 keeps the
-// weight whole, as before.
+// weight whole, as before. A z block of fewer bytes than TSR_QKVZ_SPLIT_MIN_KIB (1 MiB by default) is not split (a small model's records cost more
+// than the stream hides).
 static int tsr_qkvz_split_mode() {
     static const int mode = [] {
         const char * e = getenv("TSR_QKVZ_SPLIT");
@@ -1214,6 +1215,14 @@ static uint32_t tsr_qkvz_split_rows(const tsr_device * d, const tsr_tensor_rec &
         return 0;
     }
     if (!tsr_mm_shape_ok(d->cfg, r.fmt, c->second, r.K) || !tsr_mm_shape_ok(d->cfg, r.fmt, r.N - c->second, r.K)) {
+        return 0;
+    }
+    // A small z block does not pay for the extra records (the control core's time): TSR_QKVZ_SPLIT_MIN_KIB, 1024 by default, the bytes of the z rows
+    static const uint64_t min_bytes = [] {
+        const char * e = getenv("TSR_QKVZ_SPLIT_MIN_KIB");
+        return (e != nullptr ? strtoull(e, nullptr, 10) : 1024ull) * 1024ull;
+    }();
+    if ((uint64_t) (r.N - c->second) * ggml_row_size(r.type, r.K) < min_bytes) {
         return 0;
     }
     return c->second;
@@ -3170,8 +3179,9 @@ static bool tsr_lower_mul_mat(tsr_device * d, tsr_segment & seg, const ggml_tens
             add_cap(w.parts - 1);
             *cap_done = true;
         }
-        TSR_DBG(1, "MUL_MAT %-24s %-6s N=%u K=%u T=%u W_OFF=0x%09" PRIx64 " in %u row blocks of %u rows x=ch%u+0x%09" PRIx64 " y=ch%u+0x%09" PRIx64 "\n",
-                node->name, ggml_type_name(src0->type), N, K, T, w.w_off, w.parts, w.split_rows != 0 ? w.split_rows : w.part_rows, ax.b->ch, ax.io_off(), ay.b->ch, ay.io_off());
+        TSR_DBG(1, "MUL_MAT %-24s %-6s N=%u K=%u T=%u W_OFF=0x%09" PRIx64 " in %u row blocks of %u rows x=ch%u+0x%09" PRIx64 " y=ch%u+0x%09" PRIx64 "%s\n",
+                node->name, ggml_type_name(src0->type), N, K, T, w.w_off, w.parts, w.split_rows != 0 ? w.split_rows : w.part_rows, ax.b->ch, ax.io_off(), ay.b->ch, ay.io_off(),
+                w.split_rows == 0 ? "" : split_defer[0] ? (split_defer[1] ? " (qkv and z blocks deferred)" : " (qkv block deferred)") : " (no block deferred)");
         return false;
     }
     tsr_mm_args(args, ax.handle(), ay.handle(), w, N, K, T, tl);
