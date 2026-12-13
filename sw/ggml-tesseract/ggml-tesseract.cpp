@@ -250,6 +250,10 @@ struct tsr_tensor_rec {
     // like an expert (n_exp = parts, N = the rows of one block), and the MUL_MAT is one record per block. Every weight
     // row is then streamed once for all T <= T_MAX tokens. parts = 1: an ordinary matrix.
     uint32_t parts = 1;
+    // SW-130: the merged qkvz weight of a Gated DeltaNet layer ([qkv rows | z rows], N = split_rows + the z rows) is stored as two
+    // blocks, rows [0, split_rows) at w_off and the rest at w_off + exp_ch_bytes, each symmetric-allocated over the channels
+    // (parts = 2, N = the rows of the whole matrix, n_exp = 1; exp_ch_bytes = the bytes of block 0 per channel). 0: not split.
+    uint32_t split_rows = 0;
     bool     complete = false;    // all bytes received and stored
     std::vector<uint8_t> staging; // split upload in progress: original ggml bytes
     tsr_intervals have;           // received byte ranges of `staging`
@@ -395,6 +399,9 @@ struct tsr_snap_area_entry {
 struct tsr_device {
     std::mutex   mtx;
     bool         tried_open = false;
+    // SW-130: the channels of each Gated DeltaNet convolution kernel by the layer's name prefix ("blk.3."), filled when the
+    // tensor is initialized: the merged qkvz weight of the layer splits its rows after them
+    std::unordered_map<std::string, uint32_t> conv_ch;
     tsr_transport * tp = nullptr;
     tsr_config   cfg = {};
     std::string  description = "Tesseract Core (not opened)";
@@ -1017,6 +1024,47 @@ static void tsr_load_expert_rows(tsr_device * d, tsr_tensor_rec & rec, uint32_t 
     rec.w_off = w_off;
 }
 
+// SW-130: rows [r0, r1) of a placed weight record, which may be stored in two blocks (split_rows): the same as the expert form for the
+// other records.
+static void tsr_rec_store_rows(tsr_device * d, const tsr_tensor_rec & r, const uint8_t * src, uint32_t r0, uint32_t r1) {
+    if (r.split_rows == 0) {
+        tsr_store_expert_rows(d, r.type, r.fmt, r.N, r.K, r.exp_ch_bytes, r.w_off, src, r0, r1);
+        return;
+    }
+    if (r0 < r.split_rows) {
+        const uint32_t hi = std::min(r1, r.split_rows);
+        tsr_store_weight_rows(d, r.type, r.fmt, r.split_rows, r.K, r.w_off, src, r0, hi);
+        src += (size_t) (hi - r0) * ggml_row_size(r.type, r.K);
+        r0 = hi;
+    }
+    if (r0 < r1) {
+        tsr_store_weight_rows(d, r.type, r.fmt, r.N - r.split_rows, r.K, r.w_off + r.exp_ch_bytes, src, r0 - r.split_rows, r1 - r.split_rows);
+    }
+}
+
+static void tsr_rec_load_rows(tsr_device * d, tsr_tensor_rec & rec, uint32_t r0, uint32_t r1, uint8_t * dst) {
+    if (rec.split_rows == 0) {
+        tsr_load_expert_rows(d, rec, r0, r1, dst);
+        return;
+    }
+    const uint32_t n = rec.N;
+    const uint64_t w_off = rec.w_off;
+    if (r0 < rec.split_rows) {
+        const uint32_t hi = std::min(r1, rec.split_rows);
+        rec.N = rec.split_rows;
+        tsr_load_weight_rows(d, rec, r0, hi, dst);
+        dst += (size_t) (hi - r0) * ggml_row_size(rec.type, rec.K);
+        r0 = hi;
+    }
+    if (r0 < r1) {
+        rec.N = n - rec.split_rows;
+        rec.w_off = w_off + rec.exp_ch_bytes;
+        tsr_load_weight_rows(d, rec, r0 - rec.split_rows, r1 - rec.split_rows, dst);
+    }
+    rec.N = n;
+    rec.w_off = w_off;
+}
+
 // ---------------------------------------------------------------------------
 // PLACED (weights) buffers
 // ---------------------------------------------------------------------------
@@ -1140,6 +1188,46 @@ static uint32_t tsr_head_parts(const tsr_device * d, uint32_t fmt, uint32_t N, u
     return 1;
 }
 
+// SW-130: the knob TSR_QKVZ_SPLIT, read once: 1 (the default) stores the merged qkvz weight of a Gated DeltaNet layer in two blocks (the
+// qkv rows and the z rows, each symmetric over the channels) and lowers them as two records, the z block deferred to its first
+// reader; 2 stores the same two blocks and lowers the z block as a plain MUL_MAT (a comparison of the layout alone); 0 keeps the
+// weight whole, as before. A z block of fewer bytes than TSR_QKVZ_SPLIT_MIN_KIB (1 MiB by default) is not split (a small model's records cost more
+// than the stream hides).
+static int tsr_qkvz_split_mode() {
+    static const int mode = [] {
+        const char * e = getenv("TSR_QKVZ_SPLIT");
+        return e != nullptr ? atoi(e) : 1;
+    }();
+    return mode;
+}
+
+// The rows of the qkv block of a merged qkvz weight (llama.cpp's blk.N.attn_qkv_gate.weight, [K, qkv rows + z rows]): the channels of
+// the layer's convolution kernel (blk.N.ssm_conv1d.weight, [d_conv, channels]). 0 when the tensor is not one, the kernel is not
+// known, a block would not be a whole number of 16-row lines or the planner cannot do a block.
+static uint32_t tsr_qkvz_split_rows(const tsr_device * d, const tsr_tensor_rec & r) {
+    static const char suffix[] = "attn_qkv_gate.weight";
+    const size_t sl = sizeof(suffix) - 1;
+    if (tsr_qkvz_split_mode() == 0 || r.name.size() < sl || r.name.compare(r.name.size() - sl, sl, suffix) != 0) {
+        return 0;
+    }
+    const auto c = d->conv_ch.find(r.name.substr(0, r.name.size() - sl));
+    if (c == d->conv_ch.end() || c->second == 0 || c->second >= r.N || c->second % 16 != 0 || (r.N - c->second) % 16 != 0) {
+        return 0;
+    }
+    if (!tsr_mm_shape_ok(d->cfg, r.fmt, c->second, r.K) || !tsr_mm_shape_ok(d->cfg, r.fmt, r.N - c->second, r.K)) {
+        return 0;
+    }
+    // A small z block does not pay for the extra records (the control core's time): TSR_QKVZ_SPLIT_MIN_KIB, 1024 by default, the bytes of the z rows
+    static const uint64_t min_bytes = [] {
+        const char * e = getenv("TSR_QKVZ_SPLIT_MIN_KIB");
+        return (e != nullptr ? strtoull(e, nullptr, 10) : 1024ull) * 1024ull;
+    }();
+    if ((uint64_t) (r.N - c->second) * ggml_row_size(r.type, r.K) < min_bytes) {
+        return 0;
+    }
+    return c->second;
+}
+
 static void tsr_place(tsr_device * d, tsr_tensor_rec & r) {
     GGML_ASSERT(r.kind == tsr_kind::UNPLACED);
     if (tsr_rec_is_devweight_shape(d, r)) {
@@ -1152,8 +1240,15 @@ static void tsr_place(tsr_device * d, tsr_tensor_rec & r) {
             r.N /= r.parts;
             r.n_exp = r.parts;
         }
-        r.exp_ch_bytes = tsr_tensor_ch_beats(r.fmt, r.N, r.K, d->cfg.num_ch) * TSR_BEAT_BYTES;
-        r.ch_bytes = r.exp_ch_bytes * r.n_exp;
+        r.split_rows = r.parts == 1 && r.n_exp == 1 ? tsr_qkvz_split_rows(d, r) : 0u;
+        if (r.split_rows != 0) {
+            r.parts = 2;
+            r.exp_ch_bytes = tsr_tensor_ch_beats(r.fmt, r.split_rows, r.K, d->cfg.num_ch) * TSR_BEAT_BYTES;
+            r.ch_bytes = r.exp_ch_bytes + tsr_tensor_ch_beats(r.fmt, r.N - r.split_rows, r.K, d->cfg.num_ch) * TSR_BEAT_BYTES;
+        } else {
+            r.exp_ch_bytes = tsr_tensor_ch_beats(r.fmt, r.N, r.K, d->cfg.num_ch) * TSR_BEAT_BYTES;
+            r.ch_bytes = r.exp_ch_bytes * r.n_exp;
+        }
         if (!tsr_heap_alloc(d, r.ch_bytes, &r.w_off)) {
             GGML_ABORT("tesseract: WEIGHT heap full: weight '%s' needs %.1f MiB per channel, %.1f MiB free (largest %.1f MiB)",
                        r.name.c_str(), tsr_mib(r.ch_bytes), tsr_mib(d->heap.free_bytes()), tsr_mib(d->heap.largest_free()));
@@ -1164,7 +1259,8 @@ static void tsr_place(tsr_device * d, tsr_tensor_rec & r) {
         tsr_mon_note_mem(d);
         TSR_DBG(1, "weight %-28s %-6s [%6u x %6u%s] -> %s W_OFF=0x%09" PRIx64 " (%.2f MiB/ch x %u ch)%s\n",
                 r.name.c_str(), ggml_type_name(r.type), r.N, r.K,
-                r.parts > 1 ? (" x " + std::to_string(r.parts) + " row blocks").c_str() : r.n_exp > 1 ? (" x " + std::to_string(r.n_exp)).c_str() : "",
+                r.split_rows != 0 ? (" in blocks of " + std::to_string(r.split_rows) + " and " + std::to_string(r.N - r.split_rows) + " rows").c_str()
+                : r.parts > 1 ? (" x " + std::to_string(r.parts) + " row blocks").c_str() : r.n_exp > 1 ? (" x " + std::to_string(r.n_exp)).c_str() : "",
                 r.fmt == TSR_FMT_Q8_0 ? "Q8_0" : "Q4_K",
                 r.w_off, tsr_mib(r.ch_bytes), d->cfg.num_ch, tsr_type_is_native(r.type) ? "" : " (converted)");
         return;
@@ -1189,7 +1285,7 @@ static void tsr_place(tsr_device * d, tsr_tensor_rec & r) {
 }
 
 static void tsr_rec_store_all(tsr_device * d, tsr_tensor_rec & r, const uint8_t * src) {
-    tsr_store_expert_rows(d, r.type, r.fmt, r.N, r.K, r.exp_ch_bytes, r.w_off, src, 0, r.N * r.n_exp);
+    tsr_rec_store_rows(d, r, src, 0, r.N * r.n_exp);
     r.complete = true;
     r.staging.clear();
     r.staging.shrink_to_fit();
@@ -1337,7 +1433,7 @@ static void tsr_rec_write(tsr_device * d, tsr_tensor_rec & r, uint64_t rel, cons
     const uint32_t r0 = (uint32_t) (rel / src_rb);
     const uint32_t r1 = (uint32_t) ((rel + n + src_rb - 1) / src_rb);
     if (rel % src_rb == 0 && n % src_rb == 0) {
-        tsr_store_expert_rows(d, r.type, r.fmt, r.N, r.K, r.exp_ch_bytes, r.w_off, data, r0, r1);
+        tsr_rec_store_rows(d, r, data, r0, r1);
         return;
     }
     if (!tsr_type_is_native(r.type)) {
@@ -1345,9 +1441,9 @@ static void tsr_rec_write(tsr_device * d, tsr_tensor_rec & r, uint64_t rel, cons
                    "the original bytes are not kept", r.name.c_str(), ggml_type_name(r.type));
     }
     std::vector<uint8_t> rows((size_t) (r1 - r0) * src_rb);
-    tsr_load_expert_rows(d, r, r0, r1, rows.data());
+    tsr_rec_load_rows(d, r, r0, r1, rows.data());
     memcpy(rows.data() + (rel - (uint64_t) r0 * src_rb), data, n);
-    tsr_store_expert_rows(d, r.type, r.fmt, r.N, r.K, r.exp_ch_bytes, r.w_off, rows.data(), r0, r1);
+    tsr_rec_store_rows(d, r, rows.data(), r0, r1);
 }
 
 static void tsr_rec_read(tsr_device * d, const tsr_buffer_ctx * b, tsr_tensor_rec & r, uint64_t rel, uint8_t * dst, size_t n) {
@@ -1392,7 +1488,7 @@ static void tsr_rec_read(tsr_device * d, const tsr_buffer_ctx * b, tsr_tensor_re
     const uint32_t r0 = (uint32_t) (rel / src_rb);
     const uint32_t r1 = (uint32_t) ((rel + n + src_rb - 1) / src_rb);
     std::vector<uint8_t> rows((size_t) (r1 - r0) * src_rb);
-    tsr_load_expert_rows(d, r, r0, r1, rows.data());
+    tsr_rec_load_rows(d, r, r0, r1, rows.data());
     memcpy(dst, rows.data() + (rel - (uint64_t) r0 * src_rb), n);
 }
 
@@ -1470,7 +1566,7 @@ static void tsr_placed_fill(tsr_device * d, tsr_buffer_ctx * b, uint64_t addr, u
                 for (size_t done = 0; done < n;) {
                     const size_t m  = std::min(buf.size(), n - done);
                     const uint32_t r0 = (uint32_t) ((rel + done) / src_rb);
-                    tsr_store_expert_rows(d, r->type, r->fmt, r->N, r->K, r->exp_ch_bytes, r->w_off, buf.data(), r0, r0 + (uint32_t) (m / src_rb));
+                    tsr_rec_store_rows(d, *r, buf.data(), r0, r0 + (uint32_t) (m / src_rb));
                     done += m;
                 }
             } else {
@@ -2060,6 +2156,11 @@ static enum ggml_status tsr_buffer_init_tensor(ggml_backend_buffer_t buffer, ggm
     r.nbytes = nbytes;
     r.vaddr  = a;
     r.leaf   = tensor->op == GGML_OP_NONE && (tensor->flags & GGML_TENSOR_FLAG_INPUT) == 0;
+    if (tsr_rec_is_conv_taps(r)) {
+        // SW-130: the layer's merged qkvz weight splits its rows after the convolution's channels
+        const size_t at = r.name.find("ssm_conv1d");
+        b->dev->conv_ch[r.name.substr(0, at)] = (uint32_t) r.ne[1];
+    }
     return GGML_STATUS_SUCCESS;
 }
 
@@ -2641,6 +2742,8 @@ struct tsr_wref {
     uint32_t n_exp = 1;
     uint32_t parts = 1;           // SW-88: a matrix stored as row blocks (n_exp = parts): one record per block
     uint32_t part_rows = 0;       // its rows per block
+    uint32_t split_rows = 0;      // SW-130: parts = 2 blocks of unequal rows: the first has split_rows rows, the other the rest of the matrix
+                                  // (the second at w_off + exp_ch_bytes); 0: equal blocks (part_rows)
 };
 
 // Convert a MUL_MAT src0 stored as raw ggml bytes into the WEIGHT heap (cached). The bytes are
@@ -2774,14 +2877,14 @@ static tsr_wref tsr_resolve_weight(tsr_device * d, tsr_segment & seg, const ggml
         GGML_ABORT("tesseract: weight '%s' was never uploaded", src0->name);
     }
     if (r->kind == tsr_kind::DEVWEIGHT) {
-        if (r->vaddr != a || r->type != src0->type || r->K != K || r->N * r->parts != N ||
+        if (r->vaddr != a || r->type != src0->type || r->K != K || r->N * (r->split_rows != 0 ? 1u : r->parts) != N ||
             (r->parts > 1 ? NE != 1u : r->n_exp != NE)) {
             GGML_ABORT("tesseract: MUL_MAT uses a view of device weight '%s'; views of placed weights are not supported", r->name.c_str());
         }
         if (!r->complete) {
             GGML_ABORT("tesseract: weight '%s' is only partially uploaded", r->name.c_str());
         }
-        return { r->fmt, r->w_off, r->exp_ch_bytes, r->n_exp, r->parts, r->parts > 1 ? r->N : 0u };
+        return { r->fmt, r->w_off, r->exp_ch_bytes, r->n_exp, r->parts, r->parts > 1 && r->split_rows == 0 ? r->N : 0u, r->split_rows };
     }
     // RAW in a weight buffer (e.g. a 1D f32 tensor used as a 1 x K matrix): ch0 (AUX or the heap)
     return tsr_lazy_weight(d, seg, b, 0, r->raw_off + (a - r->vaddr), nullptr, src0->type, N, K, src0->name, NE);
@@ -2808,8 +2911,15 @@ static void tsr_mm_args(uint32_t * a, uint32_t x, uint32_t y, const tsr_wref & w
 
 // Block p of a matrix stored in row blocks (SW-88): the record of its part_rows rows. The block's outputs are a run of every
 // token's row of y: handle y + p * part_rows / 16 lines, the rows keep the whole row's stride (tl.y_lines).
-static void tsr_mm_args_part(uint32_t * a, uint32_t x, uint32_t y, const tsr_wref & w, uint32_t p, uint32_t K, uint32_t T,
+// A matrix of two unequal blocks (SW-130) has the rows of block p in w.rows(p, N): the qkv rows and the z rows of the merged qkvz weight.
+static void tsr_mm_args_part(uint32_t * a, uint32_t x, uint32_t y, const tsr_wref & w, uint32_t p, uint32_t N, uint32_t K, uint32_t T,
                              const tsr_mm_tiling & tl) {
+    if (w.split_rows != 0) {
+        const uint32_t rows = p == 0 ? w.split_rows : N - w.split_rows;
+        tsr_mm_args(a, x, y + (p == 0 ? 0u : w.split_rows / 16u), w, rows, K, T, tl);
+        a[tsr::opl::mm::W_OFF] = (uint32_t) ((w.w_off + (p == 0 ? 0u : w.exp_ch_bytes)) / TSR_BEAT_BYTES);
+        return;
+    }
     tsr_mm_args(a, x, y + p * (w.part_rows / 16u), w, w.part_rows, K, T, tl);
     a[tsr::opl::mm::W_OFF] = (uint32_t) ((w.w_off + (uint64_t) p * w.exp_ch_bytes) / TSR_BEAT_BYTES);
 }
@@ -2856,7 +2966,7 @@ static void tsr_lower_staged(tsr_device * d, tsr_segment & seg, const ggml_tenso
         tsr_segment one(d->cfg.num_ch);
         if (w.parts > 1) {
             for (uint32_t p = 0; p < w.parts; ++p) {
-                tsr_mm_args_part(args, xh, yh, w, p, K, tc, tl);
+                tsr_mm_args_part(args, xh, yh, w, p, N, K, tc, tl);
                 tsr_seg_add_mm(d, one, args, node->name, stage_y ? nullptr : ay.b, false);
             }
         } else {
@@ -3028,11 +3138,21 @@ static bool tsr_lower_mul_mat(tsr_device * d, tsr_segment & seg, const ggml_tens
         // disjoint, so the next block's record leaves y alone and the builder keeps a BEGIN open while it runs.
         // Only a head with a soft cap is deferred: the cap is what hides behind the next block's MVM; a head without one is lowered as
         // before.
-        bool block_defer = false;
-        if (seg.ops.defer() && cap != nullptr) {
+        auto one_tile = [&](uint32_t rows) {
             tsr::plan::mm_tiling bt{};
-            block_defer = tsr::plan::mm_plan(d->m7cfg_ok ? d->m7cfg : tsr_plan_cfg_m7(d), fmt, w.part_rows, K, T, &bt) ==
-                              tsr::opl::RET_OK && bt.n_tiles == 1u;
+            return tsr::plan::mm_plan(d->m7cfg_ok ? d->m7cfg : tsr_plan_cfg_m7(d), fmt, rows, K, T, &bt) == tsr::opl::RET_OK && bt.n_tiles == 1u;
+        };
+        bool block_defer = false;
+        if (seg.ops.defer() && cap != nullptr && w.split_rows == 0) {
+            block_defer = one_tile(w.part_rows);
+        }
+        // SW-130: the two blocks of a merged qkvz weight are both deferred (the z block only with TSR_QKVZ_SPLIT=1): the qkv block's END
+        // goes in front of its first reader, the z block's behind the recurrence, so its stream runs under the convolution and the
+        // recurrence of the layer. Each is one T-tile of its rows, else the block is a plain MUL_MAT.
+        bool split_defer[2] = { false, false };
+        if (seg.ops.defer() && w.split_rows != 0) {
+            split_defer[0] = one_tile(w.split_rows);
+            split_defer[1] = tsr_qkvz_split_mode() == 1 && one_tile(N - w.split_rows);
         }
         // The soft cap behind the head is lowered per block, after the next block's record: the cap of block p runs on the DMA
         // and VU units while the MVM of block p + 1 streams. Without deferral the cap stays whole, after the last block.
@@ -3049,8 +3169,8 @@ static bool tsr_lower_mul_mat(tsr_device * d, tsr_segment & seg, const ggml_tens
             seg.cur_node = node_now;
         };
         for (uint32_t p = 0; p < w.parts; ++p) {
-            tsr_mm_args_part(args, ax.handle(), ay.handle(), w, p, K, T, tl);
-            tsr_seg_add_mm(d, seg, args, node->name, ay.b, false, tsr::opl::K_MUL_MAT, cap_split);
+            tsr_mm_args_part(args, ax.handle(), ay.handle(), w, p, N, K, T, tl);
+            tsr_seg_add_mm(d, seg, args, node->name, ay.b, false, tsr::opl::K_MUL_MAT, w.split_rows != 0 ? split_defer[p] : cap_split);
             if (cap_split && p >= 1) {
                 add_cap(p - 1);
             }
@@ -3059,8 +3179,9 @@ static bool tsr_lower_mul_mat(tsr_device * d, tsr_segment & seg, const ggml_tens
             add_cap(w.parts - 1);
             *cap_done = true;
         }
-        TSR_DBG(1, "MUL_MAT %-24s %-6s N=%u K=%u T=%u W_OFF=0x%09" PRIx64 " in %u row blocks of %u rows x=ch%u+0x%09" PRIx64 " y=ch%u+0x%09" PRIx64 "\n",
-                node->name, ggml_type_name(src0->type), N, K, T, w.w_off, w.parts, w.part_rows, ax.b->ch, ax.io_off(), ay.b->ch, ay.io_off());
+        TSR_DBG(1, "MUL_MAT %-24s %-6s N=%u K=%u T=%u W_OFF=0x%09" PRIx64 " in %u row blocks of %u rows x=ch%u+0x%09" PRIx64 " y=ch%u+0x%09" PRIx64 "%s\n",
+                node->name, ggml_type_name(src0->type), N, K, T, w.w_off, w.parts, w.split_rows != 0 ? w.split_rows : w.part_rows, ax.b->ch, ax.io_off(), ay.b->ch, ay.io_off(),
+                w.split_rows == 0 ? "" : split_defer[0] ? (split_defer[1] ? " (qkv and z blocks deferred)" : " (qkv block deferred)") : " (no block deferred)");
         return false;
     }
     tsr_mm_args(args, ax.handle(), ay.handle(), w, N, K, T, tl);

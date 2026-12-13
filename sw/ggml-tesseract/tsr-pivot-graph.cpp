@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -54,6 +55,32 @@ bool is_state_gather(const ggml_tensor * n) {
 
 const ggml_tensor * base_of(const ggml_tensor * t) {
     return t->view_src != nullptr ? t->view_src : t;
+}
+
+// The matrix product that a gate operand of a GATED_DELTA_NET comes from, through the views and the element-wise nodes on its first
+// source (the add of the bias, the softplus, the multiplication of the gate, the sigmoid); nullptr when the chain ends elsewhere.
+const ggml_tensor * gate_product_of(const ggml_tensor * t) {
+    for (int depth = 0; t != nullptr && depth < 16; ++depth) {
+        switch (t->op) {
+        case GGML_OP_MUL_MAT: return t;
+        case GGML_OP_VIEW: case GGML_OP_RESHAPE: case GGML_OP_UNARY: case GGML_OP_ADD: case GGML_OP_MUL: t = t->src[0]; break;
+        default: return nullptr;
+        }
+    }
+    return nullptr;
+}
+
+// PV-22, PV-23: a recurrence whose g and beta operands come from one matrix product (the merged beta / alpha product of Qwen4). With a
+// product each (Qwen3.5, Qwen3.8) the pass leaves the gate chain and the views as they were: the unrestricted rule ordered those layers
+// worse in the simulator.
+bool merged_gate_product(const ggml_tensor * gdn) {
+    static const bool on = [] {          // TSR_PIVOT_GATE=0 leaves such a layer as llama.cpp orders it (a comparison)
+        const char * e = getenv("TSR_PIVOT_GATE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (!on) return false;
+    const ggml_tensor * a = gate_product_of(gdn->src[3]), * b = gate_product_of(gdn->src[4]);
+    return a != nullptr && a == b;
 }
 
 // A map from a tensor to an int (open addressing) for the validator, which runs for every graph that gets a remembered order: a few thousand
@@ -244,6 +271,18 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
     if (comp_nodes.empty()) {
         return false;
     }
+    // PV-23: a graph with a Gated DeltaNet recurrence with a merged gate product. llama.cpp's order puts a view of the convolution's output (the q, k and v of the
+    // recurrence) next to a node that does not read it, and a no-op joins the unit of the next compute node, so that node would depend on the
+    // convolution without reading it: the beta / alpha product of the layer could not leave its place. The view nodes therefore carry no
+    // dependency of their own, an operand's edge goes to the node that makes it (through the views), and a view is placed in front of the
+    // first node that reads it.
+    std::vector<char> floating;
+    bool has_gdn = false;
+    for (int i : comp_nodes) has_gdn = has_gdn || (nodes[(size_t) i]->op == GGML_OP_GATED_DELTA_NET && merged_gate_product(nodes[(size_t) i]));
+    if (has_gdn) {
+        floating.assign((size_t) n, 0);
+        for (int i = 0; i < n; ++i) floating[(size_t) i] = tsr_node_is_noop(nodes[i]) && nodes[i]->op != GGML_OP_NONE ? 1 : 0;
+    }
     // ---- the groups the builder fuses or lowers without a hazard check, and the nodes whose work another node's record carries
     std::vector<char> absorbed((size_t) n, 0);
     std::vector<char> epilogue((size_t) n, 0);                    // a MUL_MAT whose SCALE / softcap partner may fuse
@@ -251,6 +290,7 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
     std::vector<char> qsa_score((size_t) n, 0), qsa_sel((size_t) n, 0);   // the LIGHTNING_INDEXER and the TOP_K_MASK of an indexer region (PV-19)
     std::vector<int32_t> router_experts((size_t) n, 0);           // a SOFT_MAX that heads a router chain: its expert count
     std::vector<int64_t> replay_body((size_t) n, 0);              // the first node of the gathers of a replay layer: the cost of its replay
+    std::vector<char> gate_prep((size_t) n, 0);                   // the node that makes the g or the beta operand of a GATED_DELTA_NET (PV-22)
     std::vector<std::pair<int, int>> spans;
     std::vector<std::pair<int, int>> before;                      // a before b, as the builder requires it
     for (int i = 0; i < n; ++i) {
@@ -380,6 +420,15 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
             break;
         }
         case GGML_OP_GATED_DELTA_NET: {
+            // PV-22: the nodes that make the gate and the beta of the recurrence (the sigmoid and the chain of the add, the softplus and
+            // the multiplication by -exp(A)) depend on the layer's input and the small products of the gate alone, none of its q, k and
+            // v data, so a movable unit lets the search put them (with the product they read) under the stream of the big projection
+            for (int s_ = 3; s_ <= 4 && merged_gate_product(node); ++s_) {
+                const ggml_tensor * t = node->src[s_];
+                while (t != nullptr && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW)) t = t->src[0];
+                const int k = t != nullptr ? tsr_graph_find(cg, t) : -1;
+                if (k >= 0 && comp[k]) gate_prep[(size_t) k] = 1;
+            }
             // The GET_ROWS that gathers the state operand is plumbing whether or not the builder absorbs it into the record: that
             // depends on the batch (the number of sequences, the snapshot slots, extra states), and the cost must not.
             const ggml_tensor * t = node->src[5];
@@ -487,16 +536,36 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
         if (!check_only) preds[(size_t) ub].push_back((uint32_t) ua);
         return true;
     };
+    std::vector<int> chain;                                        // floating nodes met on the way from an operand to its producer
+    if (has_gdn && !check_only) {
+        g->pull_off.assign((size_t) n + 1, 0);
+    }
     for (int i = 0; i < n; ++i) {
+        if (has_gdn && !check_only) g->pull_off[(size_t) i] = (int) g->pull_nodes.size();
+        if (has_gdn && floating[(size_t) i]) continue;             // a view has no edge of its own
         for (int s = 0; s < GGML_MAX_SRC; ++s) {
-            if (nodes[i]->src[s] == nullptr) continue;
-            const int k = tsr_graph_find(cg, nodes[i]->src[s]);
+            const ggml_tensor * t = nodes[i]->src[s];
+            if (t == nullptr) continue;
+            int k = tsr_graph_find(cg, t);
+            chain.clear();
+            while (has_gdn && k >= 0 && floating[(size_t) k]) {   // through the views to the node that makes the operand
+                chain.push_back(k);
+                t = nodes[(size_t) k]->src[0];
+                k = t != nullptr ? tsr_graph_find(cg, t) : -1;
+            }
+            if (!check_only) {
+                for (size_t c = chain.size(); c-- > 0;) g->pull_nodes.push_back(chain[c]);
+            }
             if (k < 0) continue;                                   // a leaf, a weight, a node of another split
             if (k >= i || !add_edge(k, i)) {
                 *g = tsr_pivot_graph();                            // not a topological order: leave it alone
                 return false;
             }
         }
+    }
+    if (has_gdn && !check_only) {
+        g->pull_off[(size_t) n] = (int) g->pull_nodes.size();
+        g->floating = floating;
     }
     for (const auto & e : before) {
         if (!add_edge(e.first, e.second)) { *g = tsr_pivot_graph(); return false; }
@@ -552,8 +621,9 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
         }
         int64_t beats = 0;
         int64_t replay = 0;
-        bool is_qsa_score = false, is_qsa_sel = false;
+        bool is_qsa_score = false, is_qsa_sel = false, is_gate_prep = false;
         for (int i : g->unit_nodes[(size_t) u]) {
+            is_gate_prep = is_gate_prep || gate_prep[(size_t) i] != 0;
             replay = std::max(replay, replay_body[(size_t) i]);
             is_qsa_score = is_qsa_score || qsa_score[(size_t) i] != 0;
             is_qsa_sel = is_qsa_sel || qsa_sel[(size_t) i] != 0;
@@ -616,6 +686,7 @@ bool tsr_pivot_analyze(const ggml_cgraph * cg, const tsr_pivot_dev & dev, tsr_pi
             x.cls = TSR_PIVOT_GLUE;
             x.body = glue_body;
             x.issue = TSR_PIVOT_ISSUE_SHORT * n_records;
+            x.movable = is_gate_prep;
         }
     }
     return true;
@@ -674,8 +745,32 @@ uint64_t tsr_pivot_structure_key(const ggml_cgraph * cg) {
 std::vector<int> tsr_pivot_node_order(const tsr_pivot_graph & g, const std::vector<uint32_t> & unit_order) {
     std::vector<int> out;
     out.reserve(g.unit_of.size());
+    bool identity = true;
+    for (size_t k = 0; k < unit_order.size(); ++k) identity = identity && unit_order[k] == (uint32_t) k;
+    if (g.floating.empty() || identity) {
+        for (uint32_t u : unit_order) {
+            out.insert(out.end(), g.unit_nodes[u].begin(), g.unit_nodes[u].end());
+        }
+        return out;
+    }
+    // PV-23: the view nodes go in front of the first node that reads them, the rest in their units' order
+    std::vector<char> done(g.unit_of.size(), 0);
     for (uint32_t u : unit_order) {
-        out.insert(out.end(), g.unit_nodes[u].begin(), g.unit_nodes[u].end());
+        for (int i : g.unit_nodes[u]) {
+            if (g.floating[(size_t) i]) continue;
+            for (int q = g.pull_off[(size_t) i]; q < g.pull_off[(size_t) i + 1]; ++q) {
+                const int f = g.pull_nodes[(size_t) q];
+                if (!done[(size_t) f]) {
+                    done[(size_t) f] = 1;
+                    out.push_back(f);
+                }
+            }
+            done[(size_t) i] = 1;
+            out.push_back(i);
+        }
+    }
+    for (size_t i = 0; i < g.floating.size(); ++i) {       // a view that no node reads
+        if (!done[i]) out.push_back((int) i);
     }
     return out;
 }

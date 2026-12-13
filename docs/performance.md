@@ -58,6 +58,8 @@ Complete lists are in [getting-started.md](getting-started.md) and [prof-dbg.md]
 | `TSR_GDN_CELL=0`, `TSR_HEAD_SPLIT=0`, `TSR_GDN_SNAP=0` | switch off a host lowering choice, for an A/B comparison |
 | `TSR_MVM_DUAL=0` | one weight stream per cluster on a core with the dual weight stream, for an A/B comparison ([rtl-mvm.md](rtl-mvm.md) §15) |
 | `TSR_PIVOT=0` | Tesseract Pivot off, the nodes keep llama.cpp's order, for an A/B comparison ([design/07-graph-scheduler.md](design/07-graph-scheduler.md)) |
+| `TSR_PIVOT_GATE=0` | Pivot leaves the gate chain of a Gated DeltaNet layer where llama.cpp puts it, for an A/B comparison ([design/07-graph-scheduler.md](design/07-graph-scheduler.md) PV-22) |
+| `TSR_QKVZ_SPLIT=0`, `TSR_QKVZ_SPLIT=2` | the merged qkvz weight of a Gated DeltaNet layer whole, or in two blocks with the z product not deferred, for an A/B comparison of its layout (SW-130) |
 
 Full mode and matmul mode are defined in [design/README.md](design/README.md).
 

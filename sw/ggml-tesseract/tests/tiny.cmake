@@ -350,6 +350,30 @@ if (TARGET llama)
                      --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_ple_hop_tiny
                      --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_PLE_CONV_HOP=1 --expect-log "\\(through the scratch\\)")
     set_tests_properties(ggml_tesseract_qwen4_ple_hop_tiny PROPERTIES TIMEOUT 900 ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal")
+    # SW-130, PV-22: the choices of the Qwen4 decode lowering change no bit. The qkvz weight of a Gated DeltaNet layer is stored in two blocks by
+    # default when its z block is large (TSR_QKVZ_SPLIT_MIN_KIB=0 for the tiny models; the weight line says so) and lowered as two deferred records; TSR_QKVZ_SPLIT=0 keeps the weight whole (the old lowering) and
+    # TSR_QKVZ_SPLIT=2 defers the qkv block only. TSR_PIVOT_GATE=0 leaves the gate chain and the views as llama.cpp orders them (the pass
+    # still runs): the logits are the default's, launch for launch.
+    foreach (_m qwen4-tiny-q8_0 qwen4-tiny-q4km)
+        string(REPLACE "qwen4-tiny-" "" _ms ${_m})
+        add_test(NAME ggml_tesseract_qwen4_qkvz_split0_${_ms}
+                 COMMAND ${_tiny_py} ${_tiny_m7} knob --klcheck $<TARGET_FILE:klcheck>
+                         --model ${TSR_TINY_MODEL_DIR}/${_m}.gguf --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
+                         --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_qkvz_split0_${_ms}
+                         --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_QKVZ_SPLIT=0 --expect-log-default "in blocks of [0-9]+ and [0-9]+ rows")
+        add_test(NAME ggml_tesseract_qwen4_qkvz_split2_${_ms}
+                 COMMAND ${_tiny_py} ${_tiny_m7} knob --klcheck $<TARGET_FILE:klcheck>
+                         --model ${TSR_TINY_MODEL_DIR}/${_m}.gguf --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
+                         --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_qkvz_split2_${_ms}
+                         --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_QKVZ_SPLIT=2 --expect-log "\\(qkv block deferred\\)")
+        add_test(NAME ggml_tesseract_qwen4_pivot_gate0_${_ms}
+                 COMMAND ${_tiny_py} ${_tiny_m7} knob --klcheck $<TARGET_FILE:klcheck>
+                         --model ${TSR_TINY_MODEL_DIR}/${_m}.gguf --prompts ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt
+                         --out-dir ${CMAKE_BINARY_DIR}/sw/ggml-tesseract/ggml_tesseract_qwen4_pivot_gate0_${_ms}
+                         --n-prompts 2 -n 9 --prompt-tail 8 -ub 16 -t 4 --env TSR_PIVOT_GATE=0)
+        set_tests_properties(ggml_tesseract_qwen4_qkvz_split0_${_ms} ggml_tesseract_qwen4_qkvz_split2_${_ms} ggml_tesseract_qwen4_pivot_gate0_${_ms}
+                             PROPERTIES TIMEOUT 900 ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_QKVZ_SPLIT_MIN_KIB=0")
+    endforeach()
     # The Qwen4 models at T_MAX 4 with ubatches of 4 tokens: a prefill ubatch is the full form of the indexer (QSA_SCORE and QSA_SELECT, rows
     # of several tokens, several pools visible per row), the decode token the same with one row. The bounds are those of T_MAX 1.
     foreach (_c "ggml_tesseract_graph_qwen4_tiny_tmax4|qwen4-tiny-q8_0.gguf|3e-2|0.85"

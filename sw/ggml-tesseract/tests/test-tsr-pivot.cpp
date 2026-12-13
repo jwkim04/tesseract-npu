@@ -313,15 +313,70 @@ void test_movable() {
     // a unit that needs m is not moved in front of it, and a unit that needs c stays behind c
     u[3].preds = { 2 };
     expect_order("a movable BLOCK unit behind its pred", u, identity(5));
-    // the flag is for BLOCK units only: a GLUE unit that carries it stays
+    // a GLUE unit that carries the flag is hoisted for itself too (PV-22); without the flag it stays
     units_t v;
     v.push_back(glue(1500, {}));
     v.push_back(mm(20000, {0}));
     v.push_back(glue(500, {1}));
     v.push_back(glue(9000, {}));
     v.push_back(glue(100, {2, 3}));
+    expect_order("a GLUE unit stays", v, identity(5));
     v[3].movable = true;
-    expect_order("a movable GLUE unit stays", v, identity(5));
+    expect_order("a movable GLUE unit goes under the streaming", v, want);
+    CHECK(tsr_pivot_eval(v, want) < tsr_pivot_eval(v, identity(5)));
+}
+
+// PV-22, the gate chain of a Gated DeltaNet layer: n -> [qkvz product B, then the convolution's glue c] and n -> [the small product ba, the
+// glue chain h1, h2 (movable)]; the recurrence g needs c and h2. The search puts ba in front of B and the chain behind B (the glue runs
+// under B's stream: the second candidate of a movable GLUE unit), then c. A chain without the mark stays where it is, and a chain that
+// reads B stays behind it.
+void test_movable_glue_sunk() {
+    units_t u;
+    u.push_back(glue(1500, {}));                          // 0 n
+    u.push_back(mm(40000, {0}));                          // 1 B: the big product
+    u.push_back(glue(3000, {1}));                         // 2 c: the convolution reads B
+    u.push_back(mm(800, {0}));                            // 3 ba: the small product
+    u.push_back(glue(4000, {3}));                         // 4 h1
+    u.push_back(glue(4000, {4}));                         // 5 h2: makes g
+    u.push_back(block(9000, {2, 5}));                     // 6 g: the recurrence
+    expect_order("a gate chain stays without the mark", u, {0, 1, 3, 2, 4, 5, 6});     // only ba moves, in front of c
+    u[5].movable = true;
+    const order_t want = {0, 3, 1, 4, 5, 2, 6};
+    expect_order("the gate chain goes under the stream of B", u, want);
+    CHECK(tsr_pivot_eval(u, want) < tsr_pivot_eval(u, identity(7)));
+    CHECK(tsr_pivot_eval(u, want) < tsr_pivot_eval(u, {0, 3, 4, 5, 1, 2, 6}));   // the chain in front of B delays B's stream
+    CHECK(tsr_pivot_eval(u, want) < tsr_pivot_eval(u, {0, 1, 3, 4, 5, 2, 6}));   // ba behind B: the chain waits for B's MVM work
+    u[4].preds = { 1, 3 };                                // a chain that reads B
+    expect_order("a gate chain that reads B stays behind it", u, {0, 1, 3, 2, 4, 5, 6});
+}
+
+// PV-22: the small product reads a glue unit that is part of the moved set (the norm or the mix in front of the beta / alpha product). The
+// second candidate would put the products of the moved set first, so the product ahead of the glue it reads: that candidate is refused,
+// and the result is a valid order for every cost setting (the first version returned an order that put the product in front of its pred).
+void test_movable_glue_sunk_reads_glue() {
+    int n_cases = 0;
+    for (int64_t pre : { 100, 500, 1000, 2000, 4000, 8000 })
+        for (int64_t big : { 10000, 40000, 80000 })
+            for (int64_t h : { 500, 2000, 4000, 8000 }) {
+                units_t u;
+                u.push_back(glue(1500, {}));          // 0 n
+                u.push_back(mm(big, {0}));            // 1 B: the big product
+                u.push_back(glue(3000, {1}));         // 2 c: the glue of the convolution
+                u.push_back(glue(pre, {0}));          // 3 pre: a glue unit that the small product reads
+                u.push_back(mm(800, {3}));            // 4 ba: the small product
+                u.push_back(glue(h, {4}));            // 5 h1
+                u.push_back(glue(h, {5}));            // 6 h2: movable
+                u.push_back(block(9000, {2, 6}));     // 7 g
+                u[6].movable = true;
+                const tsr_pivot_result r = tsr_pivot_run(u, tsr_pivot_params());
+                std::string why;
+                const bool ok = tsr_pivot_valid(u, r.order, &why);
+                if (!ok) fprintf(stderr, "pre %lld big %lld h %lld: invalid order: %s\n", (long long) pre, (long long) big, (long long) h, why.c_str());
+                CHECK(ok);
+                CHECK(tsr_pivot_eval(u, r.order) <= tsr_pivot_eval(u, identity(8)));
+                ++n_cases;
+            }
+    CHECK(n_cases == 72);
 }
 
 void test_nothing() {
@@ -600,6 +655,8 @@ int main() {
     test_valid();
     test_block();
     test_movable();
+    test_movable_glue_sunk();
+    test_movable_glue_sunk_reads_glue();
     test_siblings();
     test_later_window();
     test_nothing();

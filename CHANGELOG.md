@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versioning i
 
 ## [Unreleased]
 
+### Changed
+
+- The merged qkvz weight of a Gated DeltaNet layer (Qwen4) is stored in two blocks, the qkv rows and the z rows, each over
+  all four channels, and its `MUL_MAT` is two deferred records, so the z product streams under the convolution and the
+  recurrence. `TSR_QKVZ_SPLIT=0` keeps the weight whole, `2` lowers the z block as a plain product, and a z block below
+  `TSR_QKVZ_SPLIT_MIN_KIB` (1,024 KiB) is not split. SW-130.
+- Tesseract Pivot moves the gate chain of a Gated DeltaNet layer with a merged beta / alpha product (Qwen4: the add, the
+  softplus and the multiplication that make g, the sigmoid of beta, and the product) in front of the convolution, under
+  the qkvz product, and no longer lets a view node tie that product to the convolution. Layers with a product each (Qwen3.5,
+  Qwen3.8) keep their order. `TSR_PIVOT_GATE=0` turns it off. PV-22, PV-23.
+- SSM_CONV loads each tap with its state row and starts its ops after their own loads, in tiles of 384 lines or more. SW-131.
+
 ## [1.9.0] - 2026-12-12
 
 Basis ABI 1. Targets Tesseract Core capability 1.0. Qwen4 35B-A3B (llama.cpp `qwen4exp`) runs on the device in full

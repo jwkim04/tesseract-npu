@@ -14,7 +14,12 @@
 //
 //   conv     the Gated DeltaNet convolution group (SSM_CONV + SILU + state CPY) with d_conv 4, 9 and 10 against the CPU backend.
 //
-//   test-tsr-qwen4 repeat|ple|conv
+//   qkvz     the merged qkvz weight of a Gated DeltaNet layer (blk.N.attn_qkv_gate.weight, [K, qkv rows + z rows], with the layer's
+//            blk.N.ssm_conv1d.weight naming the qkv rows) is stored in two blocks of rows (SW-130, TSR_QKVZ_SPLIT; the ctest greps the
+//            debug log for the split). In a weights buffer, written whole, written in pieces that cut rows, and updated in part, it
+//            is read back as the bytes that went in: whole, inside each block and across the block boundary, at row and at byte offsets.
+//
+//   test-tsr-qwen4 repeat|ple|conv|qkvz
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -395,9 +400,92 @@ static void test_conv(int dc) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------
+// qkvz: the read back of a merged qkvz weight stored in two blocks of rows (SW-130)
+// ---------------------------------------------------------------------------------------------------------------------------
+static void test_qkvz(ggml_type wtype) {
+    const int64_t K = 256, CQ = 512, VZ = 256, N = CQ + VZ;
+    printf("merged qkvz weight, %s, [%lld, %lld] = %lld qkv rows + %lld z rows\n", ggml_type_name(wtype), (long long) K, (long long) N,
+           (long long) CQ, (long long) VZ);
+    std::vector<float> wf((size_t) (K * N));
+    for (auto & x : wf) x = urand(-2.0f, 2.0f);
+    const size_t rb = ggml_row_size(wtype, K);
+    std::vector<uint8_t> wbytes(rb * (size_t) N);
+    for (int64_t r = 0; r < N; ++r) {
+        ggml_quantize_chunk(wtype, wf.data() + r * K, wbytes.data() + (size_t) r * rb, 0, 1, K, nullptr);
+    }
+    std::vector<float> taps((size_t) (4 * CQ), 0.5f);
+    auto fresh = [&](ggml_context ** cx, ggml_tensor ** w, ggml_backend_buffer_t * buf) {
+        *cx = new_ctx(3);
+        ggml_tensor * c = ggml_new_tensor_2d(*cx, GGML_TYPE_F32, 4, CQ);          // the taps first: they name the qkv rows
+        ggml_set_name(c, "blk.3.ssm_conv1d.weight");
+        *w = ggml_new_tensor_2d(*cx, wtype, K, N);
+        ggml_set_name(*w, "blk.3.attn_qkv_gate.weight");
+        *buf = ggml_backend_alloc_ctx_tensors(*cx, g_tsr);
+        ggml_backend_buffer_set_usage(*buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(c, taps.data(), 0, taps.size() * 4);
+        ggml_context * cp = new_ctx(4);
+        ggml_tensor * leaf = ggml_new_tensor_2d(cp, GGML_TYPE_F32, K, 1);
+        CHECK(ggml_backend_supports_op(g_tsr, ggml_mul_mat(cp, *w, leaf)), "the placement probe of the weight is refused");
+        ggml_free(cp);
+    };
+    // a range [off, off + n) of the weight read back: row-aligned and not, inside each block and across the boundary
+    const size_t bnd = (size_t) CQ * rb;
+    auto check_reads = [&](ggml_tensor * w, const std::vector<uint8_t> & want, const char * what) {
+        const struct { size_t off, n; const char * name; } rd[] = {
+            { 0, want.size(), "whole" },
+            { 10 * rb, 7 * rb, "qkv rows" },
+            { 3, rb + 5, "qkv, unaligned" },
+            { (size_t) (CQ - 3) * rb, 8 * rb, "across the boundary, rows" },
+            { bnd - 5, 11, "across the boundary, bytes" },
+            { bnd - rb - 7, 2 * rb + 9, "across the boundary, unaligned" },
+            { bnd, rb, "first z row" },
+            { bnd + 7 * rb, 33 * rb, "z rows" },
+            { bnd + 2 * rb + 13, rb, "z, unaligned" },
+            { want.size() - rb, rb, "last row" },
+            { want.size() - 3, 3, "last bytes" },
+        };
+        for (const auto & q : rd) {
+            std::vector<uint8_t> got(q.n);
+            ggml_backend_tensor_get(w, got.data(), q.off, q.n);
+            CHECK(memcmp(got.data(), want.data() + q.off, q.n) == 0, "%s: read of %zu bytes at %zu (%s) differs", what, q.n, q.off, q.name);
+        }
+    };
+    ggml_context * cx;
+    ggml_tensor * w;
+    ggml_backend_buffer_t buf;
+    // written whole
+    fresh(&cx, &w, &buf);
+    ggml_backend_tensor_set(w, wbytes.data(), 0, wbytes.size());
+    check_reads(w, wbytes, "whole write");
+    ggml_backend_buffer_free(buf);
+    ggml_free(cx);
+    // written in pieces that cut rows, in a shuffled order, one piece across the block boundary
+    fresh(&cx, &w, &buf);
+    {
+        std::vector<std::pair<size_t, size_t>> pieces;
+        const size_t chunk = rb * 5 + 37;
+        for (size_t off = 0; off < wbytes.size(); off += chunk) pieces.push_back({ off, std::min(chunk, wbytes.size() - off) });
+        for (size_t i = pieces.size(); i > 1; --i) std::swap(pieces[i - 1], pieces[g_rng() % i]);
+        for (const auto & p : pieces) ggml_backend_tensor_set(w, wbytes.data() + p.first, p.first, p.second);
+    }
+    check_reads(w, wbytes, "piecewise write");
+    // a part of the complete weight written again: across the boundary, and inside the z block
+    std::vector<uint8_t> want = wbytes;
+    for (const auto & u : { std::pair<size_t, size_t>{ bnd - 2 * rb - 11, 4 * rb + 29 }, std::pair<size_t, size_t>{ bnd + 9 * rb + 5, rb + 3 } }) {
+        std::vector<uint8_t> upd(u.second);
+        for (size_t i = 0; i < upd.size(); ++i) upd[i] = wbytes[(wbytes.size() - u.first - 1 - i) % wbytes.size()];
+        ggml_backend_tensor_set(w, upd.data(), u.first, upd.size());
+        memcpy(want.data() + u.first, upd.data(), upd.size());
+    }
+    check_reads(w, want, "partial update");
+    ggml_backend_buffer_free(buf);
+    ggml_free(cx);
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: test-tsr-qwen4 repeat|ple|conv\n");
+        fprintf(stderr, "usage: test-tsr-qwen4 repeat|ple|conv|qkvz\n");
         return 2;
     }
     g_tsr = ggml_backend_tesseract_init();
@@ -412,6 +500,9 @@ int main(int argc, char ** argv) {
         test_gamma();
     } else if (strcmp(argv[1], "conv") == 0) {
         for (int dc : { 4, 9, 10 }) test_conv(dc);
+    } else if (strcmp(argv[1], "qkvz") == 0) {
+        test_qkvz(GGML_TYPE_Q8_0);
+        test_qkvz(GGML_TYPE_Q4_K);
     } else if (strcmp(argv[1], "ple") == 0) {
         test_ple(GGML_TYPE_F32, 1);
         test_ple(GGML_TYPE_BF16, 1);

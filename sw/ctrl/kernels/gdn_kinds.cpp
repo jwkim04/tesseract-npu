@@ -189,7 +189,6 @@ constexpr vspec SPSTEP[20] = {
 // SSM_CONV
 // ---------------------------------------------------------------------------------------------
 namespace sc = opl::sconv;
-
 [[gnu::noinline, gnu::cold]] ticket sconv_run(const uint32_t * w, const kind_plan & kp, deps d, kind_ctx & ctx) {
     const uint32_t pf = ctx.push_flags;
     const dram dst = from_handle(w[sc::DST]), xs = from_handle(w[sc::X]), sin = from_handle(w[sc::STATE_IN]),
@@ -589,6 +588,76 @@ struct gcur {
 
 }  // namespace
 
+// SSM_CONV in the tiles of SCONV_PAIR_LINES lines or more (sconv_run_pair): tap k and state row k load as a pair and the op of tap k waits for its own
+// loads. A smaller tile keeps the loads in turn (sconv_run): the extra control-core work does not pay there.
+constexpr uint32_t SCONV_PAIR_LINES = 384u;
+
+[[gnu::noinline, gnu::cold]] ticket sconv_run_pair(const uint32_t * w, const kind_plan & kp, deps d, kind_ctx & ctx) {
+    const uint32_t pf = ctx.push_flags;
+    const dram dst = from_handle(w[sc::DST]), xs = from_handle(w[sc::X]), sin = from_handle(w[sc::STATE_IN]),
+               sout = from_handle(w[sc::STATE_OUT]), taps = from_handle(w[sc::W]);
+    const uint32_t dts = w[sc::DST_TOKEN_STRIDE], xts = w[sc::X_TOKEN_STRIDE];
+    const uint32_t dc = w[sc::D_CONV], T = w[sc::N_TOKENS], ns = w[sc::N_SEQS], Lc = kp.row_lines;
+    const uint32_t lt = kp.aux[0], per_seq = kp.aux[1], nw = dc - 1u + T;
+    const bool silu = (w[sc::FLAGS] & sc::FLAG_SILU) != 0u;
+    // Roles: 0 window, 1 taps, 2 ACC, 3 TMP; matrices with stride lj (b of the products is a tap row with stride 0).
+    static constexpr vspec MUL0 = {VOP_FUNC_MUL, 0, 2, 0, 1, RN, 0}, MULK = {VOP_FUNC_MUL, 0, 3, 0, 1, RN, 0},
+                           ADDK = {VOP_FUNC_ADD, 0, 2, 2, 3, RN, 0}, SILU = {VOP_FUNC_SILU, 0, 2, 2, RN, RN, 0};
+    spm_ring & ring = *ctx.ring;
+    ticket last{};
+    bool first = true;
+    for (uint32_t s = 0; s < ns; ++s) {
+        for (uint32_t j = 0; j < per_seq; ++j) {
+            const uint32_t j0 = j * lt, lj = min_u(lt, Lc - j0), m = 16u * lj;
+            deps rd{};
+            const spm B = alloc_g(ring, (nw + dc + 2u * T) * lj, &rd);
+            if (!valid(B)) return ctx.fail(opl::RET_SCRATCH);
+            const spm WIN = B, TAP = B + nw * lj, ACC = TAP + dc * lj, TMP = ACC + T * lj;
+            deps f = first ? ek::first_deps(d, rd) : kf::drop_dma(rd);
+            first = false;
+            // Tap k and state row k load as a pair, then the last tap and the token rows; the op of tap k waits for the last LD it reads: the state
+            // row k + T - 1 of its window, or the token row k + T - d_conv (the DMA queue order implies the LDs before it). ps[k]: the LD of state
+            // row k; tx[i]: the LD of token row T - d_conv + i (the last d_conv rows).
+            ticket ps[sc::D_CONV_MAX], tx[sc::D_CONV_MAX];
+            for (uint32_t k = 0; k + 1u < dc; ++k, f = deps{}) {
+                pld(TAP + k * lj, taps + k * Lc + j0, lj, f, pf);
+                ps[k] = pld(WIN + k * lj, sin + (s * (dc - 1u) + k) * Lc + j0, lj, deps{}, pf);
+            }
+            pld(TAP + (dc - 1u) * lj, taps + (dc - 1u) * Lc + j0, lj, deps{}, pf);
+            for (uint32_t t = 0; t < T; ++t) {
+                const ticket x = pld(WIN + (dc - 1u + t) * lj, xs + (s * T + t) * xts + j0, lj, deps{}, pf);
+                if (t + dc >= T) tx[t + dc - T] = x;
+            }
+            // The new state rows (window rows T .. T + d_conv - 2) leave as soon as the window is loaded.
+            if (lj == Lc) {
+                pst(WIN + T * lj, sout + s * (dc - 1u) * Lc, (dc - 1u) * lj, deps{}, pf);
+            } else {
+                for (uint32_t k = 0; k + 1u < dc; ++k)
+                    pst(WIN + (T + k) * lj, sout + (s * (dc - 1u) + k) * Lc + j0, lj, deps{}, pf);
+            }
+            // acc = w0; acc += wk (k = 1 ..): the window operand of tap k starts at window row k.
+            ticket vt{};
+            for (uint32_t k = 0; k < dc; ++k) {
+                const uint32_t line[4] = {WIN.line + k * lj, TAP.line + k * lj, ACC.line, TMP.line};
+                vt = pv(k == 0u ? MUL0 : MULK, line, 0xDu, m, T, lj, deps{k + T >= dc ? tx[k] : ps[k + T - 1u]}, pf);   // matrices: window, ACC, TMP
+                if (k != 0u) vt = pv(ADDK, line, 0xCu, m, T, lj, deps{}, pf);
+            }
+            if (silu) {
+                const uint32_t line[4] = {0u, 0u, ACC.line, 0u};
+                vt = pv(SILU, line, 0x4u, m, T, lj, deps{}, pf);
+            }
+            if (lj == Lc && dts == Lc) {
+                last = pst(ACC, dst + s * T * dts, T * lj, deps{vt}, pf);
+            } else {
+                for (uint32_t t = 0; t < T; ++t)
+                    last = pst(ACC + t * lj, dst + (s * T + t) * dts + j0, lj, t == 0u ? deps{vt} : deps{}, pf);
+            }
+            ring.release(B, last);
+        }
+    }
+    return last;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------------------------
@@ -607,7 +676,7 @@ ticket kind_ssm_conv(const volatile uint32_t * args, uint32_t n_args, uint32_t k
     if (kflags != 0u) return ctx.fail(opl::RET_BAD_RECORD);
     kind_plan kp{};
     if (!plan_ssm_conv(w, n_args, ctx.pl, &kp)) return ctx.fail(kp.status);
-    return sconv_run(w, kp, d, ctx);
+    return min_u(kp.aux[0], kp.row_lines) >= SCONV_PAIR_LINES ? sconv_run_pair(w, kp, d, ctx) : sconv_run(w, kp, d, ctx);
 }
 
 ticket kind_gated_delta_net(const volatile uint32_t * args, uint32_t n_args, uint32_t kflags, deps d, kind_ctx & ctx) {

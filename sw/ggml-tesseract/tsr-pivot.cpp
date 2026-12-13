@@ -151,6 +151,34 @@ private:
     bool scratch_ = false;
 };
 
+// PV-22: the moved set A of a movable glue unit (the unit and its ancestors), when it holds matrix products and glue, and the unit B[0]
+// that it passes has MVM work: the second candidate puts the products of A first, then B[0], then the glue of A, then the rest of B. The
+// glue then runs under the stream of B[0], and the products of A (small ones, the beta / alpha product) have gone through the MVM unit
+// before it. The units of A keep their relative order inside each part. No unit of B is a pred of a unit of A, and B[0] precedes every unit
+// of A in the order, so B[0] reads none of them. A product of A that reads a glue unit of A would come in front of it: the candidate is
+// refused then. If a product reads a glue unit through other products, the last of them reads it directly, so the direct preds are enough.
+bool sunk_split(const std::vector<uint32_t> & A, const std::vector<uint32_t> & B, const std::vector<tsr_pivot_unit> & units) {
+    if (B.empty() || !has_mvm(units[B[0]])) return false;
+    bool mvm = false, glue = false;
+    for (uint32_t a : A) (has_mvm(units[a]) ? mvm : glue) = true;
+    if (!mvm || !glue) return false;
+    for (uint32_t a : A) {
+        if (!has_mvm(units[a])) continue;
+        for (uint32_t p : units[a].preds)
+            for (uint32_t q : A)
+                if (q == p && !has_mvm(units[q])) return false;
+    }
+    return true;
+}
+
+void sunk_order(const std::vector<uint32_t> & A, const std::vector<uint32_t> & B, const std::vector<tsr_pivot_unit> & units,
+                std::vector<uint32_t> & seg) {
+    for (uint32_t a : A) if (has_mvm(units[a])) seg.push_back(a);
+    seg.push_back(B[0]);
+    for (uint32_t a : A) if (!has_mvm(units[a])) seg.push_back(a);
+    seg.insert(seg.end(), B.begin() + 1, B.end());
+}
+
 }  // namespace
 
 bool tsr_pivot_valid(const std::vector<tsr_pivot_unit> & units, const std::vector<uint32_t> & order, std::string * why) {
@@ -232,7 +260,7 @@ tsr_pivot_result tsr_pivot_run(const std::vector<tsr_pivot_unit> & units, const 
         bool any = false;
         for (uint32_t i = 1; i < n; i++) {
             const uint32_t u = order[i];
-            if (!has_mvm(units[u]) && !(units[u].cls == TSR_PIVOT_BLOCK && units[u].movable)) continue;
+            if (!has_mvm(units[u]) && !((units[u].cls == TSR_PIVOT_BLOCK || units[u].cls == TSR_PIVOT_GLUE) && units[u].movable)) continue;
             const uint32_t lo = i > P.window ? i - P.window : 0;
             extend(i);
             const uint32_t e = (uint32_t) std::min<uint64_t>(n, (uint64_t) i + 1 + P.horizon);
@@ -245,6 +273,8 @@ tsr_pivot_result tsr_pivot_run(const std::vector<tsr_pivot_unit> & units, const 
             uint32_t count = 1;
             int64_t  best = INT64_MAX;
             uint32_t best_p = NONE;
+            bool     best_sunk = false;       // the variant that puts the glue part of the moved set behind the unit at p (PV-22)
+            const bool glue_move = units[u].cls == TSR_PIVOT_GLUE;
             for (int64_t pp = (int64_t) i - 1; pp >= (int64_t) lo; --pp) {
                 const uint32_t p = (uint32_t) pp, v = order[p];
                 if (need_st[v] == gen) {       // an ancestor: it joins the moved set (same order as the position after it)
@@ -261,7 +291,14 @@ tsr_pivot_result tsr_pivot_run(const std::vector<tsr_pivot_unit> & units, const 
                 seg.insert(seg.end(), B.begin(), B.end());
                 seg.insert(seg.end(), order.begin() + i + 1, order.begin() + e);
                 const int64_t sc = scored(p ? p - 1 : 0, seg.data(), seg.size(), look);
-                if (sc < best) { best = sc; best_p = p; }   // descending p: a tie keeps the least movement
+                if (sc < best) { best = sc; best_p = p; best_sunk = false; }   // descending p: a tie keeps the least movement
+                if (glue_move && sunk_split(A, B, units)) {
+                    seg.assign(order.begin() + (p ? p - 1 : 0), order.begin() + p);
+                    sunk_order(A, B, units, seg);
+                    seg.insert(seg.end(), order.begin() + i + 1, order.begin() + e);
+                    const int64_t sc2 = scored(p ? p - 1 : 0, seg.data(), seg.size(), look);
+                    if (sc2 < best) { best = sc2; best_p = p; best_sunk = true; }
+                }
             }
             if (best_p == NONE || score_id - best < P.threshold) continue;
 
@@ -270,8 +307,12 @@ tsr_pivot_result tsr_pivot_run(const std::vector<tsr_pivot_unit> & units, const 
             for (uint32_t j = best_p; j <= i; j++) (mv_st[order[j]] == gen ? A : B).push_back(order[j]);
             const uint32_t start = best_p ? best_p - 1 : 0;
             seg.assign(order.begin() + start, order.begin() + best_p);
-            seg.insert(seg.end(), A.begin(), A.end());
-            seg.insert(seg.end(), B.begin(), B.end());
+            if (best_sunk) {
+                sunk_order(A, B, units, seg);
+            } else {
+                seg.insert(seg.end(), A.begin(), A.end());
+                seg.insert(seg.end(), B.begin(), B.end());
+            }
             const uint32_t moved = (uint32_t) A.size();
             seg.insert(seg.end(), order.begin() + i + 1, order.end());
             const int64_t total = scored(start, seg.data(), seg.size(), NONE);
