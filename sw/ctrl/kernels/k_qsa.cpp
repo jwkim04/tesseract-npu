@@ -226,7 +226,7 @@ uint32_t isqrt12(uint32_t v) {
 // the sample's keys at the ranks r -+ m with m three standard deviations of a hypergeometric count (and 1) from r = K S / nv. One pass counts the
 // keys above the upper bound (and the NaN scores) and keeps the keys of the band in DTCM; the K-th largest is then the (K - count)-th largest of the
 // band. The result is exact whenever the counts say the band holds it (count < K <= count + band): the sample only chooses the bounds. False
-// (the radix runs) when it does not, when the band does not fit, when the selection's budget runs out, and for a row of fewer than 512 pools or a K above 32,767.
+// (the radix runs) when it does not, when no more than K pools have a score (the radix keeps them all), when the band does not fit, when the selection's budget runs out, and for a row of fewer than 512 pools or a K above 32,767.
 [[gnu::noinline]] bool band_select(const scan_t & s, uint32_t K, rx_t * o) {
     const uint32_t nv = s.nv;
     if (nv < 512u || K >= 32768u) return false;
@@ -274,6 +274,7 @@ uint32_t isqrt12(uint32_t v) {
     for (; j < nv; ++j, p += 4) visit(*p);
     if (q > qe) return false;
     const uint32_t nb = uint32_t(q - b);
+    if (nv - n_nan <= K) return false;       // a row that keeps every non-NaN pool is the radix's (all): the result is the same there
     if (above >= K || above + nb < K) return false;
     uint32_t t;
     if (!nth_desc(b, int32_t(nb), int32_t(K - above - 1u), &t)) return false;

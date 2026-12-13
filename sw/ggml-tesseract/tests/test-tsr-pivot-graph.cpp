@@ -1891,9 +1891,10 @@ struct qsa_layer {
     ggml_tensor *li = nullptr, *sel = nullptr, *top_k = nullptr, *mm_q = nullptr, *mm_k = nullptr, *mm_v = nullptr;
     ggml_tensor *use_q = nullptr, *use_k = nullptr, *use_v = nullptr, *fa = nullptr;   // the consumers of the projections, the attention
     ggml_tensor *view_q = nullptr, *view_k = nullptr;                                   // the plumbing the attention reads q and k through
+    ggml_tensor *rd = nullptr;                                                           // shared: another node in front of the attention reading q's RESHAPE
     ~qsa_layer() { if (ctx != nullptr) ggml_free(ctx); }
 };
-static void build_qsa_layer(qsa_layer & b, int64_t T) {
+static void build_qsa_layer(qsa_layer & b, int64_t T, bool shared = false) {
     ggml_init_params ip = { 64u << 20, nullptr, true };
     b.ctx = ggml_init(ip);
     ggml_context * c = b.ctx;
@@ -1957,7 +1958,38 @@ static void build_qsa_layer(qsa_layer & b, int64_t T) {
     ggml_build_forward_expand(b.gf, b.use_v);
     ggml_build_forward_expand(b.gf, cpy);
     ggml_build_forward_expand(b.gf, scat);
+    if (shared) {
+        b.rd = ggml_scale(c, b.view_q->src[0], 2.0f);
+        ggml_build_forward_expand(b.gf, b.rd);
+    }
     ggml_build_forward_expand(b.gf, b.fa);
+}
+
+// every source of a node that is in the graph stands in front of it
+static bool sources_first(const ggml_cgraph * cg) {
+    std::map<const ggml_tensor *, int> at;
+    for (int i = 0; i < cg->n_nodes; ++i) at[cg->nodes[i]] = i;
+    for (int i = 0; i < cg->n_nodes; ++i)
+        for (int q = 0; q < GGML_MAX_SRC; ++q) {
+            const ggml_tensor * s = cg->nodes[i]->src[q];
+            const auto it = s != nullptr ? at.find(s) : at.end();
+            if (it != at.end() && it->second >= i) return false;
+        }
+    return true;
+}
+
+// PV-25: a view that another node in front of the attention reads stays where it is (the sink would put it behind its reader)
+static void test_qsa_shared_view(int64_t T) {
+    qsa_layer b;
+    build_qsa_layer(b, T, true);
+    CHECK(sources_first(b.gf));
+    const ggml_tensor * rs = b.view_q->src[0];
+    CHECK(node_index(b.gf, rs) < node_index(b.gf, b.rd) && node_index(b.gf, b.rd) < node_index(b.gf, b.fa));
+    CHECK(node_index(b.gf, b.fa) - node_index(b.gf, b.view_q) > 1);       // not yet right before the attention
+    const std::vector<ggml_tensor *> orig = nodes_of(b.gf);
+    tsr_pivot_sink_attention_views(b.gf);
+    CHECK(nodes_of(b.gf) == orig);
+    CHECK(sources_first(b.gf));
 }
 
 static void test_qsa_layer(int64_t T) {
@@ -1968,6 +2000,7 @@ static void test_qsa_layer(int64_t T) {
     CHECK(node_index(b.gf, b.view_q) < node_index(b.gf, b.li));       // the attention's plumbing stands in front of the mask chain, as llama.cpp expands it
     // the pass puts it before the attention first (the graph it analyses and remembers), and a second call changes nothing
     tsr_pivot_sink_attention_views(b.gf);
+    CHECK(sources_first(b.gf));
     CHECK(node_index(b.gf, b.fa) - node_index(b.gf, b.view_k) == 1 && node_index(b.gf, b.fa) - node_index(b.gf, b.view_q) == 3);
     CHECK(node_index(b.gf, b.view_q) > node_index(b.gf, b.sel));
     const std::vector<ggml_tensor *> orig = nodes_of(b.gf);
@@ -2241,6 +2274,8 @@ int main(int argc, char ** argv) {
     test_moves_qwen(64);
     test_qsa_layer(1);
     test_qsa_layer(4);
+    test_qsa_shared_view(1);
+    test_qsa_shared_view(4);
     test_hc_mix_unit();
     for (bool snap : { false, true }) {
         test_replay_layer(1, false, snap);

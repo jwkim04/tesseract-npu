@@ -404,6 +404,17 @@ void test_lead() {
     tsr_pivot_result rw = tsr_pivot_run(w);
     CHECK(rw.ok && rw.order == rn.order && rw.cycles_after == rn.cycles_after && rw.moves.size() == rn.moves.size());
     CHECK(rw.order == (order_t{ 0, 1, 2, 5, 3, 4, 6, 7, 8 }));
+    // ... and when both searches end with the same model time: the search without the lead is kept (PV-25). The unit 2 leads in front of 1 here
+    // without a change of the time (glue only), so the two orders differ and cost the same
+    units_t t;
+    t.push_back(glue(1000, {}));
+    t.push_back(glue(2000, {0}));
+    t.push_back(glue(3000, {0}));
+    CHECK(tsr_pivot_eval(t, order_t{ 0, 2, 1 }) == tsr_pivot_eval(t, identity(3)));
+    tsr_pivot_result rt = tsr_pivot_run(t);
+    t[2].before = 1;
+    tsr_pivot_result rl = tsr_pivot_run(t);
+    CHECK(rt.ok && rl.ok && rt.order == identity(3) && rl.order == rt.order && rl.cycles_after == rt.cycles_after && rl.moves.empty());
     // a lead target that is not before the unit is ignored
     units_t z = graph_lead();
     z[6].before = 7;

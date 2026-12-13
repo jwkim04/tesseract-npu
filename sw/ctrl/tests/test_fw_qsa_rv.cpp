@@ -37,6 +37,7 @@
 #include <array>
 #include <cmath>
 #include <functional>
+#include <map>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -233,6 +234,8 @@ struct run_obs {
     uint32_t done[7];
 };
 
+std::map<std::string, uint64_t> g_fixed_cycles;       // the core cycles of each case on the fixed schedule, for the checks that compare two
+
 bool run_case(const qcase & q, const char * sched, const std::vector<std::vector<uint8_t>> & want, run_obs * out) {
     tsr_sim_opts so;
     memset(&so, 0, sizeof(so));
@@ -321,6 +324,7 @@ bool run_case(const qcase & q, const char * sched, const std::vector<std::vector
         const tsr_race_report * rr = nullptr;
         const size_t reports = tsr_sim_race_reports(sim, &rr);
         CHECK(reports == 0, "%s [%s]: %zu race reports", q.name.c_str(), sched, reports);
+        if (strcmp(sched, "fixed") == 0) g_fixed_cycles[q.name] = h.cycles;
         printf("%s [%s]: %zu ops, %llu core cycles, %llu RV instructions\n", q.name.c_str(), sched, q.recs.size(), (unsigned long long)h.cycles,
                (unsigned long long)out->o.instret);
     }
@@ -444,7 +448,7 @@ void make_planes(qcase & q, rng_t * r, uint32_t n_raw, uint32_t n_mem, bool pool
 // ---------------------------------------------------------------------------------------------
 // QSA_SELECT cases
 // ---------------------------------------------------------------------------------------------
-enum dist_t { D_RAND, D_TIES, D_ZERO, D_SAME, D_SPECIAL, D_TINY, D_RAMP, D_MANYZERO, D_TOPTIES, D_GRID, D_PERIOD, D_HALVES, D_NAN10, D_NAN70, D_STRIDE16, D_NAN1 };
+enum dist_t { D_RAND, D_TIES, D_ZERO, D_SAME, D_SPECIAL, D_TINY, D_RAMP, D_MANYZERO, D_TOPTIES, D_GRID, D_PERIOD, D_HALVES, D_NAN10, D_NAN70, D_STRIDE16, D_NAN1, D_FIN512, D_FIN513 };
 
 struct rowp {
     bool linear = true;
@@ -500,6 +504,9 @@ uint32_t draw(rng_t * r, dist_t d, uint32_t j, uint32_t n) {
         case D_STRIDE16: return (j & 15u) == 3u ? f2b(5.0f + float(std::fabs(rng_normal(r)))) : f2b(float(std::fabs(rng_normal(r))));
         case D_NAN10: return rng_below(r, 10) == 0 ? (rng_below(r, 2) == 0 ? 0x7FC00000u : 0xFFC00001u) : f2b(float(std::fabs(rng_normal(r))) * 2.0f);
         case D_NAN1: return rng_below(r, 100) == 0 ? (rng_below(r, 2) == 0 ? 0x7FC00000u : 0xFFC00001u) : f2b(float(std::fabs(rng_normal(r))) * 2.0f);
+        // the first 512 (or 513) pools score, the rest are NaN: with K = 512 the radix keeps every candidate of the first row (all)
+        case D_FIN512: return j < 512u ? f2b(float(std::fabs(rng_normal(r))) * 2.0f) : 0x7FC00000u;
+        case D_FIN513: return j < 513u ? f2b(float(std::fabs(rng_normal(r))) * 2.0f) : 0x7FC00000u;
         case D_NAN70: return rng_below(r, 10) < 7 ? 0x7FC00000u : f2b(float(std::fabs(rng_normal(r))) * 2.0f);
     }
     return 0u;
@@ -682,6 +689,10 @@ std::vector<selp> select_cases() {
     v.push_back({ "band-large", 1, 110000, 512, 25000, { lin(0, 19999, 3, D_RAND), lin(0, 20000, 0, D_RAND), lin(1, 24000, 2, D_PERIOD), lin(0, 26000, 0, D_HALVES) } });
     v.push_back({ "band-small-k", 4, 16384, 64, 4200, { lin(0, 512, 3, D_RAND), lin(0, 511, 0, D_RAND), lin(0, 600, 1, D_RAND), lin(0, 2000, 3, D_RAND), lin(1, 2000, 1, D_SPECIAL), lin(2, 1500, 2, D_GRID), lin(0, 4000, 0, D_TIES) } });
     // one row per case, K = 512, for the cycle counts of the record (the "core cycles" of the run line, with --only meas-)
+    // a row of nv > K pools with at most K scores (the rest NaN) is the radix's, which keeps them all; one score more and the band takes the row (the mask
+    // is the same). The band's pass is cheaper than the radix's here, and that is how the test tells the two apart
+    v.push_back({ "defer-k", 1, 8192, 512, 1500, { lin(0, 1440, 0, D_FIN512) } });
+    v.push_back({ "defer-k1", 1, 8192, 512, 1500, { lin(0, 1440, 0, D_FIN513) } });
     v.push_back({ "meas-512", 1, 8192, 512, 1100, { lin(0, 512, 0) } });
     v.push_back({ "meas-513", 1, 8192, 512, 1100, { lin(0, 513, 0) } });
     v.push_back({ "meas-2048", 1, 16384, 512, 2100, { lin(0, 2048, 0) } });
@@ -1262,6 +1273,15 @@ int main(int argc, char ** argv) {
         return 2;
     }
     for (auto & q : cases) run_scheds(q);
+    if (group == "select") {
+        // the radix keeps every candidate of a row of at most K scores; the band takes one of K + 1: the radix costs more
+        for (uint32_t tm : tmaxs) {
+            const std::string t = "-tmax" + std::to_string(tm);
+            const auto a = g_fixed_cycles.find("select-defer-k" + t), b = g_fixed_cycles.find("select-defer-k1" + t);
+            if (a == g_fixed_cycles.end() || b == g_fixed_cycles.end()) continue;
+            CHECK(a->second > b->second + b->second / 16u, "a row of K scores took %llu cycles and one of K + 1 scores %llu: the first must be the radix's", (unsigned long long)a->second, (unsigned long long)b->second);
+        }
+    }
     if (group != "errors") printf("stack: the deepest launch reached %u of %u bytes\n", g_stack_depth, STACK_BYTES);
     return test_finish(("fw_qsa_rv_" + group).c_str());
 }
