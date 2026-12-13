@@ -1295,9 +1295,9 @@ FA is commutative, so the sum is ((e_0 + e_1) + e_2) ..., the order of the ADD c
 broadcast computes it (`tsr_fmul`, VU §6): the bits of the unfused records. The reference is the unfused sequence
 (`mul_mat_id_ref`). The builder takes the group by structure (`tsr_moe_fold_match`: a MUL_MAT_ID read only by the MUL, the MUL read
 only by its views, each view by one ADD of the chain) when the MUL_MAT_ID has one token and the image has the kind; the MUL and
-the ADDs have no record, the last ADD's tensor is the record's DST. The nodes of the group must follow each other with nothing else
-between them: the record writes the last ADD's tensor where the MUL_MAT_ID is, and ggml-alloc gave that tensor its place at the last
-ADD. The record reads its inputs before its one ST, so a DST over a dead input is safe. Tests: `fw_kernels_moe_rv` (the `fold` suite against the references: scale table, any weights, ids and
+the ADDs have no record, the last ADD's tensor is the record's DST. The nodes of the group must follow each other with no node that
+does work between them (a view node may lie there; PV-23 puts the view of the router's weights in front of the MUL): the record writes
+the last ADD's tensor where the MUL_MAT_ID is, and ggml-alloc gave that tensor its place at the last ADD. The record reads its inputs before its one ST, so a DST over a dead input is safe. Tests: `fw_kernels_moe_rv` (the `fold` suite against the references: scale table, any weights, ids and
 weights from a MOE_ROUTE), `fw_kernels_moe_rv_errors`, `ggml_tesseract_moe_fold` (the same graphs with the fold off and on, bit
 for byte). The knob `TSR_MOE_FOLD=0` turns the group off.
 

@@ -4067,8 +4067,20 @@ bool tsr_moe_fold_match(const ggml_cgraph * cg, int i, tsr_moe_fold * out) {
         at = a;
     }
     // nothing else lies in the span: the record writes the last ADD's tensor where the MUL_MAT_ID is, and ggml-alloc gave that tensor its place
-    // at the last ADD, so a node between them could read a tensor that the sum then overwrites (the MUL_MAT_ID, the MUL, the views and the ADDs)
-    if (g.adds.back() - i + 1 != 2 * nu + 1) return false;
+    // at the last ADD, so a node between them could read a tensor that the sum then overwrites (the MUL_MAT_ID, the MUL, the views and the ADDs).
+    // A view node of another tensor does no work and reads nothing at run time, so it may lie there: Tesseract Pivot puts the view of the
+    // router's weights (the operand of the MUL) in front of the MUL, between the MUL_MAT_ID and the MUL (PV-23)
+    {
+        std::vector<char> own((size_t) (g.adds.back() - i + 1), 0);
+        own[0] = own[(size_t) (g.mul - i)] = 1;
+        for (const ggml_tensor * v : view) own[(size_t) (tsr_index_of(cg, v) - i)] = 1;
+        for (int a : g.adds) own[(size_t) (a - i)] = 1;
+        for (int j = i + 1; j < g.adds.back(); ++j) {
+            if (own[(size_t) (j - i)]) continue;
+            const ggml_tensor * x = cg->nodes[j];
+            if (!tsr_node_is_noop(x) || x->op == GGML_OP_NONE || x->src[0] == mm || x->src[0] == mul) return false;
+        }
+    }
     *out = g;
     return true;
 }

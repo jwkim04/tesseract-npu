@@ -2143,7 +2143,8 @@ static void test_supports_refusals() {
             ggml_tensor * wts = c.f32(1, NU, 0x500000, "weights");
             ggml_tensor * mm = ggml_mul_mat_id(c.ctx, W, x, ids);
             mm->data = fake_at(0x300000);
-            ggml_tensor * ex = ggml_mul(c.ctx, mm, wts);
+            // order 3: the weights reach the MUL through a view of the router's result, which Tesseract Pivot puts between the MUL_MAT_ID and the MUL (PV-23)
+            ggml_tensor * ex = ggml_mul(c.ctx, mm, order == 3 ? ggml_view_2d(c.ctx, wts, 1, NU, wts->nb[1], 0) : wts);
             ex->data = fake_at(0x310000);
             ggml_cgraph * cg = ggml_new_graph(c.ctx);
             ggml_build_forward_expand(cg, ex);
@@ -2154,7 +2155,7 @@ static void test_supports_refusals() {
             }
             ggml_tensor * acc;
             if (order == 2) ggml_build_forward_expand(cg, ggml_scale(c.ctx, x, 2.0f));   // a node of its own between the views and the adds
-            if (order == 0 || order == 2) {                    // ((v0 + v1) + v2): the slot order
+            if (order == 0 || order == 2 || order == 3) {      // ((v0 + v1) + v2): the slot order
                 acc = ggml_add(c.ctx, v[0], v[1]);
                 ggml_build_forward_expand(cg, acc);
                 acc = ggml_add(c.ctx, acc, v[2]);
@@ -2201,6 +2202,15 @@ static void test_supports_refusals() {
             ggml_cgraph * cg = build(c, 2, false, &mm, &last, &w);
             tsr_moe_fold fo;
             CHECK(!tsr_moe_fold_match(cg, node_index(cg, mm), &fo));
+        }
+        {
+            gctx c;                                            // a view node between the MUL_MAT_ID and the MUL does no work: the group stays
+            ggml_tensor *mm, *last, *w;
+            ggml_cgraph * cg = build(c, 3, false, &mm, &last, &w);
+            const int im = node_index(cg, mm);
+            CHECK(ggml_graph_node(cg, im + 1)->op == GGML_OP_VIEW && ggml_graph_node(cg, im + 2)->op == GGML_OP_MUL);
+            tsr_moe_fold fo;
+            CHECK(tsr_moe_fold_match(cg, im, &fo) && fo.mmid == im && fo.mul == im + 2 && fo.adds.size() == (size_t) NU - 1 && ggml_graph_node(cg, fo.adds.back()) == last);
         }
         {
             gctx c;                                            // the MUL's result has another reader: no group
