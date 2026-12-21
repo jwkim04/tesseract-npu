@@ -81,6 +81,11 @@ if ("${TSR_SIM_DEFS}" MATCHES "TSR_SIM_HAVE_RACE")               # the same with
     set_tests_properties(sim_queue_race PROPERTIES ENVIRONMENT TSR_SIM_RACE=fatal TIMEOUT 120)
 endif()
 
+# The clear point ages out (CC §8.3, SW-144) with no test hook: 2^27 real pushes after a QCLEAR.
+tsr_sim_test(sim_aging_slow test_sim_aging_slow.c tsr_sim tsr_ref)
+add_test(NAME sim_aging_slow COMMAND sim_aging_slow)
+set_tests_properties(sim_aging_slow PROPERTIES LABELS slow TIMEOUT 1800)
+
 # The transport target is defined in sw/transport (added after sw/sim); names resolve at generate time.
 tsr_sim_test(sim_transport test_sim_transport.c tsr_transport tsr_sim tsr_ref)   # sim transport + TSR_* env
 add_test(NAME sim_transport COMMAND sim_transport ${TSR_SIM_TEST_SCRATCH})

@@ -434,6 +434,7 @@ enum { TSR_MODEL_DM = 0, TSR_MODEL_DBG = 1, TSR_MODEL_RACE = 2, TSR_MODEL_TRACE 
 void ** tsr_sim_model_slot(tsr_sim * sim, int id);
 void tsr_dm_attach(tsr_sim * sim);      void tsr_dm_detach(tsr_sim * sim);      // tsr_dm.c
 void tsr_dbg_attach(tsr_sim * sim);     void tsr_dbg_detach(tsr_sim * sim);     // tsr_dbg.c
+void tsr_dbg_test_resync(tsr_sim * sim);                                              // after a test hook moved the push index
 void tsr_race_attach(tsr_sim * sim);    void tsr_race_detach(tsr_sim * sim);    // tsr_race.c
 // tsr_sim_cap_read / _write pass every call (capture on or off) to the attached race
 // detector: the exact DRAM beats a running op's exec touches (its DRAM access set, SW §4.6).
@@ -600,6 +601,33 @@ int      tsr_sim_log_rv(const tsr_sim * sim);
 int      tsr_sim_log_words(const tsr_sim * sim);
 void     tsr_sim_log_line(tsr_sim * sim, const char * fmt, ...) __attribute__((format(printf, 2, 3)));
 
+// Counter ageing (tests only; internal: not in tsr_sim.h, no environment variable reaches it, so no process but a test
+// that includes this header ages a simulator). The per-unit sequence counters, the push index and the clear point
+// decide the dispatcher's "pushed before the last QCLEAR" rule (CC §8.3), and a test cannot push 2^27 real entries
+// cheaply. The calls act on the architectural counters of the units 0..5 (DMA, QACT, MVM, VU, ATT, SYNC) and leave
+// everything else alone. The debug model follows the push index (its history of earlier pushes is not shadowed).
+//   tsr_q_test_seq_skip   n[u] ops of every unit u are pushed, dispatched and completed without error and without a
+//                         QCLEAR (ISSUED_SEQ, the dispatcher count, DONE_SEQ and the push index advance by n[u]; the clear
+//                         point stays). Only with the queues and the issue FIFO idle, and no count for an absent unit:
+//                         0 done, 1 refused
+//   tsr_q_test_seq_init   the state after `value` ops of the unit and a QCLEAR: counters and clear point = value
+//                         (mod 2^28); 0 done, 1 refused (not a unit, or the unit absent)
+//   tsr_q_test_pidx_init  the push index (ISSUE_PIDX, Q_PIDX) = pidx; 0 done, 1 refused (units not idle)
+//   tsr_q_test_config     the same from strings (NULL or empty = none), for a run through the control core; 0 done, 1 bad
+//                         value (err filled, nothing after the bad entry applied). Call it before the image boots.
+//     init   "u:v[,u:v...]" the counters of the present unit u (0..5) start at v < 2^28; "p:v" the push index
+//     skip   "L:n0[,n1...][;L:n0...]" before the L-th launch push (1-based; the first one at or after it that finds the
+//            units idle and no launch running) skip n_u ops of unit u, the counts in unit order and only for present
+//            units; at most TSR_TEST_SKIPS_MAX entries
+//     every  "n0[,n1...]" the same skip before every launch push
+//   tsr_q_test_unapplied  the scheduled skips not applied (no launch push found the units idle and the hart waiting for
+//                         it) plus the skips before a launch that were refused: a test asserts 0 when its run is over
+int      tsr_q_test_seq_skip(tsr_sim * sim, const uint32_t n[TSR_NUM_UNITS]);
+int      tsr_q_test_seq_init(tsr_sim * sim, uint32_t u, uint32_t v);
+int      tsr_q_test_pidx_init(tsr_sim * sim, uint32_t pidx);
+int      tsr_q_test_config(tsr_sim * sim, const char * init, const char * skip, const char * every, char * err, size_t n);
+uint32_t tsr_q_test_unapplied(const tsr_sim * sim);
+
 #ifdef __cplusplus
 }
 #endif
@@ -691,6 +719,8 @@ typedef struct tsr_rvview {
 typedef struct tsr_lis_slot { int id; tsr_q_listener fn; void * ctx; } tsr_lis_slot;
 typedef struct tsr_acc_slot { int id; tsr_sim_acc_fn fn; void * ctx; } tsr_acc_slot;
 
+#define TSR_TEST_SKIPS_MAX 16u   // scheduled skips of tsr_q_test_config
+
 struct tsr_sim {
     // configuration and memories
     tsr_config cfg;
@@ -775,6 +805,15 @@ struct tsr_sim {
     int        hold_rv;         // RISC-V hold source (QCTRL QHOLD, in push order)
     int        abort_active;    // a QABORT since the last QCLEAR (CC §9.2)
     int        err_any;         // some unit in error state (ERR_IRQ edge)
+    // Test hooks, counter ageing (tsr_sim_int.h "Counter ageing"): all off unless a test configures them.
+    struct tsr_test_skip {          // one scheduled skip: before launch push `launch` (1-based), unit counts n[u]
+        uint32_t launch, n[TSR_NUM_UNITS];
+        int      done;
+    } test_skip[TSR_TEST_SKIPS_MAX];
+    uint32_t   test_skip_n;
+    uint32_t   test_every[TSR_NUM_UNITS];   // skip before every launch push
+    int        test_every_on;
+    uint32_t   test_every_refused;          // skips before a launch push that the units refused
 
     // time base
     uint64_t   now;
@@ -824,6 +863,7 @@ void     tsr_q_abort(tsr_sim * sim);                          // QABORT (any sou
 int      tsr_q_host_clear(tsr_sim * sim, int rv_quiet);       // host QCLEAR: 0 done, 1 refused
 void     tsr_q_clear_all(tsr_sim * sim, const uint32_t * clear_pt);   // QCLEAR effects (NULL: current counts)
 void     tsr_q_rv_reset(tsr_sim * sim);                       // clk_rv-side resets of the RISC-V reset sequence
+void     tsr_q_test_launch(tsr_sim * sim);                    // at a launch push: apply the scheduled skips
 // The RISC-V-side view (random schedule, §5b): note = record the core state if it changed (after
 // every change outside a time point: host CSR writes, control-window accesses, RV state reports);
 // flush = the view equals the core state now (the hart leaves reset, CC §12.2). No-ops when fixed.

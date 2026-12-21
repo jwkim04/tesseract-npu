@@ -93,6 +93,13 @@ that configure the simulated core behind the `sim` transport (`TSR_SIM_TMAX`, `_
 parse makes `tsr_sim_create_opts` fail with a message, and a field of `tsr_sim_opts` that is set wins over the
 variable.
 
+The counter-ageing hooks are for tests and are internal: `tsr_sim_int.h` ("Counter ageing"), no public header and no environment
+variable. The dispatcher judges a ticket more than 2^27 pushes past its unit's clear point as stale (CC §8.3), and a test cannot push
+that many entries. `tsr_q_test_config` starts the counters of unit `u` (and its clear point) at `v` and the push index at `p`, adds `n_u`
+pushes to every present unit `u` (units 0 to 5 in order, no QCLEAR, no error) at the first launch push from the `L`-th on that finds the
+units idle and the control core waiting, or before every launch. `tsr_q_test_unapplied` counts the skips that were never applied. The
+debug model follows the push index (its history of the skipped pushes stays empty). A value that does not parse, or a count for an absent unit, is refused.
+
 ## Use and test
 
 `TSR_DEVICE=sim` (the default) opens the simulator in-process behind the core CSR port, and `TSR_DEVICE=mock` puts it

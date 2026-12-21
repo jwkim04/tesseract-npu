@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versioning i
 
 ## [Unreleased]
 
+### Fixed
+
+- A long process that never had a device error failed with `BAD_DEP` (ERR_INFO 0) on the first op with a fresh dependency once a unit had taken more than 2^27 pushes since the runtime's last QCLEAR. The dispatcher judges a ticket more than 2^27 pushes past its unit's clear point as stale, and only a QCLEAR moves the clear point. The runtime's R9 now also QCLEARs when `ISSUE_PIDX` is 2^24 past its last QCLEAR (one SYNC push every 2^24 pushes, with the queues idle), and logs a launch that pushes 2^27 - 2^24 entries or more. No output changes. A launch must push fewer than 2^27 - 2^24 entries (`docs/design/01-execution-model.md` §4.7, SW-144).
+- The transport writes `DBG_CTRL.HIST_CLEAR` at every normal open, so each process re-arms the dispatch history freeze and its first error is kept in the ring. An open that finds the ring frozen by an earlier process says so before it clears it. A `TSR_ATTACH` open does not write it.
+
 ## [1.10.0] - 2026-12-13
 
 Basis ABI 1. Targets Tesseract Core capability 1.0. Faster decode of Qwen4 35B-A3B and of the MoE models, from the

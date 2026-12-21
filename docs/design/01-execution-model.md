@@ -345,12 +345,17 @@ on them (contracts in SW §7):
 - R7 Result. Find the first error by the smallest `ERR_PIDX` over the units in error state (CC §9.5).
   Read PLAT_ERR from `LQ_FLAGS`. Fill r0–r7 by the precedence of §4.4.
 - R8 Answer. Wait until `LCQ_FREE` ≠ 0 (WFI on `irq_fast[3]`), then post with ANSWER = 1.
-- R9 Clear. If any unit is in error state, push `qclear()` and join it before R2.
+- R9 Clear. If any unit is in error state, or `ISSUE_PIDX` is 2^24 or more past its value before the runtime's last
+  `qclear()`, push `qclear()` and join it before R2. The second condition keeps every unit below 2^27 pushes
+  past its clear point, where the dispatcher's "pushed before the last QCLEAR" rule stops working (CC §8.3), as long
+  as a launch pushes fewer than 2^27 - 2^24 entries. It counts pushes, not time, so it does not depend on the
+  schedule (SW-144).
 - R10. `RT_STATE` := IDLE; continue at R2.
 
 Further rules for the runtime and for kernels:
 
 - Kernels never pop and never post answers. They may post events (types 0xC0–0xFF, ANSWER = 0).
+- A launch pushes fewer than 2^27 - 2^24 entries (CC §8.3, SW-144); R9 logs one that does not.
 - Kernels never leave an op running at return: R6 enforces this. This is what makes ACTIVE the exact
   PERF window (§6).
 - Long kernels poll `tsr::stop_requested()` (STOP_VALID and their sequence covered) at their own safe
@@ -771,7 +776,7 @@ The CSR fields are 8 bits wide. Only 0–15 are used, so the internal width stay
 | 8 | `ABORTED` | the entry completed without running: a QABORT (from the host, the RISC-V, a cancel, a RISC-V reset or `SOFT_RESET`), or its unit was in error state | 0 |
 | 9, 10 | | reserved (retired `LOOP_NEST`, `WAIT_TIMEOUT`), never raised | |
 | 11 | `DEP_FAILED` | a dependency completed with an error | 0 |
-| 12 | `BAD_DEP` | a dependency on a ticket not pushed yet, on unit 6–14 or an absent unit, or below its unit's clear point | 0 |
+| 12 | `BAD_DEP` | a dependency on a ticket not pushed yet, on unit 6–14 or an absent unit, or below its unit's clear point (a ticket more than 2^27 pushes after the clear point also counts as below it: CC §8.3; the runtime prevents it, §4.7 R9) | 0 |
 | 13 | `OPERAND` | an operand value outside the range its op defines, other than K, T and the address ranges (for example n = 0 where that is forbidden, a TOPK k above its limit, an unsupported head dimension); used by VU and AT ops only | the offending value |
 | 14, 15 | | reserved | |
 
@@ -918,7 +923,7 @@ U200).
 
 ### 10.1 C API (`tsr_transport.h`)
 
-The API is `tsr_transport_open(kind)` (`SOFT_RESET` and bind, unless `TSR_ATTACH=1`), `_close`, `_name`,
+The API is `tsr_transport_open(kind)` (`SOFT_RESET`, bind and `DBG_CTRL.HIST_CLEAR`, unless `TSR_ATTACH=1`), `_close`, `_name`,
 `_config`, `_write` and `_read` (per-channel DRAM), `_csr_read` and `_csr_write`; `tsr_image_open` (checks the
 segments and `.note.tsr`), `_close`, `_kernel` (index or -1), `_id` (64-bit); `tsr_transport_boot(t, img)` (warm
 if possible, else cold; HELLO checked); `tsr_transport_launch(t, {type, flags, kernel, arg[7]}, &seq)` (blocks

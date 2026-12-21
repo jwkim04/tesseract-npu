@@ -74,7 +74,8 @@ by SW §9.1 and DB §4.1, §6.1, §6.3, §7.3-§7.4, §9.2.
   counters (`LQ_SEQ`, `LCQ_RD`, `LOG_RD`) and the `LQ_W` shadow are read from the device, because the rings keep
   counting across processes and only a card reset zeroes them. Unless `TSR_ATTACH=1` it then writes
   `SOFT_RESET`, waits for `SR_BUSY` = 0 (`TSR_RESET_MS`), which stops a control core left running by an earlier
-  process and discards the records it left unread, and binds the channels. A debug configuration left armed
+  process and discards the records it left unread, binds the channels and, with a DBG block, writes `DBG_CTRL.HIST_CLEAR`
+  (DB §5.6; a frozen history ring is reported first). A debug configuration left armed
   (DB keeps it across `SOFT_RESET`) is reported, and every wait then reads `DBG_STATUS` at its backoff polls.
 - Bind. `MEM_EN` = 0, the `ch<c>_base` registers, `MEM_EN` = 1, checked. The open fails with "bind failed" if
   `MEM_EN` does not read back 1, `ADAPTER_STATUS` shows a misaligned or locked base, or a base reads back

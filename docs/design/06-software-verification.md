@@ -267,7 +267,8 @@ The simulator API is `sw/sim/include/tsr_sim.h`: `tsr_sim_create(cfg, opts)` wit
 `_HALT`, `_RESET`, `_QIDLE`, `_BUDGET`), `tsr_sim_dram`, `tsr_sim_spm`, `tsr_sim_now`, launch capture
 (`tsr_sim_capture_launch`, `_take`), race reports, and the RISC-V debug view. The test hooks `tsr_sim_push`
 (an `ISSUE_PUSH` returning the ticket), `tsr_sim_qctrl` and `tsr_sim_run_until_idle` are never reachable through
-`tsr_transport` (D15, SW-19). `tsr_config` includes `itcm_bytes`, `dtcm_bytes`, `ctl_id` and the queue depths.
+`tsr_transport` (D15, SW-19), and neither are the counter-ageing hooks of SW-144 (`tsr_q_test_*` in `tsr_sim_int.h`; no
+environment variable reaches them). `tsr_config` includes `itcm_bytes`, `dtcm_bytes`, `ctl_id` and the queue depths.
 
 ### 4.9 Environment (simulator and `sim` transport)
 
@@ -531,7 +532,8 @@ invalid and covered by a watermark answers BAD_DESC, by EX §4.4's precedence (B
 - R7 Result. First error = smallest `ERR_PIDX` over the units in error state; PLAT_ERR from `LQ_FLAGS`; status by
   EX §4.4's precedence. RET is the kernel's int32 return value.
 - R8 Answer. WFI on `irq_fast[3]` while `LCQ_FREE` = 0; post DONE with ANSWER = 1.
-- R9 Clear. If any unit is in error state, push `qclear()` and join it.
+- R9 Clear. If any unit is in error state, or `ISSUE_PIDX` is 2^24 or more past its value before the runtime's last
+  `qclear()`, push `qclear()` and join it (EX §4.7 R9, SW-144). A launch that pushes 2^27 - 2^24 entries or more is logged.
 - R10. `RT_STATE` := IDLE; continue at R2. Debug builds assert `QSTATUS.QIDLE` here.
 
 There is no mailbox, no STOP or BYE and no LOGCTL message: a soft stop is EX's `LQ_STOP` watermark (kernels
@@ -1926,7 +1928,8 @@ Protocol layer (`tsr_kdev.cpp`, SW-18). One implementation serves every kind and
      on across processes, only a card reset zeroes them.
   4. Unless `TSR_ATTACH=1`: `SOFT_RESET` and wait `SR_BUSY` = 0 (`TSR_RESET_MS`), which stops a control core left
      running by an earlier process and discards the records and log words it left unread (counted in one
-     message, not decoded); then bind (channel bases, `MEM_EN`, EX §9.2).
+     message, not decoded); then bind (channel bases, `MEM_EN`, EX §9.2); then, with a DBG block, write
+     `DBG_CTRL.HIST_CLEAR` (DB §5.6), after a message if the history ring was frozen.
   5. If DB's configuration is armed (`SERIAL`, `ERR_STOP`, `HUNG_STOP`, `HALT_ON_BOOT`, an enabled TBP, a stop:
      DB keeps them across `SOFT_RESET`, DB §7.3), report it; every wait then reads `DBG_STATUS` and `DBG_CFG` at
      its backoff polls, as with `TSR_TILE_SERIAL=1` or a debugger's CSR write.
@@ -2547,6 +2550,7 @@ cut into several launches by the 256-line preload area, and a FLASH_ATTN of more
 | SW-141 | `TSR_SIM_CARD=k4dual` and `k4qpipe` set the memory rate of the MVM cycle model to 1.4 weight beats per cycle and channel unless `TSR_SIM_MEM_RATE` is set; `k4full` and the plain simulator keep the unbounded memory | The card delivers about 1.4 weight beats per cycle and channel over both ports of a stream; with the unbounded memory the simulator runs MVMs fast, and an order that overlaps work with an MVM looks better than it is. Results never depend on the rate. The tests that hold cycle counts of the card configuration check ratios and sums, or set the rate themselves |
 | SW-142 | HC_MIX: the first RED.SUMSQ of a tile depends on the load of `x` and the first VOP.MULCB on the load of the norm weight | The sum of squares reads `x` alone, so it can run while the weight loads. The DMA queue is in order, so one ticket per load implies the earlier loads. The same ops in the same order: the results do not change |
 | SW-143 | The profile report skips a launch that has no dumped plan (plan 0, the chunk of a staged prefill) when it groups the launches by plan | The dump's launch log has such launches between the launches of a prefill; the report's table of launch groups indexed their plan and stopped |
+| SW-144 | R9 also QCLEARs when `ISSUE_PIDX` is 2^24 or more past its value before the runtime's last QCLEAR (boot or R9); a launch pushes fewer than 2^27 - 2^24 entries, and the runtime logs one that does not | The dispatcher's clause "pushed before the last QCLEAR" is wrong for a ticket more than 2^27 pushes past its unit's clear point (CC §8.3), and only a QCLEAR moves the clear point. A long process that never has an error would otherwise poison the next op with a fresh dependency (BAD_DEP, ERR_INFO 0). The push index counts every ticketed push, so it is at least each unit's count since its clear; it is read before the QCLEAR is pushed, so it is never newer than the real clear point, and a QCLEAR that a kernel pushes inside a launch (`replay`, `selftest`) only moves the real point later. The condition depends on pushes, not on time, and a launch's pushes are a function of its inputs, so the QCLEAR sits at the same place in the push order under every schedule (SW-4, SW-30). It costs one control-window read and one compare per launch and, in a long run, one SYNC push every 2^24 pushes with the queues idle. No output changes. Tests: `sim_queue` (the rule of the oracle at the boundary), `fw_kernels_moe_rv_aging` (the real image: the counters aged and started by the simulator's internal test hooks, `tsr_sim_int.h`), `sim_aging_slow` |
 
 ---
 

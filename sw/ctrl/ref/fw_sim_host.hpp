@@ -56,8 +56,8 @@ static uint32_t fwh_rd32(const uint8_t * p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-// Section [*off, *off + *size) of the ELF named `name`; 0, or -1.
-static int fwh_elf_section(const uint8_t * b, size_t n, const char * name, uint32_t * off, uint32_t * size) {
+// Section [*off, *off + *size) of the ELF named `name`, its load address in *addr (NULL: not wanted); 0, or -1.
+static int fwh_elf_section_at(const uint8_t * b, size_t n, const char * name, uint32_t * off, uint32_t * size, uint32_t * addr) {
     if (n < 52 || memcmp(b, "\177ELF", 4) != 0) return -1;
     const uint32_t shoff = fwh_rd32(b + 32);
     const uint32_t shentsize = (uint32_t)b[46] | ((uint32_t)b[47] << 8);
@@ -75,9 +75,14 @@ static int fwh_elf_section(const uint8_t * b, size_t n, const char * name, uint3
         if (strncmp(s, name, str_size - nm) != 0) continue;
         *off = fwh_rd32(sh + 16);
         *size = fwh_rd32(sh + 20);
+        if (addr != NULL) *addr = fwh_rd32(sh + 12);
         return (uint64_t)*off + *size <= n ? 0 : -1;
     }
     return -1;
+}
+
+static int fwh_elf_section(const uint8_t * b, size_t n, const char * name, uint32_t * off, uint32_t * size) {
+    return fwh_elf_section_at(b, n, name, off, size, NULL);
 }
 
 // Index of kernel `name` in .tsr_kernels, or -1.
@@ -105,6 +110,17 @@ static int fwh_kernel_in(const uint8_t * b, size_t n, const char * name) {
 }
 
 static int fwh_kernel(const fwh * h, const char * name) { return fwh_kernel_in(h->image, h->image_n, name); }
+
+// The address of the format string of a TSR_LOG call (.tsr_logfmt, SW §6.6): the first string that starts with `prefix`.
+// The first payload word after the timestamp of its FMT records in fwh.log is this address. 0 if there is none.
+static uint32_t fwh_logfmt_addr(const fwh * h, const char * prefix) {
+    uint32_t off = 0, size = 0, addr = 0;
+    if (fwh_elf_section_at(h->image, h->image_n, ".tsr_logfmt", &off, &size, &addr)) return 0;
+    const size_t pl = strlen(prefix);
+    for (uint32_t i = 0; i + pl <= size; ++i)
+        if ((i == 0 || h->image[off + i - 1] == 0) && memcmp(h->image + off + i, prefix, pl) == 0) return addr + i;
+    return 0;
+}
 
 static uint8_t * fwh_read_file(const char * path, size_t * n) {
     FILE * f = fopen(path, "rb");

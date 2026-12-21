@@ -352,6 +352,135 @@ int tsr_q_host_clear(tsr_sim * sim, int rv_quiet) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Test hooks: counter ageing (tsr_sim_int.h "Counter ageing"). Off unless a test uses them.
+// ---------------------------------------------------------------------------
+int tsr_q_test_seq_skip(tsr_sim * sim, const uint32_t n[TSR_NUM_UNITS]) {
+    if (!tsr_q_idle(sim)) return 1;            // no entry in flight carries a ticket of the old numbering
+    for (uint32_t u = 0; u < TSR_NUM_UNITS; ++u)
+        if (n[u] != 0 && sim->u[u].depth == 0) return 1;
+    uint32_t total = 0;
+    for (uint32_t u = 0; u < TSR_NUM_UNITS; ++u) {
+        tsr_qunit * q = &sim->u[u];
+        q->issued = (q->issued + n[u]) & TSR_SEQ_MASK;
+        q->cnt = (q->cnt + n[u]) & TSR_SEQ_MASK;
+        q->S = (q->S + n[u]) & TSR_SEQ_MASK;
+        q->D = (q->D + n[u]) & TSR_SEQ_MASK;
+        total += n[u];
+    }
+    sim->iss_pidx += total;
+    sim->q_pidx += total;
+    tsr_q_view_flush(sim);
+#if defined(TSR_SIM_HAVE_DBG) && TSR_SIM_HAVE_DBG
+    tsr_dbg_test_resync(sim);
+#endif
+    return 0;
+}
+
+int tsr_q_test_seq_init(tsr_sim * sim, uint32_t u, uint32_t v) {
+    if (u >= TSR_NUM_UNITS || sim->u[u].depth == 0) return 1;
+    tsr_qunit * q = &sim->u[u];
+    q->issued = q->cnt = q->S = q->D = q->clear_pt = v & TSR_SEQ_MASK;
+    tsr_q_view_flush(sim);
+    return 0;
+}
+
+int tsr_q_test_pidx_init(tsr_sim * sim, uint32_t pidx) {
+    if (!tsr_q_idle(sim)) return 1;
+    sim->iss_pidx = sim->q_pidx = pidx;
+#if defined(TSR_SIM_HAVE_DBG) && TSR_SIM_HAVE_DBG
+    tsr_dbg_test_resync(sim);
+#endif
+    return 0;
+}
+
+// Parsing of the test configuration (tsr_sim_int.h "Counter ageing"): a number, and a list of counts in unit order.
+static const char * test_num(const char * p, unsigned long long * v) {
+    char * end;
+    if (*p < '0' || *p > '9') return NULL;
+    *v = strtoull(p, &end, 0);
+    return end;
+}
+
+static int test_counts(const tsr_sim * sim, const char * p, uint32_t n[TSR_NUM_UNITS], const char ** end_out) {
+    memset(n, 0, TSR_NUM_UNITS * sizeof(uint32_t));
+    for (uint32_t u = 0;; ++u) {
+        unsigned long long v;
+        p = test_num(p, &v);
+        if (p == NULL || u >= TSR_NUM_UNITS || v > TSR_SEQ_MASK) return 1;
+        if (v != 0 && sim->u[u].depth == 0) return 1;   // a count for an absent unit would never be applied
+        n[u] = (uint32_t)v;
+        if (*p != ',') break;
+        ++p;
+    }
+    *end_out = p;
+    return 0;
+}
+
+int tsr_q_test_config(tsr_sim * sim, const char * init, const char * skip, const char * every, char * err, size_t en) {
+    if (init != NULL && init[0] != '\0') {
+        const char * p = init;
+        while (*p) {
+            const int is_p = *p == 'p';
+            unsigned long long u = 0, v;
+            const char * q = p;
+            if (is_p) ++q; else q = test_num(q, &u);
+            if (q == NULL || *q != ':' || (q = test_num(q + 1, &v)) == NULL || (*q != '\0' && *q != ',') ||
+                (!is_p && (u >= TSR_NUM_UNITS || sim->u[u].depth == 0 || v > TSR_SEQ_MASK)) || (is_p && v > 0xFFFFFFFFull)) {
+                snprintf(err, en, "seq init: bad entry at \"%s\" (u:v for a present unit u and v < 2^28, p:v)", p);
+                return 1;
+            }
+            if (is_p) tsr_q_test_pidx_init(sim, (uint32_t)v);
+            else tsr_q_test_seq_init(sim, (uint32_t)u, (uint32_t)v);
+            p = *q == ',' ? q + 1 : q;
+        }
+    }
+    if (skip != NULL && skip[0] != '\0') {
+        const char * p = skip;
+        while (*p) {
+            unsigned long long l;
+            const char * q = test_num(p, &l);
+            if (sim->test_skip_n >= TSR_TEST_SKIPS_MAX || q == NULL || *q != ':' || l == 0 || l > 0xFFFFFFFFull ||
+                test_counts(sim, q + 1, sim->test_skip[sim->test_skip_n].n, &q) != 0 || (*q != '\0' && *q != ';')) {
+                snprintf(err, en, "seq skip: bad entry at \"%s\" (L:n0[,n1...][;L:n0...], L >= 1, counts only for present units, "
+                         "at most %u entries)", p, TSR_TEST_SKIPS_MAX);
+                return 1;
+            }
+            sim->test_skip[sim->test_skip_n++].launch = (uint32_t)l;
+            p = *q == ';' ? q + 1 : q;
+        }
+    }
+    if (every != NULL && every[0] != '\0') {
+        const char * q;
+        if (test_counts(sim, every, sim->test_every, &q) != 0 || *q != '\0') {
+            snprintf(err, en, "seq skip every: bad value \"%s\" (n0[,n1...], counts only for present units)", every);
+            return 1;
+        }
+        sim->test_every_on = 1;
+    }
+    return 0;
+}
+
+// The scheduled skips that were not applied (a launch never found the units idle and the hart waiting for it), and
+// the skips before a launch that the units refused. A test that ages the counters asserts this is 0 at the end.
+uint32_t tsr_q_test_unapplied(const tsr_sim * sim) {
+    uint32_t n = sim->test_every_refused;
+    for (uint32_t i = 0; i < sim->test_skip_n; ++i) n += sim->test_skip[i].done ? 0u : 1u;
+    return n;
+}
+
+// At a launch push (sim->pushed already counts it). A skip needs the units idle and the hart waiting for this launch
+// (the one before it answered), so that no launch runs across it; it waits for the first push that finds that.
+void tsr_q_test_launch(tsr_sim * sim) {
+    if (!sim->test_every_on && sim->test_skip_n == 0) return;
+    if (sim->taken != sim->answered || sim->pushed - sim->taken != 1u || !tsr_q_idle(sim)) return;
+    if (sim->test_every_on && tsr_q_test_seq_skip(sim, sim->test_every) != 0) sim->test_every_refused++;
+    for (uint32_t i = 0; i < sim->test_skip_n; ++i) {
+        struct tsr_test_skip * k = &sim->test_skip[i];
+        if (!k->done && sim->pushed >= k->launch && tsr_q_test_seq_skip(sim, k->n) == 0) k->done = 1;
+    }
+}
+
 // The clk_rv side of the RISC-V reset sequence (CC §12.2 step 3): staging, deps, WAIT_*, the
 // RISC-V hold source; also the other clk_rv registers of the control window, ISSUE_STATUS and
 // MTIMECMP (a booting hart sees no stale interrupt from the abort that the reset itself applied).

@@ -1848,6 +1848,16 @@ struct tsr_transport {
             if ((rc = bind()) != 0) return rc;
             if (!wr(TSR_CSR_LOG_CFG, TSR_LOG_CFG_ENABLE | TSR_PUT(TSR_LOG_CFG_LEVEL, (uint32_t) log_level))) return TSR_TE_IO;
             dbg_active = has_dbg && tile_serial == 1;
+            // DB §5.6: HIST_FREEZE_ERR freezes the ring once per HIST_CLEAR, and only a reset or this write re-arms it, so
+            // each process arms its own (else the first error since the bitstream was loaded would be the only one kept).
+            // An attach (below) keeps what the earlier process left: it is the evidence, so a ring that an earlier process's
+            // error froze is reported before this write erases it.
+            if (has_dbg) {
+                if (rdv(TSR_CSR_DBG_STATUS) & TSR_DBG_STATUS_HIST_FROZEN)
+                    msg("the dispatch history was frozen by an error of an earlier process (DBG_HIST_HEAD %u) and this open clears it; "
+                        "read it first with `tsr-dbg hist` (it attaches) or open with TSR_ATTACH=1", rdv(TSR_CSR_DBG_HIST_HEAD));
+                if (!wr(TSR_CSR_DBG_CTRL, TSR_DBG_CTRL_HIST_CLEAR)) return TSR_TE_IO;
+            }
             if (has_dbg && (tile_serial >= 0 || tile_hist >= 0)) {
                 uint32_t c = rdv(TSR_CSR_DBG_CFG);
                 if (tile_serial >= 0) c = tile_serial ? (c | TSR_DBG_CFG_SERIAL) : (c & ~TSR_DBG_CFG_SERIAL);

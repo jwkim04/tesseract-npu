@@ -1393,6 +1393,17 @@ void tsr_dbg_attach(tsr_sim * sim) {
 #endif
 }
 
+// A test hook moved the push index with the queues idle (tsr_q_test_seq_skip, _pidx_init): the model follows it, with nothing
+// shadowed and no history from before.
+void tsr_dbg_test_resync(tsr_sim * sim) {
+    void ** slot = tsr_sim_model_slot(sim, TSR_MODEL_DBG);
+    if (slot == NULL || *slot == NULL) return;
+    tsr_dbg * d = (tsr_dbg *)*slot;
+    d->next_pidx = tsr_sim_corewin_read(sim, TSR_CSR_Q_PIDX);
+    d->first_pidx = d->next_pidx;
+    d->hist_head = d->next_pidx;
+}
+
 void tsr_dbg_detach(tsr_sim * sim) {
     void ** slot = tsr_sim_model_slot(sim, TSR_MODEL_DBG);
     if (slot == NULL || *slot == NULL) return;

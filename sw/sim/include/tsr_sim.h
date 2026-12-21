@@ -107,6 +107,7 @@ typedef struct tsr_sim_opts {
 tsr_sim * tsr_sim_create(const tsr_config * cfg, const char * dram_dir);
 tsr_sim * tsr_sim_create_opts(const tsr_config * cfg, const tsr_sim_opts * opts);
 void      tsr_sim_destroy(tsr_sim * sim);
+
 const tsr_config * tsr_sim_config(const tsr_sim * sim);
 
 // Direct DRAM access (host side). Returns a pointer to byte 0 of channel ch. Accesses through the

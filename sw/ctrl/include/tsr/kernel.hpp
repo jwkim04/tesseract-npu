@@ -655,7 +655,9 @@ struct group {
 // the newest record (the block just used: one probe).
 //
 // Tickets are only meaningful until the next qclear() (a dep below the clear point is BAD_DEP),
-// so a ring is init()'d per launch (the runtime's R9 QCLEAR separates launches; SW-4).
+// so a ring is init()'d per launch and holds no ticket of an earlier one (SW-4). The runtime QCLEARs between
+// launches only when a unit is in error or ISSUE_PIDX is 2^24 past its last QCLEAR (R9, SW-144). A launch pushes
+// fewer than 2^27 - 2^24 entries: the dispatcher's stale-ticket rule is exact only up to 2^27 pushes past the clear point.
 struct mm_open;   // the open MUL_MAT_BEGIN table (exec.hpp), reached through the ring by its allocation failure path
 class spm_ring {
 public:

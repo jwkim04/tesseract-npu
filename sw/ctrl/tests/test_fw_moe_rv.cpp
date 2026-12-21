@@ -26,6 +26,15 @@
 //   test_fw_moe_rv IMAGE errors
 //       an expert number outside [0, N_EXPERT) or negative (also as the first, a middle and the last pair of a
 //       grouped record) ends the launch with TILE_ERR on the MUL_MAT_ID (RET = op + 1), a refused MOE_ROUTE / MUL_MAT_ID record ends it with BAD_RECORD.
+//   test_fw_moe_rv IMAGE aging
+//       the clear point of the dispatcher under the runtime's R9 (CC §8.3, SW-144): one list of grouped MUL_MAT_ID
+//       records launched eight times with the counters aged between launches (the simulator's internal hooks,
+//       tsr_sim_int.h: a skip of 2e7 pushes before every launch, one of nearly 2^27 at once, the edge of R9's 2^24 rule),
+//       started near the 2^28 wrap, at the card's values and near the 2^32 wrap of ISSUE_PIDX, and the card's failing
+//       replay (its counters at the open, the per-unit pushes of its session): every launch OK with the reference's
+//       outputs, the extra QCLEARs exactly R9's rule, R9's log of a launch beyond the limit exactly where it belongs.
+//       A control with a skip of 2^27 + 10 before the first launch ends it with BAD_DEP (the trigger works) and the next
+//       launch is clean. It fails with a runtime that QCLEARs only after an error.
 // Exit 0 when everything passed, 1 on a failure, 77 (skipped) when the image is missing.
 #undef _GNU_SOURCE
 #include "test_sim_obs.h"
@@ -43,6 +52,7 @@
 #include "tsr/opl.hpp"
 #include "tsr/plan.hpp"
 #include "tsr_race.h"
+#include "tsr_sim_int.h"
 #include "tsr_ref_vu.h"
 
 namespace {
@@ -181,6 +191,7 @@ bool expected(suite & s, std::vector<std::vector<uint8_t>> * out) {
     memset(&so, 0, sizeof(so));
     so.sched = "fixed";
     tsr_sim * sim = tsr_sim_create_opts(&s.cfg, &so);
+    CHECK(sim != nullptr, "%s: reference simulator", s.name);
     if (sim == nullptr) return false;
     fill(sim, s);
     std::vector<uint8_t *> chp;
@@ -776,11 +787,308 @@ suite err_suite(int which) {
     return s;
 }
 
+
+// ---------------------------------------------------------------------------
+// aging: the dispatcher's clear point (CC §8.3, EX §4.7 R9, SW-144) under the real runtime
+//
+// A long error-free process never QCLEARs unless a unit is in error, and once a unit is more than 2^27 pushes past its
+// clear point every fresh dependency on it is "pushed before the last QCLEAR" (BAD_DEP). One list (grouped MUL_MAT_ID
+// records, T = 24, Q8_0: each tile pushes a QACT that depends on the LD pushed just before it, the card's failing
+// op) is launched eight times in one simulator. The simulator's counter-ageing hooks (tsr_sim_int.h) age the counters
+// between launches the way ~100 minutes of launches would, and start them at the card's values. Every launch must end
+// OK with the reference's outputs, and the runtime's extra QCLEARs (SYNC pushes against the run without a skip) must
+// be exactly those of R9's rule: one when ISSUE_PIDX is 2^24 past its last QCLEAR, none before.
+// ---------------------------------------------------------------------------
+constexpr uint32_t AGE_N = 8;                  // launches of a run
+constexpr uint32_t SEQ28 = 0x0FFFFFFFu;
+constexpr uint32_t CLEAR_AGE = 1u << 24;       // R9's rule (runtime.cpp)
+constexpr uint32_t LAUNCH_LIMIT = (1u << 27) - CLEAR_AGE;
+
+suite suite_aging() {
+    suite s{};
+    s.name = "aging";
+    s.cfg = base_cfg(4u << 20);
+    s.seed = 0xA6E;
+    alloc al;
+    const uint32_t Q8 = TSR_FMT_Q8_0;
+    s.recs.push_back(make_mmid(s, al, Q8, 96, 128, 24, 4, 16, true, false, 0, 16, 0, 1, 0, 0, NONE, false, R_SKEWED));   // gate-up form
+    s.recs.push_back(make_mmid(s, al, Q8, 64, 64, 24, 4, 16, false, true, 0, 16, 2, 3));                               // down form, scale
+    return s;
+}
+
+struct age_obs {
+    bool ok = false;
+    uint32_t pidx_boot = 0, dma_boot = 0, sync_boot = 0;    // after the boot
+    uint32_t pidx_end[AGE_N] = {}, dma_end[AGE_N] = {}, sync_end[AGE_N] = {};   // after launch k + 1 was answered
+    uint32_t done[7] = {};
+    uint32_t first_done[7] = {};                            // the DONE words of launch 1
+    std::vector<uint32_t> logged;                           // the entry counts of R9's "pushed ... entries" log records, in order
+};
+
+// The configuration of one run: the hooks' strings (nullptr: none), the schedule, and whether launch 1 is expected to
+// fail with BAD_DEP (the control: nothing between the skip and launch 1 gives R9 a chance).
+struct age_cfg {
+    const char * label;
+    const char * skip = nullptr;
+    const char * init = nullptr;
+    const char * every = nullptr;
+    const char * sched = "fixed";
+    bool first_fails = false;
+};
+
+// One run: AGE_N launches of the suite's list.
+bool run_aging(suite & s, const std::vector<std::vector<uint8_t>> & want, const age_cfg & c, age_obs * o) {
+    const char * label = c.label;
+    tsr_sim_opts so;
+    memset(&so, 0, sizeof(so));
+    so.sched = c.sched;
+    so.race = 2;
+    so.threads = 4;
+    tsr_sim * sim = tsr_sim_create_opts(&s.cfg, &so);
+    CHECK(sim != nullptr, "%s: simulator", label);
+    if (sim == nullptr) return false;
+    char err[256] = "";
+    const bool cfg_ok = tsr_q_test_config(sim, c.init, c.skip, c.every, err, sizeof(err)) == 0;
+    CHECK(cfg_ok, "%s: the ageing configuration: %s", label, err);
+    if (!cfg_ok) {
+        tsr_sim_destroy(sim);
+        return false;
+    }
+    fill(sim, s);
+    fwh h;
+    bool ok = fwh_open(&h, sim, g_image) == 0;
+    CHECK(ok, "%s: boot", label);
+    const int gi = ok ? fwh_kernel(&h, "graph") : -1;
+    CHECK(!ok || gi >= 0, "%s: no graph kernel in the image", label);
+    ok = ok && gi >= 0;
+    const uint32_t fmt = ok ? fwh_logfmt_addr(&h, "launch seq %u pushed") : 0u;
+    CHECK(!ok || fmt != 0, "%s: R9's log format is not in the image", label);
+    ok = ok && fmt != 0;
+    auto cw = [&](uint32_t off) { return tsr_sim_cw_read(sim, off); };
+    if (ok) {
+        o->pidx_boot = cw(TSR_CW_ISSUE_PIDX);
+        o->dma_boot = cw(TSR_CW_ISSUED_SEQ(TSR_UNIT_DMA)) & SEQ28;
+        o->sync_boot = cw(TSR_CW_ISSUED_SEQ(TSR_UNIT_SYNC)) & SEQ28;
+    }
+    for (uint32_t k = 0; ok && k < AGE_N; ++k) {
+        const uint32_t a[7] = { s.opl_h, uint32_t(s.blob.size()), tsr::opl::LF_VERIFY_CRC, 0, 0, 0, 0 };
+        ok = fwh_launch(&h, uint32_t(gi), a, 0) == 0;
+        CHECK(ok, "%s: launch %u: no answer", label, k + 1);
+        if (!ok) break;
+        for (uint32_t i = 0; i + 2 < h.n_log; ++i)      // [format address, launch seq, entries]: the FMT payload after the timestamp
+            if (h.log[i] == fmt) o->logged.push_back(h.log[i + 2]);
+        if (k == 0) {
+            for (int i = 0; i < 7; ++i) o->first_done[i] = h.done[i];
+            if (c.first_fails) {
+                const bool bad = TSR_GET(h.done[0], TSR_LCQ_R0_TYPE) == TSR_LCQ_R0_TYPE_DONE && fwh_status(&h) == TSR_LCQ_R0_STATUS_TILE_ERR &&
+                                 TSR_GET(h.done[0], TSR_LCQ_R0_ERR_CODE) == TSR_ERR_BAD_DEP && (h.done[3] >> 28) == TSR_UNIT_QACT && h.done[4] == 0u &&
+                                 (h.done[5] & 0xFFu) == TSR_OP_QACT;
+                CHECK(bad, "%s: launch 1 is expected to end with BAD_DEP on a QACT, ERR_INFO 0: DONE 0x%08x err ticket 0x%08x info 0x%08x w0 0x%08x", label,
+                      h.done[0], h.done[3], h.done[4], h.done[5]);
+                ok = bad;
+                o->pidx_end[k] = cw(TSR_CW_ISSUE_PIDX);
+                o->dma_end[k] = cw(TSR_CW_ISSUED_SEQ(TSR_UNIT_DMA)) & SEQ28;
+                o->sync_end[k] = cw(TSR_CW_ISSUED_SEQ(TSR_UNIT_SYNC)) & SEQ28;
+                continue;
+            }
+        }
+        const bool done_ok = TSR_GET(h.done[0], TSR_LCQ_R0_TYPE) == TSR_LCQ_R0_TYPE_DONE && fwh_status(&h) == TSR_LCQ_R0_STATUS_OK &&
+                             fwh_ret(&h) == 0;
+        CHECK(done_ok, "%s: launch %u: DONE 0x%08x RET 0x%08x (err ticket 0x%08x info 0x%08x w0 0x%08x pidx %u)", label, k + 1,
+              h.done[0], h.done[2], h.done[3], h.done[4], h.done[5], h.done[6]);
+        ok = done_ok;
+        size_t wi = 0;
+        for (const auto & r : s.recs) {
+            std::vector<ival_t> rg;
+            add_ranges(rg, r);
+            for (const ival_t & x : rg) {
+                const uint8_t * got = tsr_sim_dram(sim, x.ch) + x.lo * LINE;
+                const std::vector<uint8_t> & w = want[wi++];
+                const bool same = memcmp(got, w.data(), w.size()) == 0;
+                CHECK(same, "%s: launch %u: op %u output differs from the reference", label, k + 1, r.index);
+                ok = ok && same;
+            }
+        }
+        o->pidx_end[k] = cw(TSR_CW_ISSUE_PIDX);
+        o->dma_end[k] = cw(TSR_CW_ISSUED_SEQ(TSR_UNIT_DMA)) & SEQ28;
+        o->sync_end[k] = cw(TSR_CW_ISSUED_SEQ(TSR_UNIT_SYNC)) & SEQ28;
+        for (int i = 0; i < 7; ++i) o->done[i] = h.done[i];
+    }
+    if (ok) {
+        const uint32_t un = tsr_q_test_unapplied(sim);
+        CHECK(un == 0, "%s: %u scheduled skips were never applied", label, un);
+        ok = un == 0;
+    }
+    o->ok = ok;
+    fwh_close(&h);
+    tsr_sim_destroy(sim);
+    return ok;
+}
+
+// R9's log: the number of records, and that every one reports a launch at or beyond the limit.
+void check_logged(const char * label, const age_obs & o, uint32_t expect) {
+    CHECK(o.logged.size() == expect, "%s: %zu R9 \"pushed ... entries\" log records, expected %u", label, o.logged.size(), expect);
+    for (const uint32_t e : o.logged)
+        CHECK(e >= LAUNCH_LIMIT, "%s: R9 logged a launch of %u entries, below the limit %u", label, e, LAUNCH_LIMIT);
+}
+
+uint32_t age_u32(uint64_t v) { return uint32_t(v); }
+
+void run_aging_suite() {
+    suite s = suite_aging();
+    build_list(s);
+    std::vector<std::vector<uint8_t>> want;
+    const bool have_want = expected(s, &want);
+    CHECK(have_want, "aging: reference");
+    if (!have_want) return;
+    char skip[256];
+    age_obs base;
+    if (!run_aging(s, want, age_cfg{ "aging: no skip" }, &base)) return;
+    check_logged("aging: no skip", base, 0);
+    // The launches are alike: the same pushes each.
+    const uint32_t P = base.dma_end[0] - base.dma_boot, PP = base.pidx_end[1] - base.pidx_end[0];
+    bool alike = P != 0 && PP != 0;
+    for (uint32_t k = 1; k < AGE_N; ++k)
+        alike = alike && ((base.dma_end[k] - base.dma_end[k - 1]) & SEQ28) == P && base.pidx_end[k] - base.pidx_end[k - 1] == PP;
+    CHECK(alike, "aging: a launch pushes %u DMA entries and %u entries in all, every time", P, PP);
+    printf("aging: a launch pushes %u DMA entries and %u entries in all\n", P, PP);
+    // Pushes since the runtime's last QCLEAR (R1's, before ISSUE_PIDX = pidx_boot: the QCLEAR itself is the push before it).
+    const uint32_t g = base.pidx_boot - 1u;
+
+    // The pushes of a launch, and so R9's QCLEARs, do not depend on timing (SW-4, SW-30): the same counts under the
+    // fixed schedule and two random ones.
+    const char * const scheds[] = { "fixed", "random:1001", "random:1002" };
+    // 0. The control: the trigger works. A skip of 2^27 + 10 before the first launch ages the DMA unit past the limit with no R9
+    // in between, so the first QACT with a fresh DMA dependency is BAD_DEP (ERR_INFO 0). R9 clears after the error, and the next
+    // launches are clean (the error path of R9: QCLEAR after an error, then a normal launch). The runtime cannot prevent this one
+    // (a skip is not a launch), so the old runtime ends launch 1 the same way.
+    for (const char * sc : scheds) {
+        age_obs o;
+        char label[64];
+        snprintf(label, sizeof(label), "aging: control, 2^27 + 10 before launch 1 [%s]", sc);
+        snprintf(skip, sizeof(skip), "1:%u", (1u << 27) + 10u);
+        age_cfg c{ label };
+        c.skip = skip;
+        c.sched = sc;
+        c.first_fails = true;
+        if (run_aging(s, want, c, &o)) {   // launches 2 to AGE_N are clean (checked in run_aging)
+            CHECK(memcmp(o.done, base.done, sizeof(o.done)) == 0, "%s: the last DONE r0-r6 differ from the run without a skip", label);
+            check_logged(label, o, 1);
+            printf("%s: launch 1 BAD_DEP (ticket 0x%08x), launches 2 to %u OK, QCLEARs more: %d\n", label, o.first_done[3], AGE_N,
+                   int(o.sync_end[AGE_N - 1] - base.sync_end[AGE_N - 1]));
+        }
+    }
+    // 1. A skip of nearly 2^27 pushes at once, before launch 3: R9 of the launch before it sees the age and clears (one QCLEAR,
+    // nothing else moves), and logs the launch whose R9 saw the jump (it is beyond the limit).
+    for (const char * sc : scheds) {
+        const uint32_t n = (1u << 27) - (9u * P) / 2u;
+        snprintf(skip, sizeof(skip), "3:%u", n);
+        age_obs o;
+        char label[64];
+        snprintf(label, sizeof(label), "aging: crossing [%s]", sc);
+        age_cfg c{ label };
+        c.skip = skip;
+        c.sched = sc;
+        if (run_aging(s, want, c, &o)) {
+            CHECK(((o.dma_end[AGE_N - 1] - base.dma_end[AGE_N - 1] - n) & SEQ28) == 0, "%s: the DMA count is the baseline's plus the skip", label);
+            CHECK(o.sync_end[AGE_N - 1] - base.sync_end[AGE_N - 1] == 1u, "%s: %u QCLEARs more than the run without a skip, expected 1", label,
+                  o.sync_end[AGE_N - 1] - base.sync_end[AGE_N - 1]);
+            CHECK(memcmp(o.done, base.done, sizeof(o.done)) == 0, "%s: the last DONE r0-r6 differ from the run without a skip", label);
+            check_logged(label, o, 1);
+            printf("%s: skip %u DMA entries before launch 3, all launches OK, QCLEARs more: %u\n", label, n, o.sync_end[AGE_N - 1] - base.sync_end[AGE_N - 1]);
+        }
+    }
+    // 2. R9's rule at its edge: the skip adds to ISSUE_PIDX before the push of launch 3 (R9 of launch 2 still has to run
+    // then). Age 2^24 - 1 at that R9: no QCLEAR, the next R9 (launch 3 has pushed) does; age 2^24: that R9 clears.
+    for (const char * sc : scheds)
+        for (const uint32_t extra : { 0u, 1u }) {
+            const uint32_t n = age_u32((uint64_t(CLEAR_AGE) - 1u) - (base.pidx_end[1] - g) + extra);
+            snprintf(skip, sizeof(skip), "3:%u", n);
+            age_obs o;
+            char label[64];
+            snprintf(label, sizeof(label), "aging: age 2^24 - 1 + %u [%s]", extra, sc);
+            age_cfg c{ label };
+            c.skip = skip;
+            c.sched = sc;
+            if (run_aging(s, want, c, &o)) {
+                const uint32_t d3 = o.sync_end[2] - base.sync_end[2], d4 = o.sync_end[3] - base.sync_end[3], dn = o.sync_end[AGE_N - 1] - base.sync_end[AGE_N - 1];
+                CHECK(d3 == extra && d4 == 1u && dn == 1u, "%s: QCLEARs more after launches 3, 4, %u: %u, %u, %u (expected %u, 1, 1)", label, AGE_N, d3, d4, dn, extra);
+                check_logged(label, o, 0);
+                printf("%s: QCLEARs more after launches 3, 4, %u: %u, %u, %u\n", label, AGE_N, d3, d4, dn);
+            }
+        }
+    // 2b. A skip before every launch: 2 * 10^7 DMA entries each. The old runtime reaches 2^27 DMA pushes past its clear point
+    // at the seventh launch (7 * 2e7 > 1.34e8) and ends it with BAD_DEP; R9 clears after every launch, since the pushes
+    // of one launch (2e7) are more than 2^24: AGE_N - 1 QCLEARs have happened when the last launch is answered.
+    for (const char * sc : scheds) {
+        age_obs o;
+        char label[64];
+        snprintf(label, sizeof(label), "aging: 2e7 before every launch [%s]", sc);
+        age_cfg c{ label };
+        c.every = "20000000";
+        c.sched = sc;
+        if (run_aging(s, want, c, &o)) {
+            CHECK(((o.dma_end[AGE_N - 1] - base.dma_end[AGE_N - 1] - AGE_N * 20000000u) & SEQ28) == 0, "%s: the DMA count is the baseline's plus the skips", label);
+            CHECK(o.sync_end[AGE_N - 1] - base.sync_end[AGE_N - 1] == AGE_N - 1u, "%s: %u QCLEARs more than the run without a skip, expected %u", label,
+                  o.sync_end[AGE_N - 1] - base.sync_end[AGE_N - 1], AGE_N - 1u);
+            check_logged(label, o, 0);
+            printf("%s: all launches OK, QCLEARs more: %u\n", label, o.sync_end[AGE_N - 1] - base.sync_end[AGE_N - 1]);
+        }
+    }
+    // 3. Counters near the 2^28 wrap and at the card's values, and ISSUE_PIDX near 2^32: no error, the same outputs, and no
+    // QCLEAR beyond the baseline's (the ages are small).
+    const struct { const char * what; std::string init; } wraps[] = {
+        { "wrap DMA 2^28 during launch 2", "0:" + std::to_string((1u << 28) - (3u * P) / 2u) },
+        { "wrap every unit near 2^28", "0:" + std::to_string((1u << 28) - 3000u) + ",1:" + std::to_string((1u << 28) - 2000u) + ",2:" +
+          std::to_string((1u << 28) - 1000u) + ",3:" + std::to_string((1u << 28) - 4000u) + ",5:" + std::to_string((1u << 28) - 5u) },
+        { "the card's counters", "0:114437783,1:164064481,2:247386399,3:85696931,5:21785212" },
+        { "ISSUE_PIDX wraps 2^32", "p:" + std::to_string(0xFFFFFFFFu - (3u * PP) / 2u) },
+        { "the card's counters and a wrapping ISSUE_PIDX", "0:114437783,1:164064481,2:247386399,3:85696931,5:21785212,p:" +
+          std::to_string(0xFFFFFFFFu - PP) },
+    };
+    for (const auto & w : wraps) {
+        age_obs o;
+        char label[96];
+        snprintf(label, sizeof(label), "aging: %s", w.what);
+        age_cfg c{ label };
+        c.init = w.init.c_str();
+        if (run_aging(s, want, c, &o)) {
+            CHECK(((o.sync_end[AGE_N - 1] - o.sync_boot) & SEQ28) == ((base.sync_end[AGE_N - 1] - base.sync_boot) & SEQ28), "%s: QCLEARs differ from the baseline's", label);
+            CHECK(((o.dma_end[AGE_N - 1] - o.dma_boot) & SEQ28) == ((base.dma_end[AGE_N - 1] - base.dma_boot) & SEQ28), "%s: the DMA pushes differ", label);
+            CHECK(memcmp(o.done, base.done, sizeof(o.done)) == 0, "%s: the last DONE r0-r6 differ from the run without a skip", label);
+            check_logged(label, o, 0);
+            printf("%s: %u launches OK\n", label, AGE_N);
+        }
+    }
+    // 4. The card's failing session, replayed: the counters at its open (Q_PIDX 3317725366) and, before launch 3, the per-unit
+    // pushes the session made until the crash (DMA 2^27 - 4.5 launches, the others as read from the card: QACT 15122912,
+    // MVM 42288612, VU 28158609, SYNC 17102). The old runtime ends launch 5 with BAD_DEP on a QACT (the card's signature);
+    // this one clears once. The skip adds 17102 SYNC entries to the unit's count.
+    for (const char * sc : scheds) {
+        const uint32_t n = (1u << 27) - (9u * P) / 2u;
+        snprintf(skip, sizeof(skip), "3:%u,15122912,42288612,28158609,0,17102", n);
+        age_obs o;
+        char label[64];
+        snprintf(label, sizeof(label), "aging: the card's session [%s]", sc);
+        age_cfg c{ label };
+        c.init = "0:114437783,1:164064481,2:247386399,3:85696931,5:21785212,p:3317725366";
+        c.skip = skip;
+        c.sched = sc;
+        if (run_aging(s, want, c, &o)) {
+            const uint32_t sync_more = ((o.sync_end[AGE_N - 1] - o.sync_boot) & SEQ28) - ((base.sync_end[AGE_N - 1] - base.sync_boot) & SEQ28);
+            CHECK(((sync_more - 17102u) & SEQ28) == 1u, "%s: %u SYNC pushes more than the baseline, expected 17102 + 1 QCLEAR", label, sync_more);
+            CHECK(memcmp(o.done, base.done, sizeof(o.done)) == 0, "%s: the last DONE r0-r6 differ from the run without a skip", label);
+            check_logged(label, o, 1);
+            printf("%s: %u launches OK, QCLEARs more: %u\n", label, AGE_N, (sync_more - 17102u) & SEQ28);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s IMAGE suite|errors|perf [--scheds N]\n", argv[0]);
+        fprintf(stderr, "usage: %s IMAGE suite|errors|aging|perf [--scheds N]\n", argv[0]);
         return 2;
     }
     g_image = argv[1];
@@ -814,6 +1122,8 @@ int main(int argc, char ** argv) {
         run_scheds(fo, n_sched);
         suite ic = suite_idscache();
         run_scheds(ic, n_sched);
+    } else if (mode == "aging") {
+        run_aging_suite();
     } else if (mode == "perf") {
         // The cost of MOE_ROUTE at the production shapes (decode, T = 1): the core cycles and RISC-V instructions of a
         // list of 24 routing records (its own logits each), fixed schedule, to compare two builds of the selection.

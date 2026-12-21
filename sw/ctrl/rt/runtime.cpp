@@ -33,7 +33,10 @@
 //       polls runs to the end and reports its own status, EX §4.9). RET = the kernel's return value.
 //   R8  WFI on irq_fast[3] while LCQ_FREE = 0; post with ANSWER = 1; r7 = DURATION (core cycles
 //       from the pop to the post, saturating at 2^32 - 1).
-//   R9  If a unit is in error state (ERR_CODE != 0): qclear() and a join.
+//   R9  If a unit is in error state (ERR_CODE != 0), or ISSUE_PIDX is 2^24 or more past the push index of the
+//       last qclear(): qclear() and a join. The second condition keeps every unit's pushes since its clear
+//       point below 2^27, where the dispatcher's "pushed before the last QCLEAR" rule (CC §8.3) stops
+//       working, for any launch that pushes fewer than 2^27 - 2^24 entries (EX §4.7 R9, SW-144).
 //   R10 RT_STATE := IDLE; debug builds (no NDEBUG) check QSTATUS.QIDLE (a bounded wait: the RISC-V
 //       copy may lag; tsr::panic(PANIC_RT_NOT_IDLE) if it never rises); back to R2.
 //
@@ -125,7 +128,30 @@ inline uint32_t r0_of(uint32_t type, uint32_t status, uint32_t err_code, uint32_
            ((seq & 0xFFu) << LCQ_R0_SEQ_LSB);
 }
 
-void qclear_join() { join(qclear()); }
+// The dispatcher judges a dependency on a ticket pushed d entries after the unit's clear point as "pushed before
+// the last QCLEAR" once d exceeds 2^27 (CC §8.3), and only a QCLEAR moves the clear point. So the runtime QCLEARs
+// when the pushes since its last QCLEAR reach 2^24 (CLEAR_AGE): a launch starts with fewer than 2^24 pushes of age,
+// and it stays below 2^27 while the launch pushes fewer than 2^27 - 2^24 entries (LAUNCH_LIMIT; the kernels of the
+// image push a few million at most, and R9 logs a launch that reaches the limit). A QCLEAR with the queues idle
+// costs about a microsecond.
+//
+// g_clr_pidx is ISSUE_PIDX read before the QCLEAR is pushed: it is never newer than the real clear point, and a
+// unit's pushes since its clear point never exceed ISSUE_PIDX - g_clr_pidx (a push index counts every unit and the
+// QCLEAR itself). A QCLEAR that a kernel pushes inside a launch (replay, selftest) moves the clear point later
+// than g_clr_pidx, which only makes the runtime clear earlier than needed.
+//
+// The condition is deterministic (SW-4, SW-30): ISSUE_PIDX counts pushes, not time, and a launch's pushes are a
+// function of its inputs, so the QCLEAR (one SYNC push) lands at the same place in the push order in every run
+// and schedule. It happens after R8 and R6, with every queue idle.
+constexpr uint32_t CLEAR_AGE = 1u << 24;
+constexpr uint32_t LAUNCH_LIMIT = (1u << 27) - CLEAR_AGE;
+uint32_t g_clr_pidx;   // ISSUE_PIDX before the runtime's last QCLEAR
+uint32_t g_r9_pidx;    // ISSUE_PIDX at the last R9 (the pushes of one launch)
+
+void qclear_join() {
+    g_clr_pidx = cw(CW_ISSUE_PIDX);
+    join(qclear());
+}
 
 // R1: HELLO r4[31:16], the signature of the image's kind table (SW §6.9): the 64 revision bytes
 // (0 = kind absent) through tsr::opl::kinds_sig, as the host computes it from the ELF's .tsr_kinds.
@@ -320,6 +346,7 @@ extern "C" [[noreturn]] void tsr_rt_main(uint32_t boot_mtime) {
             panic(PANIC_RT_TABLE, k, d.nargs | uint32_t(d.flags) << 8 | uint32_t(d.argblk_lines) << 16);
     }
     qclear_join();
+    g_r9_pidx = g_clr_pidx;
     rt::set_state(RT_STATE_PHASE_IDLE);
     {
         const uint32_t hello[8] = { r0_of(LCQ_R0_TYPE_HELLO, 0u, 0u, 0u), cw(CW_LQ_HEAD_SEQ), __tsr_image_id[0],
@@ -361,7 +388,14 @@ extern "C" [[noreturn]] void tsr_rt_main(uint32_t boot_mtime) {
         L.active = 0;
 
         // R9
-        if (any_unit_in_error(err)) qclear_join();
+        {
+            const uint32_t pidx = cw(CW_ISSUE_PIDX);
+            if (pidx - g_r9_pidx >= LAUNCH_LIMIT)
+                TSR_LOG_SRC(TSR_LOG_ERROR, LOG_HDR_SOURCE_RUNTIME, "launch seq %u pushed %u entries (limit 2^27 - 2^24)", L.seq,
+                            pidx - g_r9_pidx);
+            g_r9_pidx = pidx;
+            if (any_unit_in_error(err) || pidx - g_clr_pidx >= CLEAR_AGE) qclear_join();
+        }
 
         // R10
         rt::set_state(RT_STATE_PHASE_IDLE);
