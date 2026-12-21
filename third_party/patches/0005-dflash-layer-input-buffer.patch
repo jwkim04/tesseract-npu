@@ -1,0 +1,72 @@
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe51..1af7ad071 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -265,6 +265,9 @@ private:
+     // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
+     void layer_inp_dev_alloc();
+ 
++    // whether a backend of this context can run the SET_ROWS that writes the rows of the layer input buffer
++    bool layer_inp_dev_writable() const;
++
+     // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
+     bool h_nextn_dev_alloc();
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 3a9d5dbe4..6a70b052a 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1502,6 +1502,34 @@ ggml_backend_t llama_context::backend_from_dev(ggml_backend_dev_t dev) const {
+     return nullptr;
+ }
+ 
++bool llama_context::layer_inp_dev_writable() const {
++    // the node of build_layer_inp_dev(): rows of the layer input scattered into a view of the buffer
++    ggml_init_params params = {
++        /*.mem_size   =*/ 8*ggml_tensor_overhead(),
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr ctx(ggml_init(params));
++
++    const int64_t n_embd = model.hparams.n_embd;
++    const int64_t n_rows = cparams.n_ubatch;
++
++    ggml_tensor * dst  = ggml_view_2d(ctx.get(), layer_inp_dev, n_embd, layer_inp_dev->ne[1], layer_inp_dev->nb[1], 0);
++    ggml_tensor * rows = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_embd, n_rows);
++    ggml_tensor * idxs = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I64, n_rows);
++    ggml_tensor * node = ggml_set_rows(ctx.get(), dst, rows, idxs);
++
++    // the scheduler's choice for a node with a pre-allocated destination: a backend that can use the buffer and run the op
++    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(layer_inp_dev->buffer);
++    for (const auto & backend : backends) {
++        if (ggml_backend_supports_buft(backend.get(), buft) && ggml_backend_supports_op(backend.get(), node)) {
++            return true;
++        }
++    }
++
++    return false;
++}
++
+ void llama_context::layer_inp_dev_alloc() {
+     synchronize();
+ 
+@@ -1547,6 +1575,18 @@ void llama_context::layer_inp_dev_alloc() {
+         return;
+     }
+ 
++    if (!layer_inp_dev_writable()) {
++        // the target graph would stop the scheduler on the pre-allocated destination of the SET_ROWS
++        LLAMA_LOG_INFO("%s: no backend can write rows into a %s buffer, using host copies\n", __func__,
++                ggml_backend_buffer_name(buf_layer_inp_dev.get()));
++        cparams.embeddings_layer_inp_dev = false;
++        layer_inp_dev     = nullptr;
++        layer_inp_dev_dev = nullptr;
++        buf_layer_inp_dev.reset();
++        ctx_layer_inp_dev.reset();
++        return;
++    }
++
+     LLAMA_LOG_INFO("%s: %10s layer input buffer size = %8.2f MiB (%d layers)\n", __func__,
+             ggml_backend_buffer_name(buf_layer_inp_dev.get()), ggml_backend_buffer_get_size(buf_layer_inp_dev.get())/1024.0/1024.0, (int) n_layer_inp);
+ 

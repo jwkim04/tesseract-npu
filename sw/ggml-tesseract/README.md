@@ -90,7 +90,7 @@ allocator, the OPL builder and cache, fusion, `supports_op` against the planners
 end-to-end tests in matmul mode (`ggml_tesseract_e2e*`, hosted and `T_MAX` 8 variants), `test-backend-ops` per op
 (`ggml_tesseract_backend_ops*`, `tests/m7_tests.py ops`; the single-output MUL_MAT case that fails its NMSE limit on
 some random draws is covered bit-exactly by `_scalar_nmse`, [`llama-pin.md`](../../docs/llama-pin.md)), KV buffers and
-attention (`_kvbuf`, `_attn*`, `_kvstate`), multi-token prediction (`_mtp_*`, `tsr-mtp`), mixture of experts
+attention (`_kvbuf`, `_attn*`, `_kvstate`), multi-token prediction (`_mtp_*`, `tsr-mtp`), a DFlash2 drafter next to its target (`_dflash_dev_*`), mixture of experts
 (`_moe*`), and `llama-server` on the tiny Qwen2 model (`_server_tiny`: every device text must equal the CPU's and the
 device runs one launch per `graph_compute`). `TSR_TEST_DUMP=<file>` makes `test-ggml-tesseract` append every device
 output it reads, so two builds can be compared byte for byte.
