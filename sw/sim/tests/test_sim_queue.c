@@ -488,6 +488,96 @@ static void test_deps(void) {
 }
 
 // ---------------------------------------------------------------------------
+// 4b. The clear point ages out (CC §8.3): a dep on a ticket pushed more than 2^27 entries after the unit's clear point
+// is "pushed before the last QCLEAR" (BAD_DEP, ERR_INFO 0), until the ticket is a whole lap (2^28) past it. Only a QCLEAR
+// moves the clear point, so software must clear before a unit is 2^27 pushes past it (SW-144). The counters are aged
+// with tsr_q_test_seq_skip; the clear point stays.
+// ---------------------------------------------------------------------------
+static void age_skip(tsr_sim * s, uint32_t dma) {
+    uint32_t n[TSR_NUM_UNITS] = { dma };
+    CHECK(tsr_q_test_seq_skip(s, n) == 0, "seq skip %u", dma);
+}
+// An LD and a QACT that depends on it. Returns the QACT unit's ERR_CODE, and the LD's distance from the clear point.
+static uint32_t age_pair(tsr_sim * s, uint32_t clear_pt, uint32_t * dist) {
+    const uint32_t A = push(s, tsr_enc_ld(0, 0, 0, 100), TSR_TICKET_NONE, TSR_TICKET_NONE);
+    *dist = (tks(A) - clear_pt) & 0x0FFFFFFFu;
+    push(s, tsr_enc_qact(0, 200, 0, 64, 1, 0), A, TSR_TICKET_NONE);
+    idle(s);
+    return cwr(s, TSR_CW_ERR_CODE(1));
+}
+
+static void test_clear_point_aging(void) {
+    // The distance j of a ticket from the clear point is 0 for the first entry after the QCLEAR. j = 2^27 is the last
+    // good one, j in [2^27 + 1, 2^28) is BAD_DEP, and the next lap restarts the window.
+    const uint32_t HALF = 1u << 27;
+    uint32_t j;
+    {
+        tsr_sim * s = mk_sim();
+        qclear_join(s);
+        const uint32_t clr = cwr(s, TSR_CW_ISSUED_SEQ(0));
+        age_skip(s, HALF - 1);
+        CHECK(age_pair(s, clr, &j) == TSR_ERR_NONE && j == HALF - 1, "aging: j = 2^27 - 1 is fine (j %u)", j);
+        CHECK(age_pair(s, clr, &j) == TSR_ERR_NONE && j == HALF, "aging: j = 2^27 is fine (j %u)", j);
+        age_skip(s, HALF + 2);                       // the next LD is j = 2^28 + 3
+        CHECK(age_pair(s, clr, &j) == TSR_ERR_NONE && j == 3, "aging: a lap later it is fine again (j mod 2^28 %u)", j);
+        tsr_sim_destroy(s);
+    }
+    {
+        tsr_sim * s = mk_sim();
+        qclear_join(s);
+        const uint32_t clr = cwr(s, TSR_CW_ISSUED_SEQ(0));
+        age_skip(s, HALF);
+        CHECK(age_pair(s, clr, &j) == TSR_ERR_NONE && j == HALF, "aging: j = 2^27 is fine (j %u)", j);
+        CHECK(age_pair(s, clr, &j) == TSR_ERR_BAD_DEP && j == HALF + 1, "aging: j = 2^27 + 1 is BAD_DEP (j %u)", j);
+        CHECK(cwr(s, TSR_CW_ERR_INFO(1)) == 0, "aging: BAD_DEP records no ERR_INFO (0x%x)", cwr(s, TSR_CW_ERR_INFO(1)));
+        CHECK(cwr(s, TSR_CW_ERR_W0(1)) == tsr_enc_qact(0, 200, 0, 64, 1, 0).w[0], "aging: ERR_W0 is the QACT's");
+        qclear_join(s);                              // the clear point moves: the same age is fine again
+        const uint32_t clr2 = cwr(s, TSR_CW_ISSUED_SEQ(0));
+        age_skip(s, HALF - 2);
+        CHECK(age_pair(s, clr2, &j) == TSR_ERR_NONE && j == HALF - 2, "aging: after a QCLEAR the same age is fine (j %u)", j);
+        tsr_sim_destroy(s);
+    }
+    {   // the hook's own rules: idle units only, present units only
+        tsr_sim * s = mk_sim();
+        uint32_t n[TSR_NUM_UNITS] = { 1 };
+        push(s, tsr_enc_ld(0, 0, 0, 100), TSR_TICKET_NONE, TSR_TICKET_NONE);
+        CHECK(tsr_q_test_seq_skip(s, n) == 1, "aging: a skip with an entry queued is refused");
+        idle(s);
+        CHECK(tsr_q_test_seq_skip(s, n) == 0, "aging: and accepted when the units are idle");
+        uint32_t absent[TSR_NUM_UNITS] = { 0, 0, 0, 0, 1, 0 };   // unit 4 is absent on the U200 core
+        CHECK(tsr_q_test_seq_skip(s, absent) == 1 && tsr_q_test_seq_init(s, 4, 5) == 1, "aging: an absent unit is refused");
+        tsr_sim_destroy(s);
+    }
+    {   // the configuration strings: INIT starts the counters (and the clear point)
+        tsr_sim * s = mk_sim();
+        char err[256];
+        CHECK(tsr_q_test_config(s, "0:1000,1:2000,5:3000,p:77", NULL, NULL, err, sizeof(err)) == 0, "aging: init config: %s", err);
+        CHECK(cwr(s, TSR_CW_ISSUED_SEQ(0)) == 1000 && cwr(s, TSR_CW_ISSUED_SEQ(1)) == 2000 && cwr(s, TSR_CW_ISSUED_SEQ(5)) == 3000 &&
+              cwr(s, TSR_CW_ISSUE_PIDX) == 77, "aging: the init string sets the counters and the push index");
+        const uint32_t t = push(s, tsr_enc_ld(0, 0, 0, 100), TSR_TICKET_NONE, TSR_TICKET_NONE);
+        push(s, tsr_enc_qact(0, 200, 0, 64, 1, 0), t, TSR_TICKET_NONE);
+        idle(s);
+        CHECK(tks(t) == 1000 && cwr(s, TSR_CW_ERR_CODE(1)) == TSR_ERR_NONE, "aging: a run from the initial counters is clean");
+        CHECK(tsr_q_test_unapplied(s) == 0, "aging: nothing scheduled, nothing unapplied");
+        tsr_sim_destroy(s);
+        // A value that does not parse, names an absent unit or a count for one, or is out of range is refused.
+        const char * const bad[][3] = { { "4:1", NULL, NULL }, { "x", NULL, NULL }, { "0:268435456", NULL, NULL }, { "0:999999999", NULL, NULL },
+                                        { NULL, "0:5", NULL }, { NULL, "2:1,2,3,4,5,6,7", NULL }, { NULL, "2:", NULL },
+                                        { NULL, "1:0,0,0,0,5", NULL }, { NULL, "1:268435456", NULL }, { NULL, NULL, "-1" },
+                                        { NULL, NULL, "0,0,0,0,5" }, { NULL, NULL, "0,0,0,0,0,0,1" } };
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+            tsr_sim * b = mk_sim();
+            CHECK(tsr_q_test_config(b, bad[i][0], bad[i][1], bad[i][2], err, sizeof(err)) == 1, "aging: bad config %zu is refused", i);
+            tsr_sim_destroy(b);
+        }
+        // A skip scheduled for a launch that never comes is reported as unapplied.
+        tsr_sim * u = mk_sim();
+        CHECK(tsr_q_test_config(u, NULL, "5:100", "1", err, sizeof(err)) == 0 && tsr_q_test_unapplied(u) == 1, "aging: a scheduled skip counts as unapplied");
+        tsr_sim_destroy(u);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 5. Credits and back-pressure
 // ---------------------------------------------------------------------------
 static void test_credits(void) {
@@ -782,6 +872,7 @@ int main(void) {
     test_extent_limits();
     test_tickets_pidx();
     test_deps();
+    test_clear_point_aging();
     test_credits();
     test_sync_abort_hold();
     test_serial_chain();

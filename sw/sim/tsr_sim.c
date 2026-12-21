@@ -1306,6 +1306,7 @@ static void csr_write(tsr_sim * sim, uint32_t off, uint32_t val) {
         } else {
             memcpy(sim->lq_ring[sim->pushed % TSR_LQ_DEPTH], sim->lq_w, sizeof(sim->lq_w));
             sim->pushed++;
+            tsr_q_test_launch(sim);
         }
         return;
     case TSR_CSR_LQ_CANCEL:
