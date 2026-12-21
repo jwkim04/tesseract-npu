@@ -12,7 +12,8 @@
 #   (Qwen3-30B-A3B's graph: 2 layers, 64 experts, 8 used), qwen4-tiny-q8_0.gguf, qwen4-tiny-wide-q8_0.gguf, qwen4-tiny-q4km.gguf and
 #   qwen4-tiny-mtp-q8_0.gguf (Qwen4-35B-A3B's layout, llama.cpp "qwen4exp": 4 layers, 3 Gated DeltaNet + 1 sparse-attention (QSA) layer,
 #   4 hyper-connection streams, a PLE module, 32 experts with a shared expert; the indexer keeps 16 cells (4 pools), in the wide
-#   file 256 cells (64 pools); the q4km file has Q4_K_M's types; the last is the multi-token prediction sidecar), tiny-prompts.txt — random weights, 64-row vocabularies, no binary in git. The Qwen4 files carry the
+#   file 256 cells (64 pools); the q4km file has Q4_K_M's types; the last is the multi-token prediction sidecar), dflash2-tiny-q8_0.gguf (the
+#   DFlash2 drafter of qwen3moe-tiny), tiny-prompts.txt — random weights, 64-row vocabularies, no binary in git. The Qwen4 files carry the
 #   tensor names, shapes and metadata keys of the ggml-org GGUFs; qwen4_header_check.py compares a tiny file with a real one.
 #
 # Graph tests (m7_tests.py graph): klcheck generates with the M7 settings (--phase m7) on the device;
@@ -155,7 +156,7 @@ set(_tiny_outputs ${TSR_TINY_MODEL_DIR}/qwen2-tiny-q8_0.gguf ${TSR_TINY_MODEL_DI
                   ${TSR_TINY_MODEL_DIR}/qwen35-tiny-s128-mtp-q8_0.gguf
                   ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q8_0.gguf ${TSR_TINY_MODEL_DIR}/qwen4-tiny-wide-q8_0.gguf
                   ${TSR_TINY_MODEL_DIR}/qwen4-tiny-q4km.gguf ${TSR_TINY_MODEL_DIR}/qwen4-tiny-2pool-q8_0.gguf
-                  ${TSR_TINY_MODEL_DIR}/qwen4-tiny-mtp-q8_0.gguf
+                  ${TSR_TINY_MODEL_DIR}/qwen4-tiny-mtp-q8_0.gguf ${TSR_TINY_MODEL_DIR}/dflash2-tiny-q8_0.gguf
                   ${TSR_TINY_MODEL_DIR}/tiny-prompts.txt)
 add_custom_command(
     OUTPUT ${_tiny_outputs}

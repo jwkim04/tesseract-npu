@@ -546,3 +546,23 @@ if (TARGET llama AND TARGET tsr_tiny_models AND TARGET ggml-tesseract)
     set_tests_properties(ggml_tesseract_mtp_card_gemma4-tiny-q8_0 PROPERTIES TIMEOUT 600
         ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;TSR_SIM_CARD=k4full;LLAMA_ATTN_ROT_DISABLE=1")
 endif()
+
+# A DFlash2 drafter next to its target with llama.cpp's default settings (tests/test-tsr-dflash.cpp, SW §7.11, SW-145): the layer inputs of the
+# target go to the drafter through host copies when the backend cannot write the device buffer (the device) and through the buffer when it
+# can (the CPU backend); the drafts and the generated tokens are those of LLAMA_DFLASH_DEV=0 either way. The pair is qwen3moe-tiny and
+# its drafter (gen_tiny_models.py).
+if (TARGET llama AND TARGET llama-common AND TARGET tsr_tiny_models AND TARGET ggml-tesseract)
+    add_executable(test-tsr-dflash tests/test-tsr-dflash.cpp)
+    target_link_libraries(test-tsr-dflash PRIVATE llama-common llama ggml)
+    target_compile_features(test-tsr-dflash PRIVATE cxx_std_17)
+    target_compile_options(test-tsr-dflash PRIVATE -Wall -Wextra)
+    set_target_properties(test-tsr-dflash PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_test(NAME ggml_tesseract_dflash_dev_sim
+             COMMAND test-tsr-dflash ${TSR_TINY_MODEL_DIR}/qwen3moe-tiny-q8_0.gguf ${TSR_TINY_MODEL_DIR}/dflash2-tiny-q8_0.gguf host)
+    set_tests_properties(ggml_tesseract_dflash_dev_sim PROPERTIES TIMEOUT 600
+        ENVIRONMENT "TSR_DEVICE=sim;TSR_SIM_RACE=fatal;LLAMA_ATTN_ROT_DISABLE=1")
+    add_test(NAME ggml_tesseract_dflash_dev_cpu
+             COMMAND test-tsr-dflash ${TSR_TINY_MODEL_DIR}/qwen3moe-tiny-q8_0.gguf ${TSR_TINY_MODEL_DIR}/dflash2-tiny-q8_0.gguf dev)
+    set_tests_properties(ggml_tesseract_dflash_dev_cpu PROPERTIES TIMEOUT 600
+        ENVIRONMENT "TSR_DEVICE=none;LLAMA_ATTN_ROT_DISABLE=1")
+endif()

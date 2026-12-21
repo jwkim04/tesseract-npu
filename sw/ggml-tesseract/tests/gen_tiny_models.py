@@ -37,6 +37,9 @@ graphs from (SW §8 "Ops in the two model families"):
                           Q wider than the hidden size, per-head Q/K norms, NEOX rope, a softmax router over 64 experts
                           (F32 [E, 64]), 8 used with renormalized weights, separate gate / up / down expert tensors
                           (3D, Q8_0 or Q4_K), SWIGLU, no shared expert and no per-expert scale
+  dflash2-tiny-q8_0.gguf  the DFlash2 drafter of qwen3moe-tiny (llama.cpp "dflash" with the selector lattice): its hidden size and vocabulary,
+                          2 layers, the fusion of the inputs of the target layers 0 and 1, selector rank 32 with top-k 4, convolutions of
+                          kernel 2 and group 16, block size 4; no token embedding or output matrix (the draft shares the target's)
   tiny-prompts.txt        prompts in the vocabularies' alphabet (klcheck --prompts)
 
   qwen4-tiny-q8_0.gguf    Qwen4-35B-A3B's layer (llama.cpp "qwen4exp"): 4 layers, Gated DeltaNet 0-2 and one
@@ -446,6 +449,68 @@ def qwen2_spec(seed: int) -> dict:
         "qwen2.attention.layer_norm_rms_epsilon": (VT.FLOAT32, 1e-6),
     }
     return {"arch": "qwen2", "tensors": t, "kv": kv, "vocab": vocab_qwen2()}
+
+
+def dflash2_spec(seed: int) -> dict:
+    """The DFlash2 drafter of the Qwen3 MoE tiny model (llama.cpp "dflash" with the selector: the head of the Muse Glimmer drafter): the
+    target's hidden size and vocabulary, two layers, a fully connected fusion of the inputs of the target layers 0 and 1, the selector
+    lattice (rank 32, top-k 4) and the convolutions of the layers. No token embedding and no output matrix: the draft shares the target's
+    (as the real drafter does). It exists for the layer input device buffer of the DFlash features (ctest ggml_tesseract_dflash_dev)."""
+    E, H, HKV, D, F, L, V = 256, 4, 2, 64, 768, 2, 64
+    RANK, TOPK, KERNEL, GROUP, BLOCK = 32, 4, 2, 16, 4
+    NT = 2                                             # target layers 0 and 1 (the inputs of the tiny target's layers)
+    GROUPS = E // GROUP
+    r = Rng(seed, "dflash2-tiny")
+    t: dict[str, np.ndarray] = {}
+    t["selector_hidden.weight"] = r.normal((RANK, E), 1.0 / math.sqrt(E))
+    t["selector_predecessor.weight"] = r.normal((V, RANK), 1.0 / math.sqrt(RANK))
+    t["selector_successor.weight"] = r.normal((V, RANK), 1.0 / math.sqrt(RANK))
+    t["fc.weight"] = r.normal((E, NT * E), 1.0 / math.sqrt(NT * E))
+    t["enc.output_norm.weight"] = r.normal((E,), 0.1, 1.0)
+    for il in range(L):
+        p = f"blk.{il}."
+        t[p + "attn_conv_base"] = r.normal((2, KERNEL, E), 0.1)
+        t[p + "attn_conv_proj.weight"] = r.normal((2 * KERNEL * GROUPS, E), 0.02)
+        t[p + "ffn_conv_base"] = r.normal((2, KERNEL, E), 0.1)
+        t[p + "ffn_conv_proj.weight"] = r.normal((2 * KERNEL * GROUPS, E), 0.02)
+        t[p + "attn_norm.weight"] = r.normal((E,), 0.1, 1.0)
+        t[p + "attn_q.weight"] = r.normal((H * D, E), 1.0 / math.sqrt(E))
+        t[p + "attn_k.weight"] = r.normal((HKV * D, E), 1.0 / math.sqrt(E))
+        t[p + "attn_v.weight"] = r.normal((HKV * D, E), 1.0 / math.sqrt(E))
+        t[p + "attn_q_norm.weight"] = r.normal((D,), 0.1, 1.0)
+        t[p + "attn_k_norm.weight"] = r.normal((D,), 0.1, 1.0)
+        t[p + "attn_output.weight"] = r.normal((E, H * D), 0.7 / math.sqrt(H * D))
+        t[p + "ffn_norm.weight"] = r.normal((E,), 0.1, 1.0)
+        t[p + "ffn_gate.weight"] = r.normal((F, E), 1.0 / math.sqrt(E))
+        t[p + "ffn_up.weight"] = r.normal((F, E), 1.0 / math.sqrt(E))
+        t[p + "ffn_down.weight"] = r.normal((E, F), 0.7 / math.sqrt(F))
+    t["output_norm.weight"] = r.normal((E,), 0.1, 1.0)
+    voc = vocab_qwen2()
+    voc["ids"] = dict(voc["ids"], mask=voc["tokens"].index("<|im_start|>"))
+    kv = {
+        "general.architecture": "dflash",
+        "general.type": "model",
+        "general.name": "dflash2-tiny",
+        "dflash.block_count": (VT.UINT32, L),
+        "dflash.context_length": (VT.UINT32, 4096),
+        "dflash.embedding_length": (VT.UINT32, E),
+        "dflash.feed_forward_length": (VT.UINT32, F),
+        "dflash.attention.head_count": (VT.UINT32, H),
+        "dflash.attention.head_count_kv": (VT.UINT32, HKV),
+        "dflash.attention.causal": (VT.BOOL, False),
+        "dflash.rope.freq_base": (VT.FLOAT32, 1000000.0),
+        "dflash.attention.layer_norm_rms_epsilon": (VT.FLOAT32, 1e-6),
+        "dflash.attention.key_length": (VT.UINT32, D),
+        "dflash.attention.value_length": (VT.UINT32, D),
+        "dflash.block_size": (VT.UINT32, BLOCK),
+        "dflash.conv_kernel_size": (VT.UINT32, KERNEL),
+        "dflash.conv_group_size": (VT.UINT32, GROUP),
+        "dflash.selector_rank": (VT.UINT32, RANK),
+        "dflash.selector_top_k": (VT.UINT32, TOPK),
+        "dflash.target_layers": (VT.INT32, list(range(NT))),
+    }
+    types = lambda name, arr, variant: (QT.F32 if arr.ndim != 2 or "selector" in name else QT.Q8_0)
+    return {"arch": "dflash", "tensors": t, "kv": kv, "vocab": voc, "types": types}
 
 
 def qwen35_spec(seed: int, big: bool = False, mtp: bool = False) -> dict:
@@ -1042,7 +1107,7 @@ def check_model(spec: dict, variant: str, path: Path) -> None:
 SPECS = {"qwen2": qwen2_spec, "qwen35": qwen35_spec, "qwen35big": lambda seed: qwen35_spec(seed, True), "gemma4": gemma4_spec,
          "qwen4": qwen4_spec, "qwen4wide": lambda seed: qwen4_spec(seed, 256), "qwen4two": lambda seed: qwen4_spec(seed, 16, False, 8), "qwen4mtp": lambda seed: qwen4_spec(seed, 16, True),
          "gemma4shared": lambda seed: gemma4_spec(seed, True), "gemma4moe": lambda seed: gemma4_spec(seed, False, True), "qwen3moe": qwen3moe_spec, "qwen35mtp": lambda seed: qwen35_spec(seed, False, True),
-         "qwen35bigmtp": lambda seed: qwen35_spec(seed, True, True)}
+         "qwen35bigmtp": lambda seed: qwen35_spec(seed, True, True), "dflash2": dflash2_spec}
 OUTPUTS = [("qwen2-tiny-q8_0.gguf", "qwen2", "q8_0"),
            ("qwen2-tiny-q4_k.gguf", "qwen2", "q4_k"),
            ("gemma4-tiny-q8_0.gguf", "gemma4", "q8_0"),
@@ -1058,7 +1123,8 @@ OUTPUTS = [("qwen2-tiny-q8_0.gguf", "qwen2", "q8_0"),
            ("qwen4-tiny-wide-q8_0.gguf", "qwen4wide", "q8_0"),
            ("qwen4-tiny-q4km.gguf", "qwen4", "q4km"),
            ("qwen4-tiny-2pool-q8_0.gguf", "qwen4two", "q8_0"),
-           ("qwen4-tiny-mtp-q8_0.gguf", "qwen4mtp", "mtp")]
+           ("qwen4-tiny-mtp-q8_0.gguf", "qwen4mtp", "mtp"),
+           ("dflash2-tiny-q8_0.gguf", "dflash2", "q8_0")]
 
 
 def main() -> int:

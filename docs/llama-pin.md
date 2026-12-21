@@ -69,6 +69,15 @@ store and the top-k mask, so the indexer's nodes would fall into two splits of t
 `kpool_<input>`. The backend recognizes the positions of the pooled key's rotation by the name `kpool_new_pool_pos` (a scheduler's copy of the
 input carries it after `#`). No value that llama.cpp computes changes. [SW](design/06-software-verification.md) SW-126 gives the decision.
 
+`0005-dflash-layer-input-buffer.patch` touches `src/llama-context.h` and `src/llama-context.cpp`. A DFlash drafter reads the inputs of
+chosen layers of the target. With the device path of `llama_set_embeddings_layer_inp_dev` (the default of `draft-dflash` and
+`draft-dflash2`; `LLAMA_DFLASH_DEV=0` turns it off) the target context allocates a buffer on the output layer's device, and the target's graph
+writes the rows into it with `SET_ROWS` (`build_layer_inp_dev`). A buffer that llama.cpp allocates is pre-allocated, so a `SET_ROWS` that no
+backend takes stops the scheduler, and the device takes a `SET_ROWS` only into a KV cache. The patch builds that `SET_ROWS` in a scratch
+context after the allocation (`layer_inp_dev_writable`) and asks the backends of the context what the scheduler would ask: that a backend supports the
+buffer type and the op. When none does, the context frees the buffer and logs it, `llama_supports_embd_row` says no, and the drafter takes
+host copies. The CPU backend keeps the device path. [SW](design/06-software-verification.md) SW-145 gives the decision.
+
 As a CMake subproject llama.cpp defaults `LLAMA_BUILD_COMMON`, `_TESTS`, `_TOOLS` and `_SERVER` to OFF
 (`CMakeLists.txt:129-135`). The Tesseract top-level CMakeLists turns them on. `llama-cli` links the server
 implementation (`llama-server-impl`), and `llama-completion` is the plain CLI.

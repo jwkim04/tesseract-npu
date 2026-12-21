@@ -11,7 +11,8 @@
 #   git -C third_party/llama.cpp add -N <new files> && git -C third_party/llama.cpp diff -- <its files> > third_party/patches/<name>.patch
 #   git -C third_party/llama.cpp reset -q -- <new files>
 # (0001 owns the hook files, 0002 owns src/models/gemma4.cpp, 0003 owns src/llama-memory-hybrid-idx.cpp and src/llama-context.cpp,
-# 0004 owns src/models/qwen4exp.cpp).
+# 0004 owns src/models/qwen4exp.cpp, 0005 owns src/llama-context.h and adds a hunk to src/llama-context.cpp after 0003's: reverse the
+# later patches before you regenerate an earlier one that shares a file).
 set -euo pipefail
 
 PIN=aa16847d7c49c1094d076dc8e1cdd2413b485a98
