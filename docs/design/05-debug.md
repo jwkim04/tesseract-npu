@@ -461,7 +461,9 @@ read 0):
   power-up slot content is never taken for an entry.
 - `HIST_FREEZE_ERR` (on after reset): recording stops `HIST_DEPTH` / 2 = 256 entries after the first entry that
   completes with an error, so the ring keeps 256 entries on each side of it. `UNIT_HUNG` freezes at once;
-  `HIST_FREEZE` by hand; `HIST_CLEAR` empties and unfreezes.
+  `HIST_FREEZE` by hand; `HIST_CLEAR` empties and unfreezes. `SOFT_RESET` does not re-arm the freeze, so the transport writes `HIST_CLEAR` at every normal open (not at a
+  `TSR_ATTACH` open, which keeps what an earlier process left): each process keeps the neighbourhood of its own first
+  error.
 - Push PC: CC latches Ibex's `crash_dump_o.current_pc` (the PC in ID/EX, i.e. of the `ISSUE_PUSH` store) at the
   push and carries it in the issue-FIFO entry (+32 bits). `tsr-dbg` maps it to `file:line` and the inline stack
   with the ELF's DWARF: every tile op points back to the C++ line that issued it.
@@ -608,7 +610,9 @@ cycles.
 | 4 | card reset (`xrt-smi reset`; `SOFT_RESET` cannot finish with a hung unit) | everything | the level-0 dump |
 
 DB's evidence (history ring, trace-ring pointers and contents, RV snapshot, DBG configuration) is cleared only
-by DB's own clear bits or a hardware reset, never by QABORT, QCLEAR, the RISC-V reset or `SOFT_RESET` (EX §8.5).
+by DB's own clear bits or a hardware reset, never by QABORT, QCLEAR, the RISC-V reset or `SOFT_RESET` (EX §8.5). A normal
+transport open writes `HIST_CLEAR` (§5.6): read the history of a dead process with `tsr-dbg` (it attaches by default) or
+`TSR_ATTACH=1` before any process opens the device normally. The open reports a frozen ring before it clears it.
 
 ### 7.4 Hang dump (`TSR_DUMP_DIR`, `tsr-dbg dump <dir>`)
 

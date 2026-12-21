@@ -60,7 +60,7 @@ Read at open. A malformed value makes the open fail with a message. The variable
 | `TSR_DEVICE`, `TSR_IMAGE` | `sim`, the build's `fw/tsr-fw.elf` | the kind (`sim`, `mock`, `vkernel`, `xrt` or a registered one) and the firmware image |
 | `TSR_LAUNCH_TIMEOUT_MS`, `TSR_ABORT_MS`, `TSR_BOOT_MS`, `TSR_RESET_MS` | 60000 (0 disables), 10000, 2000, 15000 | wait timeout per launch, wait for the answers of canceled launches, wait for HELLO, wait for `SOFT_RESET` |
 | `TSR_LOG`, `TSR_LOG_LEVEL` | off, 3 | decode the device log to `stderr` or a file. `LOG_CFG.LEVEL`, 0 (fatal) to 5 (trace). |
-| `TSR_ATTACH` | 0 | `1`: open without `SOFT_RESET`, bind or capacity probe (nothing is written), for diagnosis of a running device |
+| `TSR_ATTACH` | 0 | `1`: open without `SOFT_RESET`, bind or capacity probe (nothing is written), for diagnosis of a running device. A normal open writes `DBG_CTRL.HIST_CLEAR`, so each process arms the dispatch history freeze (DB §5.6); an attach keeps the history, and a normal open reports a frozen ring before it clears it |
 | `TSR_STATS` | 0 | `1`: transport statistics and the PERF summary on stderr at close |
 | `TSR_MON`, `TSR_MON_DIR`, `TSR_MON_PERF_MS`, `TSR_MON_KEEP`, `TSR_MON_MODEL` | on | the live monitor record (SW-87): `0` turns it off, its directory (`/dev/shm`, also the one of the card's capacity record `tsr-cap-<bdf>`, [`docs/xrt-host.md`](../../docs/xrt-host.md) §4.4), the least ms between two PERF reads (100), keep the file at exit, the model name |
 | `TSR_DUMP_DIR` | off | directory for hang dumps (`hang-<pid>-<n>/state.json`) |

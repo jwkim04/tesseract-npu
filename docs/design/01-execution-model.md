@@ -923,7 +923,7 @@ U200).
 
 ### 10.1 C API (`tsr_transport.h`)
 
-The API is `tsr_transport_open(kind)` (`SOFT_RESET` and bind, unless `TSR_ATTACH=1`), `_close`, `_name`,
+The API is `tsr_transport_open(kind)` (`SOFT_RESET`, bind and `DBG_CTRL.HIST_CLEAR`, unless `TSR_ATTACH=1`), `_close`, `_name`,
 `_config`, `_write` and `_read` (per-channel DRAM), `_csr_read` and `_csr_write`; `tsr_image_open` (checks the
 segments and `.note.tsr`), `_close`, `_kernel` (index or -1), `_id` (64-bit); `tsr_transport_boot(t, img)` (warm
 if possible, else cold; HELLO checked); `tsr_transport_launch(t, {type, flags, kernel, arg[7]}, &seq)` (blocks

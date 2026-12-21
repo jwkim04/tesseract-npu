@@ -1928,7 +1928,8 @@ Protocol layer (`tsr_kdev.cpp`, SW-18). One implementation serves every kind and
      on across processes, only a card reset zeroes them.
   4. Unless `TSR_ATTACH=1`: `SOFT_RESET` and wait `SR_BUSY` = 0 (`TSR_RESET_MS`), which stops a control core left
      running by an earlier process and discards the records and log words it left unread (counted in one
-     message, not decoded); then bind (channel bases, `MEM_EN`, EX §9.2).
+     message, not decoded); then bind (channel bases, `MEM_EN`, EX §9.2); then, with a DBG block, write
+     `DBG_CTRL.HIST_CLEAR` (DB §5.6), after a message if the history ring was frozen.
   5. If DB's configuration is armed (`SERIAL`, `ERR_STOP`, `HUNG_STOP`, `HALT_ON_BOOT`, an enabled TBP, a stop:
      DB keeps them across `SOFT_RESET`, DB §7.3), report it; every wait then reads `DBG_STATUS` and `DBG_CFG` at
      its backoff polls, as with `TSR_TILE_SERIAL=1` or a debugger's CSR write.

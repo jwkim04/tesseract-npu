@@ -27,7 +27,8 @@
 //             .rodata); a flood without BLOCK drops records ("dropped n"), with LOG_CFG.BLOCK none;
 //   control   soft stop (STOPPED, RET), hard cancel of a held running launch and the queued ones
 //             behind it (ABORTED), tsr_transport_soft_reset mid-launch (TSR_TE_LOST, then a warm boot);
-//   debug     the debug-aware timeout: a hart halted through the DM model (DMI from the event
+//   debug     HIST_CLEAR written at a normal open, not at an attach (the history freeze is armed per process);
+//             the debug-aware timeout: a hart halted through the DM model (DMI from the event
 //             callback) does not time out while another thread waits 300 ms of host time before it
 //             resumes the hart; DBG_CFG.SERIAL turns the timeout off, also when an earlier session
 //             left it set (seen at open);
@@ -875,6 +876,63 @@ void test_stale_debug_config() {
     tsr_transport_csr_write(s.t, TSR_CSR_DBG_CFG, c);
 }
 
+// The dispatch history ring (DB §5.6) freezes at the first error since the last HIST_CLEAR, and only a reset or HIST_CLEAR re-arms
+// it: a process that opens the device writes HIST_CLEAR, so its own first error is kept. An attach (TSR_ATTACH=1) is
+// a diagnosis of what an earlier process left: it must clear nothing.
+void test_hist_clear_at_open() {
+    tsr_image * img = nullptr;
+    CHECK(tsr_image_open(RT_IMAGE, &img) == 0, "sim: open the fw_rt image");
+    tsr_transport * a = tsr_transport_open("sim");
+    CHECK(a != nullptr, "sim: open");
+    if (!a || !img) return;
+    if (tsr_transport_csr_read(a, TSR_CSR_DBG_ID) == 0) {
+        printf("sim: HIST_CLEAR at open: not run (no DBG block)\n");
+        tsr_transport_close(a);
+        tsr_image_close(img);
+        return;
+    }
+    // Process A: its boot pushes a QCLEAR, which the ring records.
+    CHECK(tsr_transport_boot(a, img) == 0, "sim: boot");
+    const uint32_t head = tsr_transport_csr_read(a, TSR_CSR_DBG_HIST_HEAD);
+    auto present = [](tsr_transport * t, uint32_t idx) {
+        tsr_transport_csr_write(t, TSR_CSR_DBG_HIST_IDX, idx);
+        return tsr_transport_csr_read(t, TSR_CSR_DBG_HIST_INFO) & TSR_DBG_HIST_INFO_PRESENT;
+    };
+    CHECK(head != 0 && present(a, head - 1u) == 1u, "sim: the ring holds the boot's push (head %u)", head);
+    // An attach keeps the ring.
+    setenv("TSR_ATTACH", "1", 1);
+    tsr_transport * b = transport_open_kdev(transport_detach_kdev(a));
+    unsetenv("TSR_ATTACH");
+    CHECK(b != nullptr, "sim: attach");
+    if (b) {
+        CHECK(present(b, head - 1u) == 1u, "sim: TSR_ATTACH keeps the ring of the earlier process");
+        // A normal open of the same device (a new process) re-arms it. A ring that is frozen is reported first.
+        tsr_transport_csr_write(b, TSR_CSR_DBG_CFG, tsr_transport_csr_read(b, TSR_CSR_DBG_CFG) | TSR_DBG_CFG_HIST_FREEZE);
+        CHECK((tsr_transport_csr_read(b, TSR_CSR_DBG_STATUS) & TSR_DBG_STATUS_HIST_FROZEN) != 0, "sim: the ring is frozen");
+        FILE * cap = tmpfile();
+        fflush(stderr);
+        const int saved = dup(fileno(stderr));
+        if (cap) dup2(fileno(cap), fileno(stderr));
+        {
+            session c("sim", transport_detach_kdev(b));
+            fflush(stderr);
+            if (saved >= 0) dup2(saved, fileno(stderr));
+            if (c.ok) CHECK(present(c.t, head - 1u) == 0u, "sim: a normal open writes HIST_CLEAR");
+        }
+        if (saved >= 0) close(saved);
+        std::string text;
+        if (cap) {
+            char buf[512];
+            rewind(cap);
+            for (size_t n; (n = fread(buf, 1, sizeof(buf), cap)) > 0;) text.append(buf, n);
+            fclose(cap);
+        }
+        CHECK(text.find("dispatch history was frozen by an error of an earlier process") != std::string::npos,
+              "sim: a normal open says that it clears a frozen history (stderr: %s)", text.c_str());
+    }
+    tsr_image_close(img);
+}
+
 void test_gdb_wait(const std::string & kind) {
     setenv("TSR_GDB_WAIT", "launch", 1);
     session s(kind);
@@ -1147,6 +1205,7 @@ int main(int argc, char ** argv) {
     test_versions();
     test_gdb_wait("sim");
     test_stale_debug_config();
+    test_hist_clear_at_open();
     test_tcm_fault();
     ladder_kind("sim");
     ladder_kind("mock");
