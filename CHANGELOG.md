@@ -13,13 +13,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versioning i
   with `SET_ROWS`, and the device runs a `SET_ROWS` only into a KV cache, so the scheduler aborted on the pre-allocated destination. Patch
   `third_party/patches/0005-dflash-layer-input-buffer.patch` makes llama.cpp check, when it allocates that buffer, that a backend of the target
   context can run the write, and take host copies of the features when none can (what `LLAMA_DFLASH_DEV=0` does). The CPU backend keeps the
-  buffer. Drafts and generated tokens are those of `LLAMA_DFLASH_DEV=0`; no result changes. SW-145.
-
-### Added
-
-- `dflash2-tiny-q8_0.gguf`, a tiny DFlash2 drafter for `qwen3moe-tiny-q8_0.gguf`, and `test-tsr-dflash` (ctest `ggml_tesseract_dflash_dev_sim`,
-  `ggml_tesseract_dflash_dev_cpu`): a drafter next to its target with the default settings must not abort, take the features in the mode
-  the backend allows, and draft and generate the tokens of `LLAMA_DFLASH_DEV=0`.
+  buffer. Drafts and generated tokens are those of `LLAMA_DFLASH_DEV=0`; no result changes. SW-145. Test: `test-tsr-dflash` (ctest `ggml_tesseract_dflash_dev_sim`, `ggml_tesseract_dflash_dev_cpu`) on
+  `dflash2-tiny-q8_0.gguf`, a tiny DFlash2 drafter for `qwen3moe-tiny-q8_0.gguf`: no abort, the mode the backend allows, the drafts and tokens
+  of `LLAMA_DFLASH_DEV=0`.
 
 ## [1.10.0] - 2026-12-13
 

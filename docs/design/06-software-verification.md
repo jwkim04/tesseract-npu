@@ -1716,7 +1716,8 @@ verifications, a prompt that continues a sequence with pending tokens, a sequenc
 a step on the copy, and asserts that the replay records ran and that every `GATED_DELTA_NET` record worked on its cell.
 
 Not supported: more than one sequence with pending tokens in one ubatch on the device (the node runs on the CPU); the draft head's own `K` chain heads
-(`step35`: one head per draft step) and DFlash; probabilistic (sampled) drafting.
+(`step35`: one head per draft step); a DFlash drafter's layer-input buffer in device memory (DFlash takes host copies, below);
+probabilistic (sampled) drafting.
 
 A DFlash drafter (`--spec-type draft-dflash2`, target and drafter on the device) gets the inputs of the target's layers through host
 copies (SW-145). llama.cpp can keep them in a buffer on the target's device that the target graph fills with `SET_ROWS`
