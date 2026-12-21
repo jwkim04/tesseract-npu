@@ -189,7 +189,9 @@ Each queue is in order, and an op starts after the previous op of its unit is do
 A ticket is {unit[31:28], seq[27:0]}. The sequence counts from 0 per unit after a hardware reset and is never reset otherwise, so
 tickets stay unique across RISC-V restarts. Ticket (u, s) is done iff (`DONE_SEQ[u]` - s) mod 2^28 is in [1, 2^27). Completions
 are in order per unit, so one counter per unit is the whole completion state. A ticket pushed before the last QCLEAR is stale. As
-a dependency it is `BAD_DEP`, and `error(t)` on it is undefined. The dispatcher numbers ticketed entries in push order and keeps
+a dependency it is `BAD_DEP`, and `error(t)` on it is undefined. The dispatcher tells a stale ticket by its distance from the unit's
+clear point, which is exact only up to 2^27 pushes: the runtime QCLEARs at R9 when `ISSUE_PIDX` is 2^24 past its last QCLEAR, and a
+launch must push fewer than 2^27 - 2^24 entries (the runtime logs one that does not). The dispatcher numbers ticketed entries in push order and keeps
 the number with each queue entry and error record (`ERR_PIDX`), which orders errors across units. The RISC-V reads the next one as
 `ISSUE_PIDX` (CC-32), which is how the executor maps a hardware error back to an op-list record. The joins are `done(t)`,
 `join(t)` (spin), `join_irq(t)` (`WAIT_TICKET` = t, then WFI), `group` (the latest ticket per unit) and `join_all()` (pushes a
@@ -219,6 +221,8 @@ every op pushed before it, and the race detector's clock joins along dependency 
 poisoned entry and changes no state. At the head, after the deps, a poisoned entry completes with its code, an entry of a unit in
 error state completes `ABORTED`, an entry with a dep that completed with an error completes `DEP_FAILED`, and otherwise it runs.
 Codes 1 to 8 are as in the spec, 11 is `DEP_FAILED`, 12 `BAD_DEP` and 13 `OPERAND`, and 9, 10, 14 and 15 are reserved.
+`BAD_DEP` also reports a dependency on a ticket pushed more than 2^27 entries after its unit's last QCLEAR (ERR_INFO 0), so a
+runtime that never clears would fail on the first fresh dependency after 2^27 pushes (§4.3).
 
 A unit enters error state when one of its entries completes with a nonzero code, at the head, in queue order, never at dispatch.
 The first such entry sets `ERR_SEQ`, `ERR_CODE`, `ERR_INFO`, `ERR_W0` and `ERR_PIDX`. While the state holds, every later entry of

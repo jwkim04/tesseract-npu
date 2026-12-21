@@ -11,6 +11,9 @@
 #                            sw/ctrl/ref/moe_ref.cpp, SW §4.7 observables equal, written DRAM = the outputs
 #   fw_kernels_moe_rv_errors an expert number outside the tensor (also in a grouped record) ends the launch with TILE_ERR, refused
 #                            records with BAD_RECORD
+#   fw_kernels_moe_rv_aging  the runtime's R9 and the dispatcher's clear point (SW-144): launches of grouped MUL_MAT_ID with the counters
+#                            aged by the simulator's internal test hooks (tsr_sim_int.h): every launch OK with bit-exact outputs,
+#                            the QCLEARs and the log record of R9's rule, a control that ends launch 1 with BAD_DEP
 #   fw_kernels_moe_host      the kinds compiled for the host (SW §6.8) under ASan + UBSan: the planners, the
 #                            selection against tsr_ref_topk, the grouping plans, the push sequence of a grouped
 #                            record and its tiles under random routings (test_fw_moe_host.cpp)
@@ -45,6 +48,8 @@ add_test(NAME fw_kernels_moe_rv COMMAND test_fw_moe_rv ${TSR_FW_ELF} suite)
 set_tests_properties(fw_kernels_moe_rv PROPERTIES LABELS fw TIMEOUT 900 SKIP_RETURN_CODE 77)
 add_test(NAME fw_kernels_moe_rv_errors COMMAND test_fw_moe_rv ${TSR_FW_ELF} errors)
 set_tests_properties(fw_kernels_moe_rv_errors PROPERTIES LABELS fw TIMEOUT 300 SKIP_RETURN_CODE 77)
+add_test(NAME fw_kernels_moe_rv_aging COMMAND test_fw_moe_rv ${TSR_FW_ELF} aging)
+set_tests_properties(fw_kernels_moe_rv_aging PROPERTIES LABELS fw TIMEOUT 900 SKIP_RETURN_CODE 77)
 
 # --- host build of the kernels under ASan + UBSan (SW §6.8) --------------------------------------
 if (NOT TARGET tsr_fw_host_kern_san)

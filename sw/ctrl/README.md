@@ -55,7 +55,7 @@ log-format table for `tsr-log`), `check`, `id`, `size`, `kernels`, `kinds`, `not
 queue, R3 and R4 validate it (`BAD_DESC`, `ABORTED`), R5 run the kernel between `TRACE_MARK` launch markers (staging
 the argument block in the top 16 SPM lines when the kernel asks for one), R6 `FENCE` and join, R7 build the answer
 from the first error record by the precedence of EX §4.4, R8 post it to the completion ring, R9 clear a unit left in
-error state, R10 idle. Traps and `tsr::panic` write a crash record to DTCM and a `TRAP` log record, post a `TRAP`
+error state, or the push counter 2^24 past the last clear (SW-144), R10 idle. Traps and `tsr::panic` write a crash record to DTCM and a `TRAP` log record, post a `TRAP`
 answer and park the core. `TSR_LOG(level, "fmt", ...)` writes binary records to the log ring, which the host decodes
 with the image's format table (`tsr-log`).
 

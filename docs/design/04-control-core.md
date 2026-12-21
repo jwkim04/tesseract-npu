@@ -435,6 +435,13 @@ op's own ticket); or (clear_pt[v] − s) mod 2^28 ∈ [1, 2^27) (pushed before t
 replaced by none and the entry is poisoned with BAD_DEP. Deps on the op's own unit are legal (implied by queue
 order). FENCE and NOP with w1–w7 ≠ 0 → ILLEGAL_OP.
 
+The clear-point clause holds for a ticket pushed d entries after the unit's clear point only while d ≤ 2^27. For d in
+(2^27, 2^28) the difference (clear_pt[v] − s) mod 2^28 is in [1, 2^27), so a fresh ticket is judged to be from before
+the QCLEAR, and the lap at d = 2^28 satisfies the rule again. Only a QCLEAR moves clear_pt. The contract is that software
+QCLEARs before any unit is 2^27 pushes past its clear point, and that one launch pushes fewer than 2^27 - 2^24 entries. The
+runtime keeps it at R9 (EX §4.7, SW-144): it QCLEARs when `ISSUE_PIDX` is 2^24 past its last QCLEAR, so a launch starts
+less than 2^24 pushes past the clear point, and a push index counts every unit, so it bounds each unit.
+
 ---
 
 ## 9. Queue heads, dependencies, SYNC, errors
@@ -512,7 +519,8 @@ the next entry of the same unit at most 2 cycles.
 - QCLEAR (RISC-V): SYNC entry; when every earlier entry is done, clears all error states and records, sets
   clear_pt[u] = snap[u]; its own D increment waits until the clk_rv side shows the cleared records. QCLEAR
   (host): accepted only when QIDLE, the issue FIFO empty and the RISC-V quiet (RV_RESET_DONE, or halted with no
-  access outstanding); else QCLEAR_REFUSED.
+  access outstanding); else QCLEAR_REFUSED. A QCLEAR is also what keeps the clear-point clause of BAD_DEP valid (§8.3):
+  clear_pt[u] must not fall 2^27 or more behind cnt[u].
 
 ### 9.6 Holds and quiescence
 
