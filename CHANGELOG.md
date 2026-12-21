@@ -6,18 +6,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versioning i
 
 ## [Unreleased]
 
+## [1.10.1] - 2026-12-22
+
+Basis ABI 1. Targets Tesseract Core capability 1.0. Fixes for a long process, for the dispatch history at open and
+for DFlash: every result is bit-identical to 1.10.0. The op list keeps its 29 kinds and every kind revision (kind
+table signature 0xd508). A 1.10.1 host refuses an image of 1.9.x or older when the device opens, as 1.10.0 did. It
+runs on Tesseract Core 1.2.1, 1.2.0, 1.1.0 and 1.0.0 ([rtl/CHANGELOG.md](rtl/CHANGELOG.md)).
+
 ### Fixed
 
-- A long process that never had a device error failed with `BAD_DEP` (ERR_INFO 0) on the first op with a fresh dependency once a unit had taken more than 2^27 pushes since the runtime's last QCLEAR. The dispatcher judges a ticket more than 2^27 pushes past its unit's clear point as stale, and only a QCLEAR moves the clear point. The runtime's R9 now also QCLEARs when `ISSUE_PIDX` is 2^24 past its last QCLEAR (one SYNC push every 2^24 pushes, with the queues idle), and logs a launch that pushes 2^27 - 2^24 entries or more. No output changes. A launch must push fewer than 2^27 - 2^24 entries (`docs/design/01-execution-model.md` §4.7, SW-144).
-- The transport writes `DBG_CTRL.HIST_CLEAR` at every normal open, so each process re-arms the dispatch history freeze and its first error is kept in the ring. An open that finds the ring frozen by an earlier process says so before it clears it. A `TSR_ATTACH` open does not write it.
-- `llama-server` with a DFlash drafter on the device (`--model-draft dflash-*.gguf --spec-type draft-dflash2 -ngld 99`) stopped on its first
-  request in the default configuration: the target graph writes the layer inputs that the drafter reads into a buffer on the target's device
-  with `SET_ROWS`, and the device runs a `SET_ROWS` only into a KV cache, so the scheduler aborted on the pre-allocated destination. Patch
-  `third_party/patches/0005-dflash-layer-input-buffer.patch` makes llama.cpp check, when it allocates that buffer, that a backend of the target
-  context can run the write, and take host copies of the features when none can (what `LLAMA_DFLASH_DEV=0` does). The CPU backend keeps the
-  buffer. Drafts and generated tokens are those of `LLAMA_DFLASH_DEV=0`; no result changes. SW-145. Test: `test-tsr-dflash` (ctest `ggml_tesseract_dflash_dev_sim`, `ggml_tesseract_dflash_dev_cpu`) on
-  `dflash2-tiny-q8_0.gguf`, a tiny DFlash2 drafter for `qwen3moe-tiny-q8_0.gguf`: no abort, the mode the backend allows, the drafts and tokens
-  of `LLAMA_DFLASH_DEV=0`.
+- A long process that never had a device error stopped with `BAD_DEP` (ERR_INFO 0) on the first op with a fresh dependency
+  once a unit had taken more than 2^27 pushes since the runtime's last QCLEAR. The dispatcher judges a ticket more than 2^27
+  pushes past its unit's clear point as stale, and only a QCLEAR moves the clear point; the runtime QCLEARed only at boot
+  and after an error. R9 now also QCLEARs when `ISSUE_PIDX` is 2^24 or more past its value before the last QCLEAR (one SYNC
+  push and a join every 2^24 pushes, with the queues idle), and the runtime logs a launch that pushes 2^27 - 2^24 entries or
+  more. No output changes. One launch must push fewer than 2^27 - 2^24 entries
+  (`docs/design/01-execution-model.md` §4.7, SW-144). Tests: `sim_queue` `test_clear_point_aging`, `sim_aging_slow` (slow),
+  `fw_kernels_moe_rv_aging`.
+- The transport writes `DBG_CTRL.HIST_CLEAR` at every normal open, so each process re-arms the dispatch history freeze and
+  its first error is kept in the ring. An open that finds the ring frozen by an earlier process says so before it clears
+  it. A `TSR_ATTACH` open writes nothing (`docs/design/05-debug.md` §5.6). Test: `transport_protocol`
+  `test_hist_clear_at_open`.
+- `llama-server` with a DFlash drafter on the device (`--model-draft dflash-*.gguf --spec-type draft-dflash2 -ngld 99`)
+  stopped on its first request in the default configuration: the target graph writes the layer inputs that the drafter
+  reads into a buffer on the target's device with `SET_ROWS`, and the device runs a `SET_ROWS` only into a KV cache, so the
+  scheduler aborted on the pre-allocated destination. Patch `third_party/patches/0005-dflash-layer-input-buffer.patch` makes
+  llama.cpp check, when it allocates that buffer, that a backend of the target context can write it, and take host copies of
+  the features when none can (what `LLAMA_DFLASH_DEV=0` does). The CPU backend keeps the buffer. Drafts and generated
+  tokens are those of `LLAMA_DFLASH_DEV=0`. SW-145. Test: `test-tsr-dflash` (ctest `ggml_tesseract_dflash_dev_sim`,
+  `ggml_tesseract_dflash_dev_cpu`) on `dflash2-tiny-q8_0.gguf`, a tiny DFlash2 drafter for `qwen3moe-tiny-q8_0.gguf`: no
+  abort, the mode the backend allows, the drafts and tokens of `LLAMA_DFLASH_DEV=0`.
 
 ## [1.10.0] - 2026-12-13
 
@@ -489,7 +507,8 @@ Basis ABI 1. Targets Tesseract Core capability 1.0.
 - ggml-tesseract refuses an image with an older Basis version than its own, sends only the kinds the booted image has, and names the capability and the Basis version in the device description.
 - Tools: `tsr-selftest --version`, `tsr-elf --version` and `tsr-elf kinds`. klcheck and numcheck record the versions of a device run.
 
-[Unreleased]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.10.0...HEAD
+[Unreleased]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.10.1...HEAD
+[1.10.1]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.10.0...basis-v1.10.1
 [1.10.0]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.9.0...basis-v1.10.0
 [1.9.0]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.8.0...basis-v1.9.0
 [1.8.0]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.7.0...basis-v1.8.0

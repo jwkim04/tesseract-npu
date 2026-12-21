@@ -166,6 +166,8 @@ Eight models on one Alveo U200 card with the Tesseract Core 1.2.1 image and Tess
 full mode, measured as described under Procedure. Prefill and decode rates are the mean ± the
 standard deviation of three repetitions.
 
+Basis 1.10.1 gives the same outputs bit for bit on the card; its rates were not re-measured.
+
 | Model | Quantization | File size | Device memory | Prefill tok/s (pp512, -ub 512) | Decode tok/s (tg64) | Decode power (W) | tok/s/W | Device cycles per token |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Qwen4 35B-A3B | Q4_K_M | 30.6 GiB | 20.1 GiB | 21.641 ± 0.003 | 13.011 ± 0.035 | 53.4 | 0.244 | 14.92 M |

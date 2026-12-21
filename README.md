@@ -5,7 +5,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat"></a>
   <a href="rtl/CHANGELOG.md"><img alt="Core: 1.2.1" src="https://img.shields.io/badge/core-1.2.1-green?style=flat"></a>
-  <a href="CHANGELOG.md"><img alt="Basis: 1.10.0" src="https://img.shields.io/badge/basis-1.10.0-green?style=flat"></a>
+  <a href="CHANGELOG.md"><img alt="Basis: 1.10.1" src="https://img.shields.io/badge/basis-1.10.1-green?style=flat"></a>
   <a href="docs/platform-u200.md"><img alt="Platform: AMD Alveo U200" src="https://img.shields.io/badge/platform-AMD%20Alveo%20U200-lightgrey?style=flat"></a>
 </p>
 
@@ -55,19 +55,18 @@ simulator, the records by layer, and the device counters ([profiling](docs/prof-
 
 ## Latest releases
 
-**Tesseract Basis 1.10.0** (2026-12-13), the firmware SDK and the host side
+**Tesseract Basis 1.10.1** (2026-12-22), the firmware SDK and the host side
 
-- Qwen4 35B-A3B decodes at 13.01 tok/s, from 11.51 (x1.13), and prefills at 21.64 tok/s, from 20.91. After a
-  context of 16,384 tokens it decodes at 10.76 tok/s, from 7.10.
-- Gemma 4 26B-A4B decodes at 15.47 tok/s, from 14.85 (x1.04), and prefills at 41.31 tok/s, from 40.37.
-- The gain comes from the host and the firmware, on the same Core 1.2.1 image. The down projection of a MoE layer
-  also weights and sums the experts, and the expert selection is faster. In a Gated DeltaNet layer of Qwen4 the z
-  product streams under the convolution, and the gate chain runs under the qkvz product. The selection of the
-  sparse attention narrows its search with a sample of the scores and keeps the same KV blocks.
-- The results are bit for bit those of 1.9.0: the card gave the same Qwen4 logits on all 95 rows of short prompts
-  and all 62 rows of prompts of 5,758 and 12,156 tokens, and every model's chat text is unchanged.
-- The six other models keep their rates: 0.998 to 1.003 times Basis 1.9.0, and 1.001 and 1.002 times for Gemma 4
-  E4B and E2B in an interleaved rerun. A 1.10.0 host refuses a firmware image of 1.9 or older.
+- A patch release: every result is bit for bit that of 1.10.0. The card gave the same Qwen4 35B-A3B logits on four short
+  prompts, and `tsr-selftest` passes 196 of 196.
+- A long process no longer stops with `BAD_DEP`. Gemma 4 26B-A4B (Q8_0) in `llama-server` stopped after about 72K tokens
+  of one prompt of 95,135 tokens with 1.10.0, and completes it with 1.10.1 (177.9M DMA pushes in that process).
+- The cause was a counter limit of 2^27 pushes per unit between two queue clears. For this model the DMA unit takes
+  about 1.9K pushes per prompt token and 3.9K per decode token, so the limit was near 71K prefill tokens or 34K decode
+  tokens in one process. The runtime now issues a queue clear between launches every 2^24 pushes.
+- Every normal open re-arms the freeze of the dispatch history, so each process keeps its own first error in the ring.
+- `llama-server` with a DFlash drafter on the device no longer aborts on its first request: llama.cpp takes host copies of
+  the layer inputs when the backend cannot write them, and the drafts are those of `LLAMA_DFLASH_DEV=0`.
 
 **Tesseract Core 1.2.1** (2026-11-18), the RTL and the Alveo U200 image
 
