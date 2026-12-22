@@ -42,7 +42,11 @@ from typing import Any, Callable
 import sympy
 import torch
 import torch.fx as fx
-from torch.fx.experimental.symbolic_shapes import hint_int
+
+try:  # the example value of a backed SymInt, without a guard: guarding_hint_or_throw from torch 2.16, hint_int before
+    from torch.fx.experimental.symbolic_shapes import guarding_hint_or_throw as _sym_hint
+except ImportError:
+    from torch.fx.experimental.symbolic_shapes import hint_int as _sym_hint
 
 aten = torch.ops.aten
 
@@ -148,7 +152,7 @@ def _hint(d) -> int | None:
         return i
     if isinstance(d, torch.SymInt):
         try:
-            return int(hint_int(d))
+            return int(_sym_hint(d))
         except Exception:  # noqa: BLE001 - no hint (data-dependent size)
             return None
     return None

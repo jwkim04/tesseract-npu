@@ -339,7 +339,8 @@ def _dynamo_weights(gm: fx.GraphModule, example_inputs) -> dict[int, str]:
         src = ""
         if ga is not None and getattr(ga, "source", None) is not None:
             try:
-                src = ga.source.name()
+                src = ga.source.name            # a property from torch 2.16, a method before
+                src = src() if callable(src) else src
             except Exception:  # noqa: BLE001
                 src = ""
         is_param = isinstance(ex, torch.nn.Parameter) or "._parameters[" in src

@@ -226,6 +226,7 @@ def test_generate_with_a_static_cache():
     pre, dec = tt.regions()[-2:]                  # the regions of this test: its prefill graph and its decode graph
     assert [kc.causal0 for kc in pre.region.kv] == [True, True], "the prefill graph: causal over the first cells"
     assert [kc.causal0 for kc in dec.region.kv] == [False, False] and dec.region.kv[0].form == "existing"
+    gc.collect()    # Dynamo's trackers of the compile hold the first cache in a reference cycle; free its planes
     k0 = dict(c())
     with torch.no_grad():
         out2 = m.generate(input_ids=ids, **kw)

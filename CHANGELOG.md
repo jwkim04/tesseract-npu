@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versioning i
 
 ## [Unreleased]
 
+### Fixed
+
+- The PyTorch extension did not build against PyTorch 2.16, whose headers require C++20. It is now compiled as C++20.
+  The compiler requirement is C++20.
+- PyTorch backend with PyTorch 2.16: `torch.compile` failed to import the full mode (`hint_int` is gone), and a
+  registered buffer was not recognized as a weight, so RoPE and the cached attention over it were not lowered.
+
 ## [1.10.1] - 2026-12-22
 
 Basis ABI 1. Targets Tesseract Core capability 1.0. Fixes for a long process, for the dispatch history at open and

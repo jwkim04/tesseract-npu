@@ -5,7 +5,7 @@ verify the result and find your way around the repository.
 
 ## Requirements
 
-- Linux (developed on Ubuntu 24.04), CMake 3.20 or newer and a C11 and C++17 compiler. Use CMake 3.28 or
+- Linux (developed on Ubuntu 24.04), CMake 3.20 or newer and a C11 and C++20 compiler. Use CMake 3.28 or
   newer for a clean `ctest`: with 3.20 to 3.27 llama.cpp's own model tests do not get `TSR_DEVICE=none` and
   run against the Tesseract device.
 - The RISC-V toolchain. The firmware of the control core is built with a pinned bare-metal GCC, and `cmake`
