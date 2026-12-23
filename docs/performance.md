@@ -94,7 +94,8 @@ launches after the prompt each decode one token. The cycles per token are the me
 change of those launches. The device memory is the largest `mem_used` of the run.
 
 Speculative decoding. Run `tsr-mtp` with `--mtp-mode all` and a `--mtp-k-list`, and compare the
-cycles per token with plain decoding of the same prompts.
+cycles per token with plain decoding of the same prompts. For a DFlash-2 drafter, run `llama-server` with and
+without the drafter on the same prompts, and compare the rates of its `timings` and the generated tokens.
 
 Host. Wall time depends on host load and the device counters do not. Measure on a quiet host, set
 `-t` to the free physical cores, and note the load average at the start of each run. On the card
@@ -162,11 +163,12 @@ at the same ratio.
 
 ## Results
 
-Eight models on one Alveo U200 card with the Tesseract Core 1.2.1 image and Tesseract Basis 1.10.0, in
-full mode, measured as described under Procedure. Prefill and decode rates are the mean ± the
-standard deviation of three repetitions.
+Nine models on one Alveo U200 card with the Tesseract Core 1.2.1 image, in full mode, measured as described
+under Procedure. Prefill and decode rates are the mean ± the standard deviation of three repetitions.
 
-Basis 1.10.1 gives the same outputs bit for bit on the card; its rates were not re-measured.
+The first eight rows are the measurement of Tesseract Basis 1.10.0. The row of Muse Glimmer 1.5 30B was measured
+with Basis 1.10.1. Basis 1.10.1 and 1.10.2 give the same outputs bit for bit as 1.10.0 on the card; the rates of the first
+eight rows were not re-measured.
 
 | Model | Quantization | File size | Device memory | Prefill tok/s (pp512, -ub 512) | Decode tok/s (tg64) | Decode power (W) | tok/s/W | Device cycles per token |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -178,6 +180,7 @@ Basis 1.10.1 gives the same outputs bit for bit on the card; its rates were not 
 | Gemma 4 12B | Q8_0 | 11.8 GiB | 12.2 GiB | 15.749 ± 0.004 | 5.324 ± 0.003 | 62.0 | 0.086 | 37.36 M |
 | Gemma 4 E4B | Q8_0 | 7.6 GiB | 4.9 GiB | 66.629 ± 0.029 | 12.843 ± 0.010 | 60.0 | 0.214 | 15.37 M |
 | Gemma 4 E2B | Q8_0 | 4.7 GiB | 2.4 GiB | 219.299 ± 0.400 | 24.389 ± 0.043 | 59.5 | 0.410 | 8.05 M |
+| Muse Glimmer 1.5 30B | Q4_K | 14.6 GiB | 14.2 GiB | 12.708 ± 0.007 | 4.429 ± 0.001 | 61.4 | 0.072 | 44.95 M |
 
 - Device memory is the largest `mem_used` of the chat run at `-c 4096`. It holds the weights, the KV cache
   and the work buffers. A weight type other than Q8_0 and Q4_K is converted to Q8_0 when the model
@@ -187,35 +190,40 @@ Basis 1.10.1 gives the same outputs bit for bit on the card; its rates were not 
   the decode rate over it.
 - Device cycles per token are the mean over the 64 decode launches of the chat run, in millions of
   core cycles. At the 200 MHz core clock the device time of a token is 97.0 percent of the time per token
-  of `tg64` for Qwen4 35B-A3B and 98.2 to 99.4 percent for the other models.
-- Each chat run was repeated with `TSR_PIVOT=0`, Tesseract Pivot off. The text was identical in every row,
-  the bytes read per token were the same to within 0.002 percent, and the device cycles per token were 1.002
-  to 1.070 times as many: Gemma 4 26B-A4B 1.070, Qwen4 35B-A3B 1.055, Qwen3.8 27B 1.036, Qwen3.5 9B 1.031,
-  Gemma 4 31B 1.011, Gemma 4 12B 1.008, Gemma 4 E4B 1.007 and Gemma 4 E2B 1.002. Gemma 4 26B-A4B, Qwen4
-  35B-A3B, Qwen3.8 27B and Qwen3.5 9B gain most, because their layers have matrix products that depend on
-  nothing nearby (the dense FFN beside the router, the products beside the Gated DeltaNet recurrence, the
-  projections beside the indexer of a sparse-attention layer). In Qwen4 35B-A3B Pivot also moves the gate
-  chain of a Gated DeltaNet layer under the qkvz product. The dense Gemma 4 models gain 1.1 percent or less.
+  of `tg64` for Qwen4 35B-A3B, 99.5 percent for Muse Glimmer 1.5 and 98.2 to 99.4 percent for the other models.
+- Each chat run was repeated with `TSR_PIVOT=0`, Tesseract Pivot off. The text was identical in every row, the
+  bytes read per token were the same to within 0.002 percent for the first eight models and 0.003 percent for
+  Muse Glimmer 1.5, and the device cycles per token were 1.002 to 1.070 times as many: Gemma 4 26B-A4B 1.070,
+  Qwen4 35B-A3B 1.055, Qwen3.8 27B 1.036, Qwen3.5 9B 1.031, Gemma 4 31B 1.011, Gemma 4 12B 1.008, Gemma 4 E4B
+  1.007, Gemma 4 E2B 1.002 and Muse Glimmer 1.5 1.002. Gemma 4 26B-A4B, Qwen4 35B-A3B, Qwen3.8 27B and Qwen3.5
+  9B gain most, because their layers have matrix products that depend on nothing nearby (the dense FFN beside
+  the router, the products beside the Gated DeltaNet recurrence, the projections beside the indexer of a
+  sparse-attention layer). In Qwen4 35B-A3B Pivot also moves the gate chain of a Gated DeltaNet layer under
+  the qkvz product. The dense Gemma 4 models gain 1.1 percent or less.
 - A third chat run of the five Gemma 4 models set `TSR_HEAD_SPLIT=0`, which lowers the logit soft cap of
   the output head over whole rows and not per row block. The text was identical in every row, and the
   device cycles per token were 1.002 to 1.015 times as many: Gemma 4 E2B 1.015, Gemma 4 26B-A4B 1.010,
   Gemma 4 E4B 1.008, Gemma 4 12B 1.003 and Gemma 4 31B 1.002. The output head is a larger share of a
-  token in the models with fewer device cycles per token. The Qwen models have no soft cap.
+  token in the models with fewer device cycles per token. The Qwen models have no soft cap. Muse Glimmer 1.5 had no
+  such run.
 - In Gemma 4 E4B and E2B the last layers share the KV cache of earlier layers and write none.
   llama.cpp computes those layers only for the output rows of a prompt (`prune_shared` in its
   `gemma4.cpp`), so a prefill skips their work for the other rows.
-- In the decode launches of the chat runs of the seven models other than Qwen4 35B-A3B with Tesseract
+- In the decode launches of the chat runs of the eight models other than Qwen4 35B-A3B with Tesseract
   Pivot on, a channel read 17.4 to 18.2 GB/s while the MVM unit was busy, and the four channels
   together 61.5 to 68.2 GB/s over the whole token. The dual weight stream is on in every run. The rest
   of the token is time in which the MVM unit reads no weights: vector unit work, waits on results and
-  an empty queue. The figures come from `PERF_CH_RD_BEATS`, which counts reads of every kind. Qwen4
+  an empty queue. The figures come from `PERF_CH_RD_BEATS`, which counts reads of every kind. Muse
+  Glimmer 1.5 reads 15.08 GB per token, 67.1 GB/s over the token and 17.9 to 18.1 GB/s per channel while
+  the MVM unit is busy, and its MVM unit was busy 93.5 percent of the token. Qwen4
   35B-A3B reads 3.18 GB per token, and its four channels together read 42.7 GB/s over the whole
   token: its MVM unit was busy 63 percent of the token, against 87 to 95 percent for the other models.
   The rest is vector unit work (the Gated DeltaNet recurrence, the mixers of the residual streams and
   the indexer), waits on results and an empty queue: the vector unit was busy 30 percent and the queue
   was empty 30 percent of the token.
-- Each chat run produced 65 tokens of coherent text. The runs do not measure accuracy; see
-  [klcheck](klcheck.md) and [numcheck](numcheck.md).
+- Each chat run produced 65 tokens of coherent text. Muse Glimmer 1.5 writes its reasoning first also with
+  `-rea off`, so its 65 tokens are reasoning text. The runs do not measure accuracy; see [klcheck](klcheck.md) and
+  [numcheck](numcheck.md).
 
 ### Qwen4 35B-A3B: longer context and accuracy
 
@@ -246,6 +254,23 @@ and `-d 16384 -r 1`), on the same image and with the same settings as the table 
 ```
 build/xrt/bin/llama-bench -m MODEL -ngl 99 -fa 1 -ctk q8_0 -ctv q8_0 -ub 512 -p 0 -n 32 -d 4096 -r 2 -t 8 -o jsonl
 ```
+
+### Muse Glimmer 1.5 30B: longer context and accuracy
+
+Muse Glimmer 1.5 30B has 52 dense layers. In each block of four, three layers attend to a window of 2,048 tokens
+and one layer to the whole context. It runs text only here: image and video input are not supported. Decode after a
+context of 4,096 and 16,384 tokens, with `llama-bench -d`, on the same image:
+
+| Context | Decode tok/s | Repetitions |
+| ---: | ---: | ---: |
+| 0 (`tg64`) | 4.429 ± 0.001 | 3 |
+| 4,096 | 4.275 ± 0.003 | 2 |
+| 16,384 | 4.154 | 1 |
+
+Accuracy against the CPU, with `klcheck`: on four short prompts (284 rows) the mean KL was 1.03 times the floor and
+the top-1 agreement 99.65 percent; on two long prompts of 5,275 and 11,089 tokens (62 rows) 1.16 times the floor and
+98.39 percent. The criterion is at most 3 times the floor. The short prompts ran with Basis 1.10.0 and the long ones
+with Basis 1.10.1.
 
 ### MTP
 
@@ -306,6 +331,39 @@ tsr-mtp -m TARGET.gguf [-md MTP.gguf] --spec-type draft-mtp --mtp-mode all --mtp
 - Gemma 4 has no recurrent layers, so its target keeps no pending tokens to replay and the process phase
   costs no launches. The draft head shares the target's KV cache. The target is about 25.6 GiB on the
   card.
+
+### DFlash-2
+
+Speculative decoding of Muse Glimmer 1.5 30B with its DFlash-2 drafter on the same card and image, in full mode, with
+Tesseract Basis 1.10.1. The drafter is a separate model on the device. It reads the inputs of chosen layers of the
+target, which go through host copies. `llama-server`, greedy decoding, 256 generated tokens per prompt, tok/s without
+the drafter and with `--spec-draft-n-max` 1 to 4:
+
+| Prompt | Without | n-max 1 | n-max 2 | n-max 3 | n-max 4 | Accepted / drafted at n-max 3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Code completion 1 | 4.42 | 6.40 | 6.76 | 8.27 | 6.13 | 184 / 210 |
+| Code completion 2 | 4.42 | 6.42 | 6.82 | 8.62 | 6.60 | 187 / 202 |
+| Prose 1 | 4.42 | 5.35 | 4.89 | 5.13 | 3.28 | 141 / 342 |
+| Prose 2 | 4.42 | 5.68 | 5.19 | 5.68 | 4.04 | 152 / 309 |
+| Chat, code question | 4.40 | 6.01 | 6.04 | 7.01 | 5.20 | 172 / 247 |
+| Chat, general question | 4.40 | 5.57 | 5.22 | 5.78 | 3.79 | 154 / 298 |
+
+- The drafter flags are `-md DRAFT.gguf --spec-type draft-dflash2 --spec-draft-n-max N -ngld 99 -ctkd q8_0
+  -ctvd q8_0 -fit off` ([getting-started.md](getting-started.md#dflash-2-drafter)).
+- There is one run per prompt and setting.
+- The server ran with `-c 8192 -np 1 --jinja -t 8`, one request at a time. The chat prompts use the model's template
+  with low reasoning effort, so their tokens include reasoning. The template writes the current date into the prompt,
+  so the chat tokens can differ from one day to another.
+- The prompts ask for: a function that merges intervals and an LRU cache class (code completion), the history of the
+  printing press and a story about a robot (prose), a parser for ISO 8601 dates (code question), and why the sky is
+  blue (general question).
+- n-max 3 is the fastest setting for the code and chat prompts. On the prose prompts n-max 1 is as fast or faster.
+  A window of four tokens, which is n-max 3, is one pass over the weights (`T_MAX` = 4).
+- In a second pair of runs, all 256 tokens of all six prompts at n-max 3 equal those without the drafter.
+- The mean card power over the six prompts was 61.6 W without the drafter and 58.2, 56.1, 55.9 and 57.6 W at
+  n-max 1 to 4.
+- The rate with the drafter depends on the host CPU. With the host busy (load about 18) n-max 3 gave 2.88 to
+  5.30 tok/s, against 4.08 to 4.19 tok/s without the drafter. The table is from a quiet host.
 
 ### PyTorch backend
 
@@ -406,7 +464,7 @@ LLAMA_ATTN_ROT_DISABLE=1 llama-bench -m qwen2.5-0.5b-instruct-q8_0.gguf -ngl 99 
 
 - Host: AMD Ryzen 7 9700X (8 cores, 16 threads), 14.7 GiB RAM, Linux 7.0.0-38-generic (Ubuntu 24.04),
   XRT 2.18.179 (2024.2). `-t 8`. The 1-minute load average at the start of the `llama-bench` runs of
-  the eight models was 1.0 to 3.8.
+  the first eight models was 1.0 to 3.8, and 0.6 for Muse Glimmer 1.5.
 - Card: Alveo U200 with the shell `xilinx_u200_gen3x16_xdma_base_2` (platform 202110.1), PCIe Gen3 x16,
   32 GiB of DDR4 in four channels of 8 GiB (measured at open).
 - Image: `tsr_u200_k4.xclbin`, sha256
@@ -416,23 +474,29 @@ LLAMA_ATTN_ROT_DISABLE=1 llama-bench -m qwen2.5-0.5b-instruct-q8_0.gguf -ngl 99 
   1.0), `CAPS` 0x30121 (VU, ATT, GDN, MVM_DUAL, QACT_PIPE), `NUM_CH` 4, `T_MAX` 4, 128 lanes, `K_MAX` 32768.
 - Firmware: `tsr-fw.elf`, sha256 `1ad40c7576684e81bf95e9002d92e2023229c9588c0c700b69eea1603e69d536`,
   Tesseract Basis 1.10.0 (ABI 1), image id `782c234898481650`, 29 kinds, kind table signature 0xd508.
-- Software: this repository at commit 4e9194c for the eight models, the depth runs and the MTP section, Release
+  The measurements of Muse Glimmer 1.5 used the Basis 1.10.1 image, id `a3c64947719e2443`, except the klcheck
+  run of the short prompts, which used 1.10.0.
+- Software: this repository at commit 4e9194c for the first eight models, the depth runs of Qwen4 35B-A3B and the MTP section, Release
   build with `TSR_WITH_XRT=ON`, llama.cpp pinned at aa16847d7 (b13085) with
   `third_party/patches/0001-ggml-tesseract.patch`, `0002-gemma4-prune-inputs.patch`,
   `0003-qwen4-host-indexer.patch` and `0004-qwen4-kpool-input-names.patch`. The klcheck runs of Qwen4
-  35B-A3B used the Basis 1.9.0 code (commit b14b2fc); commit 4e9194c gives the same logits on the card.
+  35B-A3B used the Basis 1.9.0 code (commit b14b2fc); commit 4e9194c gives the same logits on the card. The
+  rates, the depth runs, the DFlash-2 section and the long klcheck run of Muse Glimmer 1.5 used a Basis 1.10.1
+  build (commit 9d63a16), which also has `0005-dflash-layer-input-buffer.patch`.
 - The numbers of the section PyTorch backend were measured with Tesseract Basis 1.7.0 on the Core 1.2.1
   image. Basis 1.8.0, 1.9.0 and 1.10.0 leave the code of the PyTorch backend and its runtime as it is. In one
   card session a generation of Qwen2.5-0.5B-Instruct (64 new tokens, cached attention) took 142.30 M device
   cycles with a build of the Basis 1.8.0 code and 142.34 M with Basis 1.7.0 (the median of three generations
   each), with the same text. With Basis 1.10.0 the same generation took 142.34 M cycles, as with Basis 1.9.0
   in the same session, with the same text.
+  Basis 1.10.2 changes the PyTorch backend for PyTorch 2.16. These numbers were not measured again and keep their
+  conditions (torch 2.9.1).
 - Mode: full mode (`TSR_KINDS` unset), the dual weight stream on (`TSR_MVM_DUAL` unset), Tesseract Pivot on
   (`TSR_PIVOT` unset), Q8_0 KV cache, flash attention on. The chat run uses greedy sampling.
 - Power: the card board power from the U200 sensors (`power1_input` of the hwmon node of the card's
   user function, 0.2 s interval), not the host's power. Idle power with no process on the card,
   as the mean of ten readings before each run, without the first readings that still show the run
-  before: 37.0 W (36.6 to 37.2 W over the eight runs).
+  before: 37.0 W (36.6 to 37.2 W over the first eight runs), and 36.1 W for Muse Glimmer 1.5.
 
 Environment of the runs: `TSR_DEVICE=xrt`, `TSR_XCLBIN=<tsr_u200_k4.xclbin>`,
 `TSR_IMAGE=build/xrt/fw/tsr-fw.elf`, `LLAMA_ATTN_ROT_DISABLE=1`. The chat run adds `TSR_STATS=1` and
@@ -469,3 +533,8 @@ The files are GGUF files as published. The sha256 sums are those of the files th
   `f8854aa4480df62585a279e7ca0a881554fc18a41c59c4f62642d16a2ae47012`.
 - Gemma 4 E2B: `gemma-4-E2B-it-Q8_0.gguf`, unsloth/gemma-4-E2B-it-GGUF, sha256
   `605d3c2647d7c58c1e4b5375ccb5702acf94c2611b4c8d4877812f8fdd32d053`.
+- Muse Glimmer 1.5 30B (Meta, Apache 2.0): `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`,
+  meta-models/Muse-Glimmer-1.5-30B-GGUF at revision `916bf4e6737f6e99751310a7d4c569f21da516aa`, sha256
+  `ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91`. All its matrices are Q4_K.
+- Its DFlash-2 drafter: `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` of the same repository, sha256
+  `f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2`.

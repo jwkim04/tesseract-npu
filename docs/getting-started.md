@@ -162,6 +162,24 @@ LLAMA_ATTN_ROT_DISABLE=1 build/xrt/bin/llama-cli -m MODEL -md MTP --spec-type dr
 - The measured rates and the best K per model are in [`docs/performance.md`](performance.md) (MTP). `tsr-top`
   shows the generation rate of such a run in its `TOK/S` column ([`docs/prof-dbg.md`](prof-dbg.md) §7.5).
 
+## DFlash-2 drafter
+
+A DFlash-2 drafter is a separate model that proposes a block of draft tokens, and the target verifies them
+(llama.cpp's `draft-dflash2`). `llama-server` runs it with the target and the drafter on the device. The command needs
+the environment of the section it runs in, as for MTP above.
+
+```sh
+LLAMA_ATTN_ROT_DISABLE=1 build/xrt/bin/llama-server -m MODEL -md DRAFT --spec-type draft-dflash2 --spec-draft-n-max 3 \
+    -ngl 99 -ngld 99 -fa on -ctk q8_0 -ctv q8_0 -ctkd q8_0 -ctvd q8_0 -fit off
+```
+
+- `-md DRAFT` names the GGUF file of the drafter, for example `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` next to
+  Muse Glimmer 1.5 30B.
+- `--spec-draft-n-max 3` is the fastest setting on the card for that model on code and chat prompts. A window of four
+  tokens is one pass over the weights. On prose, 1 is as fast or faster.
+- The drafter reads the inputs of chosen layers of the target through host copies, so the rate depends on the host CPU.
+- The measured rates are in [`docs/performance.md`](performance.md) (DFlash-2).
+
 ## Run a PyTorch model
 
 `torch.compile(model, backend="tesseract")` runs a PyTorch model on the device (`import tesseract_torch`

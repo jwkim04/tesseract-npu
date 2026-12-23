@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/). Versioning i
 
 ## [Unreleased]
 
+## [1.10.2] - 2026-12-23
+
+Basis ABI 1. Targets Tesseract Core capability 1.0. The PyTorch backend builds and runs with PyTorch 2.16, and
+Muse Glimmer 1.5 30B is measured and documented. No device or host function changed: every result is bit-identical to
+1.10.1. The op list keeps its 29 kinds and every kind revision (kind table signature 0xd508). A 1.10.2 host refuses an
+image of 1.9.x or older when the device opens, as 1.10.0 did. It runs on Tesseract Core 1.2.1, 1.2.0, 1.1.0 and 1.0.0
+([rtl/CHANGELOG.md](rtl/CHANGELOG.md)).
+
+### Added
+
+- Documentation of Muse Glimmer 1.5 30B (llama.cpp `muse-glimmer`, Q4_K, text only) on the card: rates, accuracy and
+  speculative decoding with its DFlash-2 drafter ([docs/performance.md](docs/performance.md)), and how to run a DFlash-2
+  drafter ([docs/getting-started.md](docs/getting-started.md)).
+
 ### Fixed
 
 - The PyTorch extension did not build against PyTorch 2.16, whose headers require C++20. It is now compiled as C++20.
@@ -514,7 +528,8 @@ Basis ABI 1. Targets Tesseract Core capability 1.0.
 - ggml-tesseract refuses an image with an older Basis version than its own, sends only the kinds the booted image has, and names the capability and the Basis version in the device description.
 - Tools: `tsr-selftest --version`, `tsr-elf --version` and `tsr-elf kinds`. klcheck and numcheck record the versions of a device run.
 
-[Unreleased]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.10.1...HEAD
+[Unreleased]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.10.2...HEAD
+[1.10.2]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.10.1...basis-v1.10.2
 [1.10.1]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.10.0...basis-v1.10.1
 [1.10.0]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.9.0...basis-v1.10.0
 [1.9.0]: https://github.com/jwkim04/tesseract-npu/compare/basis-v1.8.0...basis-v1.9.0

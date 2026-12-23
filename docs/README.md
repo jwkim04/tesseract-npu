@@ -42,11 +42,12 @@ and their style guide are in [fig/src](fig/src/STYLE.md).
 ## Supported features
 
 - Any model that llama.cpp runs. The ggml ops that the device does not support run on the CPU through the ggml scheduler. The ops that run on the device are listed in the [README](../README.md#operators-and-features) and the op list kinds in [versioning.md](versioning.md).
-- Dense decoders: Qwen2.5 and Gemma 4.
+- Dense decoders: Qwen2.5, Gemma 4 and Muse Glimmer 1.5 (text only; image and video input are not supported).
 - Mixture of experts: Gemma 4 26B-A4B and Qwen3-30B-A3B. The router, the top-k selection and the experts run on the device.
 - Gated DeltaNet hybrids: Qwen3.5 and Qwen3.8. The recurrent state lives in the device's cache cells.
 - Hyper-connections and sparse attention: Qwen4 (Qwen4-35B-A3B, a mixture of experts with Gated DeltaNet and sparse-attention layers). The mixer and the combine of the four residual streams, the per-layer embedding gate and convolution, and the indexer that selects the KV blocks of a sparse-attention layer run on the device.
 - Multi-token prediction: the model's MTP head drafts and the device verifies a window of tokens in one launch, with rollback of the recurrent state.
+- DFlash-2 drafters: `llama-server` runs a separate drafter model on the device next to its target ([getting-started.md](getting-started.md#dflash-2-drafter)). The drafter reads the target's layer inputs through host copies.
 - Weights: GGUF as shipped. Q8_0 and Q4_K run natively. Every other type is converted to Q8_0 at load.
 - Attention: flash attention on the device with a Q8_0 KV cache, head dimensions 64, 128, 256 and 512.
 - Execution: one launch per decode token in full mode. A prefill or verification pass takes up to `T_MAX` tokens per weight pass; the release image has `T_MAX` 4.

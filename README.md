@@ -5,7 +5,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat"></a>
   <a href="rtl/CHANGELOG.md"><img alt="Core: 1.2.1" src="https://img.shields.io/badge/core-1.2.1-green?style=flat"></a>
-  <a href="CHANGELOG.md"><img alt="Basis: 1.10.1" src="https://img.shields.io/badge/basis-1.10.1-green?style=flat"></a>
+  <a href="CHANGELOG.md"><img alt="Basis: 1.10.2" src="https://img.shields.io/badge/basis-1.10.2-green?style=flat"></a>
   <a href="docs/platform-u200.md"><img alt="Platform: AMD Alveo U200" src="https://img.shields.io/badge/platform-AMD%20Alveo%20U200-lightgrey?style=flat"></a>
 </p>
 
@@ -55,23 +55,19 @@ simulator, the records by layer, and the device counters ([profiling](docs/prof-
 
 ## Latest releases
 
-**Tesseract Basis 1.10.1** (2026-12-22), the firmware SDK and the host side
+**Tesseract Basis 1.10.2** (2026-12-23), the firmware SDK and the host side
 
-- A patch release: every result is bit for bit that of 1.10.0. The card gave the same Qwen4 35B-A3B logits on four short
-  prompts, and `tsr-selftest` passes 196 of 196.
-- A long process no longer stops with `BAD_DEP`. Gemma 4 26B-A4B (Q8_0) in `llama-server` stopped after about 72K tokens
-  of one prompt of 95,135 tokens with 1.10.0, and completes it with 1.10.1 (177.9M DMA pushes in that process).
-- The cause was a counter limit of 2^27 pushes per unit between two queue clears. For this model the DMA unit takes
-  about 1.9K pushes per prompt token and 3.9K per decode token, so the limit was near 71K prefill tokens or 34K decode
-  tokens in one process. The runtime now issues a queue clear between launches every 2^24 pushes.
-- Every normal open re-arms the freeze of the dispatch history, so each process keeps its own first error in the ring.
-- `llama-server` with a DFlash drafter on the device no longer aborts on its first request: llama.cpp takes host copies of
-  the layer inputs when the backend cannot write them, and the drafts are those of `LLAMA_DFLASH_DEV=0`.
+- A patch release: no device or host function changed, and every kind revision is that of 1.10.1.
+- Muse Glimmer 1.5 30B (Q4_K, text only) is measured on the card: 12.71 tok/s prefill and 4.43 tok/s decode.
+- With its DFlash-2 drafter, three draft tokens per step, two code completion prompts decode at 8.27 and 8.62 tok/s and
+  two prose prompts at 5.13 and 5.68 tok/s, against 4.42 tok/s without it. The tokens are the same. One run per prompt.
+- The PyTorch backend works with PyTorch 2.16. Before, the extension did not build. It is now compiled as C++20,
+  `torch.compile` imports the full mode, and RoPE and the cached attention over it are lowered.
 
 **Tesseract Core 1.2.1** (2026-11-18), the RTL and the Alveo U200 image
 
 - A patch release for the wiring of the image. It computes the same results as Core 1.2.0 at the same speed: on the seven
-  models of the Performance table the prefill and decode rates were 0.999 to 1.001 times those on Core 1.2.0, and the
+  models measured for that release the prefill and decode rates were 0.999 to 1.001 times those on Core 1.2.0, and the
   chat text was identical.
 - The kernel has 402,384 LUT, from 406,288, and 510,465 FF, from 518,825.
 - The design uses 15,679 SLLs, the connections between the three dies of the FPGA, from 16,482.
@@ -86,8 +82,8 @@ All changes are in [CHANGELOG.md](CHANGELOG.md) (Basis) and [rtl/CHANGELOG.md](r
 ## Performance
 
 Decode and prefill rates on one Alveo U200 card, batch 1, in full mode, measured with the Tesseract Core 1.2.1
-image and Tesseract Basis 1.10.0. Prefill is 512 tokens at `-ub 512` and decode is 64 tokens, both from
-`llama-bench`. The last column is the decode rate per watt of card board power.
+image and Tesseract Basis 1.10.0, and the Muse Glimmer 1.5 row with Basis 1.10.1. Prefill is 512 tokens at
+`-ub 512` and decode is 64 tokens, both from `llama-bench`. The last column is the decode rate per watt of card board power.
 
 | Model | Quantization | Prefill tok/s | Decode tok/s | tok/s/W |
 | --- | --- | ---: | ---: | ---: |
@@ -99,6 +95,7 @@ image and Tesseract Basis 1.10.0. Prefill is 512 tokens at `-ub 512` and decode 
 | Gemma 4 12B | Q8_0 | 15.75 | 5.32 | 0.086 |
 | Gemma 4 E4B | Q8_0 | 66.63 | 12.84 | 0.214 |
 | Gemma 4 E2B | Q8_0 | 219.30 | 24.39 | 0.410 |
+| Muse Glimmer 1.5 30B | Q4_K | 12.71 | 4.43 | 0.072 |
 
 With multi-token prediction the draft head proposes tokens and the device verifies them in one launch. The output is identical to plain greedy decoding.
 
@@ -109,6 +106,20 @@ With multi-token prediction the draft head proposes tokens and the device verifi
 | Gemma 4 26B-A4B | Q8_0 | 15.38 | 18.39 | 1.20x |
 
 The MTP conditions and the per-K cycles are in [docs/performance.md](docs/performance.md).
+
+A DFlash-2 drafter is a separate model that proposes a block of tokens. Muse Glimmer 1.5 30B with its drafter, three
+draft tokens per step, in `llama-server`. All 256 tokens of each prompt equal those of the run without the drafter.
+One run per prompt; a range is over the two prompts.
+
+| Prompts | Plain tok/s | DFlash-2 tok/s | Speedup |
+| --- | ---: | ---: | ---: |
+| Code completion (two) | 4.42 | 8.27 to 8.62 | 1.87x to 1.95x |
+| Chat, code question | 4.40 | 7.01 | 1.59x |
+| Prose (two) | 4.42 | 5.13 to 5.68 | 1.16x to 1.28x |
+| Chat, general question | 4.40 | 5.78 | 1.31x |
+
+The rate with the drafter depends on the host CPU. These are rates on a quiet host
+([docs/performance.md](docs/performance.md)).
 
 Conditions, device memory, cycles per token and the method are in [docs/performance.md](docs/performance.md).
 
@@ -125,11 +136,14 @@ The device runs these ggml ops. The op list kinds behind them are in [docs/versi
 - Qwen4 layers: the mixer and the combine of the hyper-connection streams (`DSV4_HC_PRE`, `DSV4_HC_POST`), the gate and the convolution of the per-layer embeddings, and the indexer of the sparse attention (`LIGHTNING_INDEXER`, `TOP_K_MASK`).
 
 Any other op runs on the CPU through the ggml scheduler, and PyTorch runs the ops that match no pattern eagerly. A model that llama.cpp runs therefore
-runs here, with the supported part on the device. Qwen2.5, Gemma 4, Qwen3 MoE, Qwen3.5 and Qwen4 are examples.
+runs here, with the supported part on the device. Qwen2.5, Gemma 4, Qwen3 MoE, Qwen3.5,
+Qwen4 and Muse Glimmer 1.5 (text only) are examples.
 [docs/README.md](docs/README.md) lists the limits.
 
 - One launch per decode token. In full mode the whole token, KV cache and attention included, is one launch of the firmware's `graph` kernel. In matmul mode only the matrix products run on the device ([execution modes](docs/design/README.md)).
 - Multi-token prediction. The model's draft head proposes tokens and the device verifies a window of them in one launch, with rollback of the recurrent state. `tsr-mtp` drives and measures it.
+- DFlash-2 drafters. `llama-server` runs a separate drafter model on the device next to its target
+  ([getting started](docs/getting-started.md#dflash-2-drafter)).
 - Graph scheduling. Tesseract Pivot orders the nodes of a graph before they are lowered, so that independent matrix products run on the MVM unit while the control core and the element-wise pipeline work on other records ([design](docs/design/07-graph-scheduler.md)).
 - Kernel SDK. Basis kernels are freestanding C++20 for the control core and build for the host as well.
 - Bit-exact simulator. `sw/sim` is the oracle for the RTL, the firmware and the host stack. The transports are `sim`, `mock` and `xrt` (the card).
